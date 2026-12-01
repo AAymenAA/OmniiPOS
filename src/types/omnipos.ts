@@ -67,6 +67,7 @@ export interface Product {
   allow_decimal: number;
   expiration_date: string | null;
   is_active: number;
+  is_favorite?: number;
   created_at: string;
   updated_at: string;
 }

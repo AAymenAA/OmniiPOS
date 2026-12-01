@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Eye, Plus, Trash2, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Barcode, Eye, Plus, Search, Trash2, X } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
-import type { Product, PurchaseInvoice, Supplier } from '../types/omnipos';
+import type { Category, Product, PurchaseInvoice, Supplier } from '../types/omnipos';
 import {
   centsToInput,
   formatDZD,
@@ -20,6 +20,7 @@ export const PurchasesPage: React.FC = () => {
   const [purchases, setPurchases] = useState<PurchaseInvoice[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
   const [detail, setDetail] = useState<PurchaseInvoice | null>(null);
   const [showCreate, setShowCreate] = useState(false);
 
@@ -30,6 +31,8 @@ export const PurchasesPage: React.FC = () => {
   const [payFromCash, setPayFromCash] = useState(true);
   const [notes, setNotes] = useState('');
 
+  const [productSearch, setProductSearch] = useState('');
+  const [selectedCategoryId, setSelectedCategoryId] = useState('');
   const [selectedProdId, setSelectedProdId] = useState('');
   const [lineQty, setLineQty] = useState('1');
   const [lineCost, setLineCost] = useState('0');
@@ -37,16 +40,21 @@ export const PurchasesPage: React.FC = () => {
     Array<{ product: Product; qty: number; unitCostCents: number }>
   >([]);
 
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const scanBufferRef = useRef<{ text: string; lastTs: number }>({ text: '', lastTs: 0 });
+
   const loadData = useCallback(async () => {
     try {
-      const [purList, supList, prodList] = await Promise.all([
+      const [purList, supList, prodList, catList] = await Promise.all([
         apiRequest<PurchaseInvoice[]>('/purchases'),
         apiRequest<Supplier[]>('/suppliers'),
         apiRequest<Product[]>('/products?active=true'),
+        apiRequest<Category[]>('/categories'),
       ]);
       setPurchases(purList);
       setSuppliers(supList);
       setProducts(prodList);
+      setCategories(catList);
       if (supList.length > 0 && !supplierId) setSupplierId(String(supList[0].id));
       if (prodList.length > 0 && !selectedProdId) {
         setSelectedProdId(String(prodList[0].id));
@@ -60,6 +68,111 @@ export const PurchasesPage: React.FC = () => {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  const filteredProducts = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    return products.filter((p) => {
+      if (selectedCategoryId === 'favorites') {
+        if (!p.is_favorite) return false;
+      } else if (selectedCategoryId === 'uncategorized') {
+        if (p.category_id !== null && p.category_id !== undefined) return false;
+      } else if (selectedCategoryId) {
+        if (String(p.category_id) !== selectedCategoryId) return false;
+      }
+      if (!q) return true;
+      return (
+        p.name_fr.toLowerCase().includes(q) ||
+        p.name_ar.toLowerCase().includes(q) ||
+        (p.unit_barcode?.toLowerCase().includes(q) ?? false) ||
+        (p.pack_barcode?.toLowerCase().includes(q) ?? false) ||
+        (p.description?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [productSearch, products, selectedCategoryId]);
+
+  useEffect(() => {
+    if (filteredProducts.length === 0) {
+      if (selectedProdId) setSelectedProdId('');
+      return;
+    }
+    const stillVisible = filteredProducts.some((p) => String(p.id) === selectedProdId);
+    if (!stillVisible) {
+      const first = filteredProducts[0];
+      setSelectedProdId(String(first.id));
+      setLineCost(centsToInput(first.purchase_price_cents));
+    }
+  }, [filteredProducts, selectedProdId]);
+
+  const selectMatchedProduct = useCallback((prod: Product, matchedAs: 'unit' | 'pack') => {
+    setSelectedCategoryId('');
+    setProductSearch('');
+    setSelectedProdId(String(prod.id));
+    setLineCost(centsToInput(prod.purchase_price_cents));
+    if (matchedAs === 'pack' && prod.has_pack) {
+      setLineQty(String(Math.max(1, prod.units_per_pack)));
+    }
+  }, []);
+
+  const handleBarcodeLookup = useCallback(
+    async (rawCode: string, strictBarcode = false) => {
+      const code = rawCode.trim();
+      if (!code) return;
+
+      const localUnit = products.find((p) => p.unit_barcode === code);
+      if (localUnit) {
+        selectMatchedProduct(localUnit, 'unit');
+        return;
+      }
+      const localPack = products.find((p) => p.has_pack && p.pack_barcode === code);
+      if (localPack) {
+        selectMatchedProduct(localPack, 'pack');
+        return;
+      }
+
+      if (!strictBarcode && filteredProducts.length > 0 && !/^\d{4,}$/.test(code)) {
+        const first = filteredProducts[0];
+        setSelectedProdId(String(first.id));
+        setLineCost(centsToInput(first.purchase_price_cents));
+        return;
+      }
+
+      try {
+        const match = await apiRequest<{ product: Product; matchedAs: 'unit' | 'pack' }>(
+          `/products/barcode/${encodeURIComponent(code)}`
+        );
+        selectMatchedProduct(match.product, match.matchedAs);
+      } catch {
+        notify('error', `${t.pos.barcodeNotFound} (${code})`);
+      }
+    },
+    [filteredProducts, notify, products, selectMatchedProduct, t.pos.barcodeNotFound]
+  );
+
+  useEffect(() => {
+    if (!showCreate) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      const now = Date.now();
+      if (e.key === 'Enter' && scanBufferRef.current.text.length >= 4) {
+        const scanned = scanBufferRef.current.text;
+        scanBufferRef.current = { text: '', lastTs: 0 };
+        void handleBarcodeLookup(scanned, true);
+        return;
+      }
+      if (e.key.length === 1) {
+        if (now - scanBufferRef.current.lastTs > 120) {
+          scanBufferRef.current = { text: e.key, lastTs: now };
+        } else {
+          scanBufferRef.current = { text: scanBufferRef.current.text + e.key, lastTs: now };
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleBarcodeLookup, showCreate]);
 
   const addItemLine = () => {
     const prod = products.find((p) => String(p.id) === selectedProdId);
@@ -119,7 +232,11 @@ export const PurchasesPage: React.FC = () => {
         {canCreate && (
           <button
             type="button"
-            onClick={() => setShowCreate(true)}
+            onClick={() => {
+              setProductSearch('');
+              setSelectedCategoryId('');
+              setShowCreate(true);
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
           >
             <Plus className="h-4 w-4" />
@@ -251,57 +368,134 @@ export const PurchasesPage: React.FC = () => {
               </div>
 
               {/* Add Item Line */}
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
-                <div className="sm:col-span-5">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    {t.nav.products}
-                  </label>
-                  <select
-                    value={selectedProdId}
-                    onChange={(e) => {
-                      setSelectedProdId(e.target.value);
-                      const p = products.find((x) => String(x.id) === e.target.value);
-                      if (p) setLineCost(centsToInput(p.purchase_price_cents));
-                    }}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
-                  >
-                    {products.map((p) => (
-                      <option key={p.id} value={String(p.id)}>
-                        {lang === 'ar' ? p.name_ar : p.name_fr}
-                      </option>
-                    ))}
-                  </select>
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2.5">
+                {/* Search by Name / Barcode + Category Filter */}
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                  <div className="sm:col-span-7 flex items-center gap-1.5">
+                    <div className="relative flex-1 min-w-0">
+                      <Search className="h-3.5 w-3.5 text-slate-400 absolute start-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        ref={searchInputRef}
+                        type="text"
+                        value={productSearch}
+                        onChange={(e) => setProductSearch(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            void handleBarcodeLookup(productSearch, false);
+                          }
+                        }}
+                        placeholder={t.pur.searchPlaceholder}
+                        className="w-full rounded-lg border border-slate-200 bg-white ps-8 pe-7 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none"
+                      />
+                      {productSearch && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProductSearch('');
+                            searchInputRef.current?.focus();
+                          }}
+                          className="absolute end-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-slate-700"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      title={t.pur.scanBarcodeBtn}
+                      onClick={() => void handleBarcodeLookup(productSearch, true)}
+                      className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      <Barcode className="h-3.5 w-3.5" />
+                      <span className="hidden sm:inline">{t.pur.scanBarcodeBtn}</span>
+                    </button>
+                  </div>
+
+                  <div className="sm:col-span-5">
+                    <select
+                      aria-label={t.prod.category}
+                      value={selectedCategoryId}
+                      onChange={(e) => setSelectedCategoryId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs text-slate-900"
+                    >
+                      <option value="">{t.pos.allCategories}</option>
+                      <option value="favorites">★ {t.prod.favorites}</option>
+                      {categories.map((c) => (
+                        <option key={c.id} value={String(c.id)}>
+                          {lang === 'ar' ? c.name_ar : c.name_fr}
+                        </option>
+                      ))}
+                      {products.some((p) => p.category_id === null || p.category_id === undefined) && (
+                        <option value="uncategorized">{t.pos.uncategorized}</option>
+                      )}
+                    </select>
+                  </div>
                 </div>
-                <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">{t.qty}</label>
-                  <NumericKeypadInput
-                    allowDecimal={Boolean(products.find((p) => String(p.id) === selectedProdId)?.allow_decimal)}
-                    value={lineQty}
-                    onChangeValue={setLineQty}
-                    onEnter={addItemLine}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs"
-                  />
-                </div>
-                <div className="sm:col-span-3">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    {t.pur.unitCost}
-                  </label>
-                  <NumericKeypadInput
-                    allowDecimal={false}
-                    value={lineCost}
-                    onChangeValue={setLineCost}
-                    onEnter={addItemLine}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs"
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <button
-                    type="button"
-                    onClick={addItemLine}
-                    className="w-full rounded-lg bg-slate-900 py-2 text-xs font-semibold text-white hover:bg-slate-800"
-                  >
-                    {t.addBtn}
-                  </button>
+
+                {/* Product Selection, Qty, Unit Cost & Add */}
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                  <div className="sm:col-span-5">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      {t.nav.products}{' '}
+                      <span className="font-mono text-[11px] text-slate-400">
+                        ({filteredProducts.length})
+                      </span>
+                    </label>
+                    <select
+                      value={selectedProdId}
+                      onChange={(e) => {
+                        setSelectedProdId(e.target.value);
+                        const p = products.find((x) => String(x.id) === e.target.value);
+                        if (p) setLineCost(centsToInput(p.purchase_price_cents));
+                      }}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+                    >
+                      {filteredProducts.length === 0 ? (
+                        <option value="">{t.noData}</option>
+                      ) : (
+                        filteredProducts.map((p) => (
+                          <option key={p.id} value={String(p.id)}>
+                            {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
+                            {p.unit_barcode ? ` · ${p.unit_barcode}` : ''}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">{t.qty}</label>
+                    <NumericKeypadInput
+                      allowDecimal={Boolean(products.find((p) => String(p.id) === selectedProdId)?.allow_decimal)}
+                      value={lineQty}
+                      onChangeValue={setLineQty}
+                      onEnter={addItemLine}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block text-xs font-medium text-slate-700 mb-1">
+                      {t.pur.unitCost}
+                    </label>
+                    <NumericKeypadInput
+                      allowDecimal={false}
+                      value={lineCost}
+                      onChangeValue={setLineCost}
+                      onEnter={addItemLine}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <button
+                      type="button"
+                      disabled={!selectedProdId}
+                      onClick={addItemLine}
+                      className="w-full rounded-lg bg-slate-900 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-45"
+                    >
+                      {t.addBtn}
+                    </button>
+                  </div>
                 </div>
               </div>
 

@@ -11,6 +11,7 @@ import {
   FolderPlus,
   Plus,
   Search,
+  Star,
   Trash2,
   Upload,
   X,
@@ -85,6 +86,7 @@ export const ProductsPage: React.FC = () => {
     allow_decimal: false,
     expiration_date: '',
     is_active: true,
+    is_favorite: false,
   });
 
   const loadData = useCallback(async () => {
@@ -123,6 +125,7 @@ export const ProductsPage: React.FC = () => {
       allow_decimal: false,
       expiration_date: '',
       is_active: true,
+      is_favorite: false,
     });
     setShowModal(true);
   };
@@ -141,11 +144,12 @@ export const ProductsPage: React.FC = () => {
       pack_barcode: p.pack_barcode || '',
       pack_selling_price: centsToInput(p.pack_selling_price_cents),
       units_per_pack: String(p.units_per_pack || 6),
-      min_stock_qty: String(p.min_stock_qty),
-      initial_stock_qty: String(p.stock_qty),
+      min_stock_qty: String(p.min_stock_qty ?? 0),
+      initial_stock_qty: '0',
       allow_decimal: Boolean(p.allow_decimal),
       expiration_date: p.expiration_date || '',
       is_active: Boolean(p.is_active),
+      is_favorite: Boolean(p.is_favorite),
     });
     setShowModal(true);
   };
@@ -157,10 +161,14 @@ export const ProductsPage: React.FC = () => {
       notify('error', `${t.prod.unitsPerPack} >= 2`);
       return;
     }
-    const minStock = Number.parseFloat(form.min_stock_qty);
-    const initialStock = Number.parseFloat(form.initial_stock_qty || '0');
-    if (Number.isNaN(minStock) || minStock < 0 || Number.isNaN(initialStock) || initialStock < 0) {
-      notify('error', 'Invalid quantity');
+    const minStock = form.min_stock_qty.trim() === '' ? 0 : Number.parseFloat(form.min_stock_qty);
+    if (Number.isNaN(minStock) || minStock < 0) {
+      notify('error', `${t.prod.minStock} >= 0`);
+      return;
+    }
+    const initialStock = editing ? 0 : Number.parseFloat(form.initial_stock_qty || '0');
+    if (!editing && (Number.isNaN(initialStock) || initialStock < 0)) {
+      notify('error', `${t.prod.initialStock} >= 0`);
       return;
     }
     try {
@@ -177,10 +185,11 @@ export const ProductsPage: React.FC = () => {
         pack_selling_price_cents: form.has_pack ? inputToCents(form.pack_selling_price) : null,
         units_per_pack: unitsPerPack,
         min_stock_qty: minStock,
-        initial_stock_qty: initialStock,
+        ...(editing ? {} : { initial_stock_qty: initialStock }),
         allow_decimal: form.allow_decimal,
         expiration_date: form.expiration_date || null,
         is_active: form.is_active,
+        is_favorite: form.is_favorite,
       };
 
       if (editing) {
@@ -354,7 +363,11 @@ export const ProductsPage: React.FC = () => {
     const q = search.trim().toLowerCase();
     const bq = barcodeSearch.trim().toLowerCase();
     const matches = products.filter((p) => {
-      if (catFilter !== 'all' && String(p.category_id || '') !== catFilter) return false;
+      if (catFilter === 'favorites') {
+        if (!p.is_favorite) return false;
+      } else if (catFilter !== 'all' && String(p.category_id || '') !== catFilter) {
+        return false;
+      }
       if (bq) {
         const unitMatch = p.unit_barcode && p.unit_barcode.toLowerCase().includes(bq);
         const packMatch = p.pack_barcode && p.pack_barcode.toLowerCase().includes(bq);
@@ -443,6 +456,7 @@ export const ProductsPage: React.FC = () => {
             className="rounded-lg border border-slate-200 px-3 py-2 text-sm bg-white"
           >
             <option value="all">{t.all}</option>
+            <option value="favorites">★ {t.prod.favorites}</option>
             {categories.map((c) => (
               <option key={c.id} value={String(c.id)}>
                 {lang === 'ar' ? c.name_ar : c.name_fr}
@@ -504,8 +518,11 @@ export const ProductsPage: React.FC = () => {
               {paginatedRows.map((p) => (
                 <tr key={p.id} className="hover:bg-slate-50">
                   <td className="px-4 py-3">
-                    <div className="font-medium text-slate-900">
-                      {lang === 'ar' ? p.name_ar : p.name_fr}
+                    <div className="flex items-center gap-1.5 font-medium text-slate-900">
+                      <span>{lang === 'ar' ? p.name_ar : p.name_fr}</span>
+                      {Boolean(p.is_favorite) && (
+                        <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400 shrink-0" />
+                      )}
                     </div>
                     <div className="text-xs text-slate-500">
                       {lang === 'ar' ? p.name_fr : p.name_ar}
@@ -738,7 +755,26 @@ export const ProductsPage: React.FC = () => {
                 />
               </div>
 
-              <div className="sm:col-span-2 flex flex-wrap gap-5 pt-2">
+              <div className="sm:col-span-2 flex flex-wrap items-center gap-4 pt-2">
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={form.is_favorite}
+                  onClick={() => setForm({ ...form, is_favorite: !form.is_favorite })}
+                  className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                    form.is_favorite
+                      ? 'border-amber-300 bg-amber-50 text-amber-800'
+                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  <Star
+                    className={`h-3.5 w-3.5 ${
+                      form.is_favorite ? 'text-amber-500 fill-amber-400' : 'text-slate-400'
+                    }`}
+                  />
+                  <span>{t.prod.addToFavorites}</span>
+                </button>
+
                 <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
                   <input
                     type="checkbox"
@@ -871,6 +907,15 @@ export const ProductsPage: React.FC = () => {
               </form>
 
               <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto">
+                <div className="py-2 flex items-center justify-between text-sm">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-amber-700">
+                    <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400" />
+                    <span>Favoris · المفضلة</span>
+                  </span>
+                  <span className="rounded bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">
+                    {t.prod.builtInCategory}
+                  </span>
+                </div>
                 {categories.map((c) => (
                   <div key={c.id} className="py-2 flex items-center justify-between text-sm">
                     <span>

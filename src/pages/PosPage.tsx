@@ -23,7 +23,7 @@ import {
   Receipt,
   Search,
   ShoppingCart,
-  StickyNote,
+  Star,
   Tag,
   Trash2,
   X,
@@ -52,16 +52,6 @@ import {
 type CartLine = PosCartLine;
 type PosKeypadTarget = { type: 'barcode' } | { type: 'qty'; key: string };
 type SortMode = 'alpha' | 'price_asc' | 'price_desc' | 'stock_desc';
-type CalcOperator = '+' | '-' | '×' | '÷';
-
-function evaluateCalcOp(left: number, right: number, op: CalcOperator): number {
-  let res = left;
-  if (op === '+') res = left + right;
-  else if (op === '-') res = left - right;
-  else if (op === '×') res = left * right;
-  else if (op === '÷') res = right === 0 ? left : left / right;
-  return Math.round(res * 1000) / 1000;
-}
 
 function getCategoryIcon(name: string): React.ComponentType<{ className?: string }> {
   const n = name.toLowerCase();
@@ -132,20 +122,17 @@ const CartQtyField: React.FC<{
 };
 
 export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onNavigate }) => {
-  const { lang, t, user, settings, activeCashSession, refreshActiveSession, notify } = useApp();
+  const { lang, t, settings, activeCashSession, refreshActiveSession, notify } = useApp();
   const currency = settings?.currency || 'DZD';
   const allowNegative = settings?.allow_negative_stock === 'true';
 
   const [products, setProducts] = useState<Product[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [cart, setCart] = useState<CartLine[]>([]);
-  const [showCheckoutModal, setShowCheckoutModal] = useState(false);
   const [submittingSale, setSubmittingSale] = useState(false);
   const [completedSale, setCompletedSale] = useState<SaleInvoice | null>(null);
-  const [cartInvoicePreview, setCartInvoicePreview] = useState<SaleInvoice | null>(null);
   const [autoPrintReceipt, setAutoPrintReceipt] = useState(false);
   const [hideReceiptChangeDetails, setHideReceiptChangeDetails] = useState(false);
-  const [pendingPrintMode, setPendingPrintMode] = useState<boolean>(true);
 
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
   const [categoryDropdownOpen, setCategoryDropdownOpen] = useState(false);
@@ -156,14 +143,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
 
   const [keypadTarget, setKeypadTarget] = useState<PosKeypadTarget>({ type: 'barcode' });
   const [qtyDraft, setQtyDraft] = useState<{ key: string; value: string } | null>(null);
-  const [calcOp, setCalcOp] = useState<{
-    target: string | 'barcode';
-    left: number;
-    op: CalcOperator;
-    freshInput: boolean;
-  } | null>(null);
-  const [invoiceNote, setInvoiceNote] = useState('');
-  const [showNoteInput, setShowNoteInput] = useState(false);
   const [mobileTab, setMobileTab] = useState<'invoice' | 'products' | 'calculator'>('invoice');
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -241,14 +220,24 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     [lang, products, t.pos.uncategorized]
   );
 
+  const favoriteProducts = useMemo(
+    () => products.filter((p) => Boolean(p.is_favorite)),
+    [products]
+  );
+
   useEffect(() => {
     setSelectedCategories((current) => {
-      const valid = current.filter((key) =>
-        productGroups.some((group) => group.categoryKey === key)
+      const valid = current.filter(
+        (key) => key === 'favorites' || productGroups.some((group) => group.categoryKey === key)
       );
-      return valid.length === productGroups.length ? [] : valid;
+      return valid.length === productGroups.length + 1 ? [] : valid;
     });
   }, [productGroups]);
+
+  const showFavoritesOption = useMemo(() => {
+    const query = categorySearch.trim().toLowerCase();
+    return !query || t.prod.favorites.toLowerCase().includes(query);
+  }, [categorySearch, t.prod.favorites]);
 
   const filteredCategoryGroups = useMemo(() => {
     const query = categorySearch.trim().toLowerCase();
@@ -258,22 +247,37 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   }, [categorySearch, productGroups]);
 
   const selectedCategoryLabel = selectedCategories.length
-    ? productGroups
-        .filter((group) => selectedCategories.includes(group.categoryKey))
-        .map((group) => group.categoryName)
-        .join(', ')
+    ? [
+        ...(selectedCategories.includes('favorites') ? [t.prod.favorites] : []),
+        ...productGroups
+          .filter((group) => selectedCategories.includes(group.categoryKey))
+          .map((group) => group.categoryName),
+      ].join(', ')
     : t.all;
 
   const displayedCategoryProducts = useMemo(() => {
-    const baseList =
-      selectedCategories.length === 0
-        ? productGroups.flatMap((g) => g.products)
-        : productGroups
-            .filter((g) => selectedCategories.includes(g.categoryKey))
-            .flatMap((g) => g.products);
+    let baseList: Product[];
+    if (selectedCategories.length === 0) {
+      baseList = productGroups.flatMap((g) => g.products);
+    } else {
+      const uniqueMap = new Map<number, Product>();
+      if (selectedCategories.includes('favorites')) {
+        for (const p of favoriteProducts) {
+          uniqueMap.set(p.id, p);
+        }
+      }
+      for (const g of productGroups) {
+        if (selectedCategories.includes(g.categoryKey)) {
+          for (const p of g.products) {
+            uniqueMap.set(p.id, p);
+          }
+        }
+      }
+      baseList = Array.from(uniqueMap.values());
+    }
 
     const q = searchQuery.trim().toLowerCase();
-    const isNumericOnly = Boolean(calcOp) || /^-?\d*(\.\d+)?$/.test(q);
+    const isNumericOnly = /^-?\d*(\.\d+)?$/.test(q);
     const filtered =
       q && !isNumericOnly
         ? baseList.filter(
@@ -301,7 +305,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       const nameB = lang === 'ar' ? b.name_ar || b.name_fr : b.name_fr || b.name_ar;
       return nameA.localeCompare(nameB, locale);
     });
-  }, [calcOp, lang, productGroups, searchQuery, selectedCategories, sortMode]);
+  }, [favoriteProducts, lang, productGroups, searchQuery, selectedCategories, sortMode]);
 
   useEffect(() => {
     setCatalogPage(1);
@@ -434,7 +438,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
 
   const handlePosKeypadPress = (key: string) => {
     if (key === 'CLEAR') {
-      setCalcOp(null);
       if (effectiveKeypadTarget.type === 'barcode') {
         setSearchQuery('');
       } else if (selectedCartLine) {
@@ -444,38 +447,11 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     }
 
     if (effectiveKeypadTarget.type === 'barcode') {
-      if (calcOp && calcOp.target === 'barcode') {
-        if (calcOp.freshInput && (/^\d+$/.test(key) || key === '.')) {
-          setSearchQuery(applyKeypadKey('', key, { allowDecimal: true, allowNegative: true }));
-          setCalcOp({ ...calcOp, freshInput: false });
-          return;
-        }
-        setSearchQuery((prev) => applyKeypadKey(prev, key, { allowDecimal: true, allowNegative: true }));
-        return;
-      }
       setSearchQuery((prev) => applyBarcodeKeypadKey(prev, key));
       return;
     }
 
     if (!selectedCartLine) return;
-
-    if (calcOp && calcOp.target === selectedCartLine.key) {
-      const startsFresh = calcOp.freshInput && (/^\d+$/.test(key) || key === '.');
-      const currentStr = startsFresh
-        ? ''
-        : qtyDraft && qtyDraft.key === selectedCartLine.key
-          ? qtyDraft.value
-          : String(selectedCartLine.qty);
-      const nextStr = applyKeypadKey(currentStr, key, {
-        allowDecimal: true,
-        allowNegative: false,
-      });
-      setQtyDraft({ key: selectedCartLine.key, value: nextStr });
-      if (startsFresh) {
-        setCalcOp({ ...calcOp, freshInput: false });
-      }
-      return;
-    }
 
     const currentStr =
       qtyDraft && qtyDraft.key === selectedCartLine.key
@@ -500,50 +476,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     }
   };
 
-  const handlePosStepQty = (deltaSign: 1 | -1) => {
-    if (effectiveKeypadTarget.type !== 'qty' || !selectedCartLine) return;
-    setQtyDraft(null);
-    setCalcOp(null);
-    const step = selectedCartLine.product.allow_decimal ? 0.5 : 1;
-    updateLineQty(selectedCartLine.key, selectedCartLine.qty + deltaSign * step);
-  };
-
-  const handleCalcOperator = (op: CalcOperator) => {
-    if (effectiveKeypadTarget.type === 'barcode') {
-      if (calcOp && calcOp.target === 'barcode' && !calcOp.freshInput) {
-        const rightVal = Number.parseFloat(searchQuery) || 0;
-        const nextLeft = evaluateCalcOp(calcOp.left, rightVal, calcOp.op);
-        setSearchQuery(String(nextLeft));
-        setCalcOp({ target: 'barcode', left: nextLeft, op, freshInput: true });
-      } else {
-        const leftVal = Number.parseFloat(searchQuery) || 0;
-        setCalcOp({ target: 'barcode', left: leftVal, op, freshInput: true });
-      }
-      return;
-    }
-
-    if (!selectedCartLine) return;
-    if ((op === '+' || op === '-') && (!calcOp || calcOp.target !== selectedCartLine.key)) {
-      handlePosStepQty(op === '+' ? 1 : -1);
-      return;
-    }
-
-    if (calcOp && calcOp.target === selectedCartLine.key && !calcOp.freshInput) {
-      const rightStr =
-        qtyDraft && qtyDraft.key === selectedCartLine.key ? qtyDraft.value : String(selectedCartLine.qty);
-      const rightVal = Number.parseFloat(rightStr) || 0;
-      const nextLeft = Math.max(0, evaluateCalcOp(calcOp.left, rightVal, calcOp.op));
-      setQtyDraft({ key: selectedCartLine.key, value: String(nextLeft) });
-      setCalcOp({ target: selectedCartLine.key, left: nextLeft, op, freshInput: true });
-    } else {
-      const curStr =
-        qtyDraft && qtyDraft.key === selectedCartLine.key ? qtyDraft.value : String(selectedCartLine.qty);
-      const leftVal = Number.parseFloat(curStr) || selectedCartLine.qty;
-      setQtyDraft({ key: selectedCartLine.key, value: String(leftVal) });
-      setCalcOp({ target: selectedCartLine.key, left: leftVal, op, freshInput: true });
-    }
-  };
-
   const commitSelectedQtyDraft = () => {
     if (!selectedCartLine) {
       setQtyDraft(null);
@@ -560,29 +492,9 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
 
   const handlePosKeypadDone = () => {
     if (effectiveKeypadTarget.type === 'barcode') {
-      if (calcOp && calcOp.target === 'barcode') {
-        const rightVal = calcOp.freshInput ? calcOp.left : Number.parseFloat(searchQuery) || 0;
-        const result = evaluateCalcOp(calcOp.left, rightVal, calcOp.op);
-        setSearchQuery(String(result));
-        setCalcOp(null);
-        return;
-      }
       if (searchQuery.trim()) {
         handleBarcodeLookup(searchQuery);
       }
-      return;
-    }
-
-    if (selectedCartLine && calcOp && calcOp.target === selectedCartLine.key) {
-      const curStr =
-        qtyDraft && qtyDraft.key === selectedCartLine.key ? qtyDraft.value : String(selectedCartLine.qty);
-      const rightVal = calcOp.freshInput ? calcOp.left : Number.parseFloat(curStr) || 0;
-      const result = evaluateCalcOp(calcOp.left, rightVal, calcOp.op);
-      if (result > 0) {
-        updateLineQty(selectedCartLine.key, result);
-      }
-      setCalcOp(null);
-      setQtyDraft(null);
       return;
     }
 
@@ -615,34 +527,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     [lang]
   );
 
-  const buildCartInvoicePreview = (): SaleInvoice => ({
-      id: 0,
-      invoice_number: '—',
-      user_id: user?.id || 0,
-      cashier_name_snapshot: user?.full_name || '',
-      cash_session_id: activeCashSession?.id || null,
-      total_cents: cartTotalCents,
-      amount_received_cents: cartTotalCents,
-      change_cents: 0,
-      payment_method: 'cash',
-      created_at: new Date().toISOString(),
-      items: cart.map((line, index) => ({
-        id: index,
-        sale_id: 0,
-        product_id: line.product.id,
-        product_name_snapshot:
-          lang === 'ar' ? line.product.name_ar || line.product.name_fr : line.product.name_fr || line.product.name_ar,
-        barcode_scanned: line.barcodeScanned,
-        is_pack: line.isPack ? 1 : 0,
-        units_per_pack_snapshot: line.product.units_per_pack,
-        qty: line.qty,
-        base_units_deducted: Math.round(line.qty * (line.isPack ? line.product.units_per_pack : 1)),
-        unit_price_cents: line.product.unit_selling_price_cents,
-        unit_cost_cents_snapshot: line.product.purchase_price_cents,
-        line_total_cents: calculateTieredLinePricing(line.product, line.qty).lineTotalCents,
-      })),
-    });
-
   const executeSale = useCallback(
     async (withPrint: boolean, customReceivedCents?: number, hideChangeDetails = false) => {
       if (cart.length === 0 || submittingSale) return;
@@ -672,12 +556,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
         });
         setCart([]);
         setQtyDraft(null);
-        setCalcOp(null);
-        setInvoiceNote('');
-        setShowNoteInput(false);
         setKeypadTarget({ type: 'barcode' });
-        setShowCheckoutModal(false);
-        setCartInvoicePreview(null);
         setAutoPrintReceipt(withPrint);
         setHideReceiptChangeDetails(hideChangeDetails);
         setCompletedSale(sale);
@@ -711,29 +590,10 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     ]
   );
 
-  const openCheckoutWithMode = useCallback(
-    (withPrint: boolean) => {
-      if (cart.length === 0) return;
-      if (!activeCashSession) {
-        notify('error', t.pos.openSessionWarning);
-        return;
-      }
-      setPendingPrintMode(withPrint);
-      setCartInvoicePreview(buildCartInvoicePreview());
-      setShowCheckoutModal(true);
-    },
-    [activeCashSession, cart.length, cartTotalCents, notify, t.pos.openSessionWarning]
-  );
-
   const handleClearCart = useCallback(() => {
     setCart([]);
     setQtyDraft(null);
-    setCalcOp(null);
-    setInvoiceNote('');
-    setShowNoteInput(false);
     setKeypadTarget({ type: 'barcode' });
-    setShowCheckoutModal(false);
-    setCartInvoicePreview(null);
     searchInputRef.current?.focus();
   }, []);
 
@@ -742,11 +602,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       if (e.key === 'F1') {
         e.preventDefault();
         searchInputRef.current?.focus();
-        return;
-      }
-      if (e.key === 'F2') {
-        e.preventDefault();
-        setShowNoteInput((prev) => !prev);
         return;
       }
       if (e.key === 'F4') {
@@ -767,30 +622,19 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           }
           return;
         }
-        if (showCheckoutModal) {
-          if (cart.length > 0 && activeCashSession && !submittingSale) {
-            executeSale(false);
-          }
-        } else {
-          executeSale(false, cartTotalCents, true);
-        }
+        executeSale(false, cartTotalCents, true);
         return;
       }
-      if (e.key === 'F12' || e.key === 'F9') {
+      if (e.key === 'F9') {
         e.preventDefault();
-        if (completedSale) return;
-        if (showCheckoutModal) {
-          if (cart.length > 0 && activeCashSession && !submittingSale) {
-            executeSale(true);
-          }
-        } else {
-          openCheckoutWithMode(true);
+        if (completedSale) {
+          setCompletedSale(null);
+          setAutoPrintReceipt(false);
+          setHideReceiptChangeDetails(false);
+          searchInputRef.current?.focus();
+          return;
         }
-        return;
-      }
-      if (e.key === 'Escape') {
-        setShowCheckoutModal(false);
-        setCartInvoicePreview(null);
+        executeSale(true, cartTotalCents, false);
         return;
       }
 
@@ -816,7 +660,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    activeCashSession,
     autoPrintReceipt,
     cart.length,
     cartTotalCents,
@@ -824,8 +667,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     executeSale,
     handleBarcodeLookup,
     handleClearCart,
-    openCheckoutWithMode,
-    showCheckoutModal,
     submittingSale,
   ]);
 
@@ -961,7 +802,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                   <span className="min-w-0 truncate">{selectedCategoryLabel}</span>
                   <span className="flex shrink-0 items-center gap-2 text-xs text-[#174A83]">
                     <span className="rounded-md bg-[#EAF2FC] px-2 py-1 font-mono tabular-nums">
-                      {selectedCategories.length || productGroups.length}
+                      {selectedCategories.length || productGroups.length + 1}
                     </span>
                     <ChevronDown
                       className={`h-4 w-4 transition-transform ${categoryDropdownOpen ? 'rotate-180' : ''}`}
@@ -999,6 +840,30 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                           {productGroups.reduce((sum, group) => sum + group.products.length, 0)}
                         </span>
                       </label>
+                      {showFavoritesOption && (
+                        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-sm font-semibold text-amber-800 hover:bg-amber-50">
+                          <span className="flex min-w-0 items-center gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={selectedCategories.includes('favorites')}
+                              onChange={() =>
+                                setSelectedCategories((current) => {
+                                  const next = current.includes('favorites')
+                                    ? current.filter((key) => key !== 'favorites')
+                                    : [...current, 'favorites'];
+                                  return next.length === productGroups.length + 1 ? [] : next;
+                                })
+                              }
+                              className="h-4 w-4 accent-amber-500"
+                            />
+                            <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400 shrink-0" />
+                            <span className="truncate">{t.prod.favorites}</span>
+                          </span>
+                          <span className="font-mono text-xs tabular-nums text-amber-700">
+                            {favoriteProducts.length}
+                          </span>
+                        </label>
+                      )}
                       {filteredCategoryGroups.map((group) => (
                         <label
                           key={group.categoryKey}
@@ -1013,7 +878,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                                   const next = current.includes(group.categoryKey)
                                     ? current.filter((key) => key !== group.categoryKey)
                                     : [...current, group.categoryKey];
-                                  return next.length === productGroups.length ? [] : next;
+                                  return next.length === productGroups.length + 1 ? [] : next;
                                 })
                               }
                               className="h-4 w-4 accent-[#174A83]"
@@ -1025,7 +890,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                           </span>
                         </label>
                       ))}
-                      {filteredCategoryGroups.length === 0 && (
+                      {!showFavoritesOption && filteredCategoryGroups.length === 0 && (
                         <p className="px-3 py-4 text-center text-xs text-slate-500">
                           {t.noData}
                         </p>
@@ -1128,8 +993,13 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                           className="min-h-[112px] rounded-xl border border-[#D8E3F1] bg-white p-3 flex flex-col justify-between text-start hover:border-[#174A83] hover:bg-[#EAF2FC]/70 disabled:opacity-40 transition-all shadow-2xs active:scale-[0.99]"
                         >
                           <div className="min-w-0">
-                            <div className="text-sm font-bold text-[#102D55] line-clamp-2 leading-snug">
-                              {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
+                            <div className="flex items-start justify-between gap-1.5 text-sm font-bold text-[#102D55] leading-snug">
+                              <span className="line-clamp-2">
+                                {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
+                              </span>
+                              {Boolean(p.is_favorite) && (
+                                <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400 shrink-0 mt-0.5" />
+                              )}
                             </div>
                             <div className="mt-1 text-[10px] text-slate-500 truncate">
                               {lang === 'ar'
@@ -1161,8 +1031,13 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                           className="rounded-xl border border-[#D8E3F1] bg-white px-3.5 py-3 flex items-center justify-between gap-3 text-start hover:border-[#174A83] hover:bg-[#EAF2FC]/70 disabled:opacity-40 transition-all"
                         >
                           <span className="min-w-0 flex-1">
-                            <span className="block text-sm font-bold text-[#102D55] truncate">
-                              {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
+                            <span className="flex items-center gap-1.5 text-sm font-bold text-[#102D55]">
+                              <span className="truncate">
+                                {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
+                              </span>
+                              {Boolean(p.is_favorite) && (
+                                <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400 shrink-0" />
+                              )}
                             </span>
                             <span className="block text-[10px] text-slate-500 truncate">
                               {lang === 'ar'
@@ -1203,7 +1078,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => {
                       setQtyDraft(null);
-                      setCalcOp(null);
                       setKeypadTarget({ type: 'barcode' });
                       searchInputRef.current?.focus();
                     }}
@@ -1225,7 +1099,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                       const fallbackLine = selectedCartLine || cart[cart.length - 1];
                       setKeypadTarget({ type: 'qty', key: fallbackLine.key });
                       setQtyDraft(null);
-                      setCalcOp(null);
                     }}
                     className={`inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1 font-bold transition-colors disabled:opacity-40 cursor-pointer ${
                       effectiveKeypadTarget.type === 'qty'
@@ -1251,11 +1124,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                           : selectedCartLine.product.name_fr
                         : t.pos.keypadTargetQty}
                   </span>
-                  {calcOp && (
-                    <span dir="ltr" className="shrink-0 rounded-md bg-white border border-[#C6D8ED] px-2 py-0.5 font-mono text-xs font-black text-[#102D55]">
-                      {calcOp.left} {calcOp.op}
-                    </span>
-                  )}
                 </div>
                 <div
                   dir="ltr"
@@ -1271,25 +1139,19 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                 </div>
               </div>
 
-              {/* Spacious Full-Height Colorful 4x5 Calculator Keypad */}
+              {/* Spacious Full-Height Numeric Keypad */}
               <div className="flex-[2] min-h-0 p-2 flex flex-col">
                 <NumericKeypadPad
                   layout="pos4"
                   fillHeight
                   allowDecimal={
                     effectiveKeypadTarget.type === 'qty'
-                      ? Boolean(selectedCartLine?.product.allow_decimal) ||
-                        Boolean(calcOp && calcOp.target === selectedCartLine?.key)
-                      : Boolean(calcOp && calcOp.target === 'barcode')
+                      ? Boolean(selectedCartLine?.product.allow_decimal)
+                      : false
                   }
-                  canStepQty={effectiveKeypadTarget.type === 'qty' && Boolean(selectedCartLine)}
-                  onStepPlus={() => handleCalcOperator('+')}
-                  onStepMinus={() => handleCalcOperator('-')}
-                  onMultiply={() => handleCalcOperator('×')}
-                  onDivide={() => handleCalcOperator('÷')}
                   clearLabel={t.keypad.clear}
                   doneLabel={
-                    effectiveKeypadTarget.type === 'barcode' && !calcOp
+                    effectiveKeypadTarget.type === 'barcode'
                       ? t.pos.keypadScanDone
                       : t.keypad.done
                   }
@@ -1494,30 +1356,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
             data-tour="pos-checkout-actions"
             className="shrink-0 border-t-2 border-[#D8E3F1] bg-white px-4 py-2.5 space-y-2"
           >
-            {/* Optional Invoice Note Input */}
-            {(showNoteInput || invoiceNote.trim().length > 0) && (
-              <div className="flex items-center gap-2 rounded-xl border border-[#D8E3F1] bg-[#EAF2FC]/55 px-3 py-1.5">
-                <StickyNote className="h-4 w-4 text-[#174A83] shrink-0" />
-                <input
-                  type="text"
-                  value={invoiceNote}
-                  onChange={(e) => setInvoiceNote(e.target.value)}
-                  placeholder={t.pos.notePlaceholder}
-                  className="flex-1 bg-transparent text-xs sm:text-sm font-medium text-[#102D55] placeholder:text-slate-400 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setInvoiceNote('');
-                    setShowNoteInput(false);
-                  }}
-                  className="rounded p-1 text-slate-400 hover:text-[#102D55]"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
-
             {/* Compact Subtotal & Payment Summary Strip */}
             <div className="rounded-xl border border-[#D8E3F1] bg-[#EAF2FC]/65 px-3.5 py-1.5 grid grid-cols-2 gap-2">
               <div>
@@ -1548,32 +1386,33 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
 
             {/* Exactly 3 Action Buttons Under the Total in One Horizontal Row with [F] Function Badges */}
             <div className="grid grid-cols-3 gap-2">
-              {/* Button 1: Imprimer / Print [F12] */}
+              {/* Button 1: Sell with Print [F9] */}
               <button
                 type="button"
-                title={`${t.pos.printInvoice} [F12]`}
+                title={t.pos.sellWithPrint}
                 disabled={cart.length === 0 || !activeCashSession || submittingSale}
-                onClick={() => openCheckoutWithMode(true)}
+                onClick={() => executeSale(true, cartTotalCents, false)}
                 className="h-9 inline-flex items-center justify-center gap-1 rounded-lg bg-purple-700 px-2 py-1.5 text-xs font-bold text-white hover:bg-purple-800 active:scale-[0.99] disabled:opacity-45 transition-colors shadow-2xs whitespace-nowrap cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">{t.pos.printInvoice}</span>
+                <span className="truncate">{t.pos.sellWithPrintLabel}</span>
                 <span className="rounded bg-white/20 px-1 py-0.2 font-mono text-[10px] font-extrabold text-white shrink-0">
-                  F12
+                  F9
                 </span>
               </button>
 
-              {/* Button 2: Note / Add Note [F2] */}
+              {/* Button 2: Sell without Print [F8] */}
               <button
                 type="button"
-                title={`${t.pos.addNote} [F2]`}
-                onClick={() => setShowNoteInput((prev) => !prev)}
-                className="h-9 inline-flex items-center justify-center gap-1 rounded-lg bg-[#174A83] px-2 py-1.5 text-xs font-bold text-white hover:bg-[#102D55] active:scale-[0.99] transition-colors shadow-2xs whitespace-nowrap cursor-pointer"
+                title={t.pos.sellWithoutPrint}
+                disabled={cart.length === 0 || !activeCashSession || submittingSale}
+                onClick={() => executeSale(false, cartTotalCents, true)}
+                className="h-9 inline-flex items-center justify-center gap-1 rounded-lg bg-[#174A83] px-2 py-1.5 text-xs font-bold text-white hover:bg-[#102D55] active:scale-[0.99] disabled:opacity-45 transition-colors shadow-2xs whitespace-nowrap cursor-pointer"
               >
-                <StickyNote className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">{t.pos.addNote}</span>
+                <Banknote className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{t.pos.sellWithoutPrintLabel}</span>
                 <span className="rounded bg-white/20 px-1 py-0.2 font-mono text-[10px] font-extrabold text-white shrink-0">
-                  F2
+                  F8
                 </span>
               </button>
 
@@ -1581,7 +1420,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               <button
                 type="button"
                 title={`${t.pos.cancelInvoice} [F4]`}
-                disabled={cart.length === 0 && !invoiceNote}
+                disabled={cart.length === 0}
                 onClick={handleClearCart}
                 className="h-9 inline-flex items-center justify-center gap-1 rounded-lg bg-[#DC2626] px-2 py-1.5 text-xs font-bold text-white hover:bg-red-700 active:scale-[0.99] disabled:opacity-40 transition-colors shadow-2xs whitespace-nowrap cursor-pointer"
               >
@@ -1595,65 +1434,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           </div>
         </div>
       </div>
-
-      {/* Cash Payment Modal (Fixed dimensions with internal scroll) */}
-      {showCheckoutModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-          <div
-            className="w-full max-w-md h-[min(85vh,620px)] flex flex-col rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden"
-          >
-            <div className="flex-1 min-h-0">
-              <ThermalReceiptModal
-                sale={cartInvoicePreview}
-                embedded
-                onClose={() => {
-                  setShowCheckoutModal(false);
-                  setCartInvoicePreview(null);
-                }}
-              />
-            </div>
-
-            <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-5 py-3 flex flex-wrap items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowCheckoutModal(false);
-                  setCartInvoicePreview(null);
-                }}
-                className="rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100"
-              >
-                {t.cancelBtn}
-              </button>
-              <button
-                type="button"
-                disabled={submittingSale}
-                onClick={() => executeSale(false, cartTotalCents)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 ${
-                  !pendingPrintMode
-                    ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                    : 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
-                }`}
-              >
-                <Banknote className="h-3.5 w-3.5" />
-                <span>{submittingSale ? t.loading : t.pos.completeWithoutPrint}</span>
-              </button>
-              <button
-                type="button"
-                disabled={submittingSale}
-                onClick={() => executeSale(true, cartTotalCents)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 ${
-                  pendingPrintMode
-                    ? 'bg-emerald-600 text-white hover:bg-emerald-700'
-                    : 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-100'
-                }`}
-              >
-                <Printer className="h-3.5 w-3.5" />
-                <span>{submittingSale ? t.loading : t.pos.completeWithPrint}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Thermal Receipt Modal */}
       {completedSale && (

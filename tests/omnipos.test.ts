@@ -1038,5 +1038,68 @@ test('OmniPOS Interactive Guided Tour enforces RBAC, bilingual Arabic/French par
   assert.equal(prog.lastStepByTour.welcome, undefined);
 });
 
+test('OmniPOS supports default favorites flag on products', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-fav-'));
+  const dbPath = path.join(tmpDir, 'fav.db');
+  const db = createDatabase(dbPath);
+
+  t.after(() => {
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const admin = svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+
+  const regularProd = svc.createProduct(db, admin, {
+    name_fr: 'Eau 1.5L',
+    name_ar: 'ماء 1.5 لتر',
+    purchase_price_cents: 2500,
+    unit_selling_price_cents: 3500,
+  });
+  assert.equal(regularProd.is_favorite, 0);
+
+  const favProd = svc.createProduct(db, admin, {
+    name_fr: 'Café Moulu',
+    name_ar: 'قهوة مطحونة',
+    purchase_price_cents: 45000,
+    unit_selling_price_cents: 55000,
+    is_favorite: true,
+  });
+  assert.equal(favProd.is_favorite, 1);
+
+  const updatedRegular = svc.updateProduct(
+    db,
+    admin,
+    regularProd.id,
+    { is_favorite: true },
+    true
+  );
+  assert.equal(updatedRegular.is_favorite, 1);
+
+  const removedFav = svc.updateProduct(
+    db,
+    admin,
+    favProd.id,
+    { is_favorite: false },
+    true
+  );
+  assert.equal(removedFav.is_favorite, 0);
+
+  assert.ok(translations.ar.prod.favorites.length > 0);
+  assert.ok(translations.fr.prod.favorites.length > 0);
+  assert.ok(translations.ar.prod.addToFavorites.length > 0);
+  assert.ok(translations.fr.prod.addToFavorites.length > 0);
+});
+
+
 
 

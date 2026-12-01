@@ -47,65 +47,16 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
     const posDigitClass = `${posBaseBtn} border-[#C6D8ED] bg-white text-2xl xl:text-[26px] font-black text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83] active:bg-[#D8E7FA] active:scale-[0.95] active:shadow-inner tabular-nums`;
     const posBackspaceClass = `${posBaseBtn} border-[#0B203D] bg-[#102D55] text-white hover:bg-[#174A83] active:bg-[#0B203D] active:scale-[0.95] active:shadow-inner`;
     const posClearClass = `${posBaseBtn} border-red-300 bg-red-50 text-2xl xl:text-[26px] font-black text-[#DC2626] hover:bg-red-100 hover:border-red-400 active:bg-red-200 active:scale-[0.95] active:shadow-inner`;
-    const posAddSubClass = `${posBaseBtn} border-[#1D4ED8] bg-[#2563EB] text-2xl xl:text-3xl font-black text-white hover:bg-[#1D4ED8] active:bg-[#1E40AF] active:scale-[0.95] active:shadow-inner`;
-    const posMulDivClass = `${posBaseBtn} border-[#102D55] bg-[#174A83] text-2xl xl:text-3xl font-black text-white hover:bg-[#1E5CA3] active:bg-[#102D55] active:scale-[0.95] active:shadow-inner`;
-    const posEqualsClass = `${posBaseBtn} row-span-2 border-[#006B47] bg-[#00875A] text-3xl xl:text-4xl font-black text-white hover:bg-[#059669] active:bg-[#047857] active:scale-[0.96] active:shadow-inner`;
-
-    const operatorDisabled = !onStepPlus && !canStepQty;
+    const posValideClass = `${posBaseBtn} font-sans border-[#006B47] bg-[#00875A] text-xs xl:text-sm font-black tracking-wide text-white hover:bg-[#059669] active:bg-[#047857] active:scale-[0.96] active:shadow-inner px-1`;
 
     return (
       <div
         dir="ltr"
-        className={`grid grid-cols-4 gap-2 select-none ${
+        className={`grid grid-cols-3 gap-2 select-none ${
           fillHeight ? 'h-full grid-rows-5' : ''
         }`}
       >
-        {/* Row 1: C ÷ × Backspace */}
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-label={clearLabel}
-          title={clearLabel}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onKeyPress('CLEAR')}
-          className={posClearClass}
-        >
-          C
-        </button>
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-label="Divide"
-          disabled={!onDivide}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onDivide}
-          className={`${posMulDivClass} disabled:opacity-45 disabled:cursor-not-allowed`}
-        >
-          ÷
-        </button>
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-label="Multiply"
-          disabled={!onMultiply}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onMultiply}
-          className={`${posMulDivClass} disabled:opacity-45 disabled:cursor-not-allowed`}
-        >
-          ×
-        </button>
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-label="Backspace"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onKeyPress('BACKSPACE')}
-          className={posBackspaceClass}
-        >
-          <Delete className="h-6 w-6 stroke-[2.5]" />
-        </button>
-
-        {/* Row 2: 7 8 9 − */}
+        {/* Row 1: 7 8 9 */}
         {['7', '8', '9'].map((digit) => (
           <button
             key={digit}
@@ -118,19 +69,8 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
             {digit}
           </button>
         ))}
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-label="Subtract"
-          disabled={operatorDisabled && !onStepMinus}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onStepMinus}
-          className={`${posAddSubClass} disabled:opacity-45 disabled:cursor-not-allowed`}
-        >
-          −
-        </button>
 
-        {/* Row 3: 4 5 6 + */}
+        {/* Row 2: 4 5 6 */}
         {['4', '5', '6'].map((digit) => (
           <button
             key={digit}
@@ -143,19 +83,8 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
             {digit}
           </button>
         ))}
-        <button
-          type="button"
-          tabIndex={-1}
-          aria-label="Add"
-          disabled={operatorDisabled && !onStepPlus}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onStepPlus}
-          className={`${posAddSubClass} disabled:opacity-45 disabled:cursor-not-allowed`}
-        >
-          +
-        </button>
 
-        {/* Row 4: 1 2 3 = (row-span-2) */}
+        {/* Row 3: 1 2 3 */}
         {['1', '2', '3'].map((digit) => (
           <button
             key={digit}
@@ -168,19 +97,8 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
             {digit}
           </button>
         ))}
-        <button
-          type="button"
-          tabIndex={-1}
-          title={doneLabel || 'OK'}
-          aria-label={doneLabel || 'OK'}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onDone}
-          className={posEqualsClass}
-        >
-          =
-        </button>
 
-        {/* Row 5: 0 00 . (col 4 occupied by =) */}
+        {/* Row 4: 0 00 . */}
         <button
           type="button"
           tabIndex={-1}
@@ -213,6 +131,40 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
           }`}
         >
           .
+        </button>
+
+        {/* Row 5: C, Backspace (Delete), VALIDE */}
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={clearLabel}
+          title={clearLabel}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => onKeyPress('CLEAR')}
+          className={posClearClass}
+        >
+          C
+        </button>
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label="Backspace"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => onKeyPress('BACKSPACE')}
+          className={posBackspaceClass}
+        >
+          <Delete className="h-6 w-6 stroke-[2.5]" />
+        </button>
+        <button
+          type="button"
+          tabIndex={-1}
+          title={doneLabel || 'VALIDE'}
+          aria-label={doneLabel || 'VALIDE'}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={onDone}
+          className={posValideClass}
+        >
+          VALIDE
         </button>
       </div>
     );

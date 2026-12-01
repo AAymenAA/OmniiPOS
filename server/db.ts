@@ -81,6 +81,7 @@ export function initializeSchema(db: DatabaseSync): void {
       allow_decimal INTEGER NOT NULL DEFAULT 0,
       expiration_date TEXT,
       is_active INTEGER NOT NULL DEFAULT 1,
+      is_favorite INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -317,6 +318,12 @@ export function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_return_items_product ON return_items(product_id);
     CREATE INDEX IF NOT EXISTS idx_expenses_sp_date ON expenses(supplier_payment_id, expense_date);
   `);
+
+  const productColumns = db.prepare('PRAGMA table_info(products)').all() as Array<{ name: string }>;
+  if (!productColumns.some((col) => col.name === 'is_favorite')) {
+    db.exec('ALTER TABLE products ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0;');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_products_favorite ON products(is_favorite);');
 
   const insertSetting = db.prepare(
     'INSERT OR IGNORE INTO application_settings (key, value) VALUES (?, ?)'

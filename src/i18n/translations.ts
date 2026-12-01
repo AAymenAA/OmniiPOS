@@ -125,6 +125,8 @@ export const translations = {
       completeSale: 'Valider la vente',
       sellWithoutPrint: 'Sans impression [F8]',
       sellWithPrint: 'Avec impression [F9]',
+      sellWithoutPrintLabel: 'Sans impression',
+      sellWithPrintLabel: 'Avec impression',
       completeWithoutPrint: 'Valider sans imprimer [F8]',
       completeWithPrint: 'Valider & Imprimer [F9]',
       packBadge: 'Pack',
@@ -134,7 +136,7 @@ export const translations = {
       goToCashRegister: 'Ouvrir la caisse',
       barcodeNotFound: 'Code-barres introuvable dans le catalogue actif.',
       saleSuccess: 'Vente enregistrée avec succès !',
-      shortcutsHint: 'Raccourcis : F1 Recherche · F4 Vider · F8 Sans impr. · F12 / F9 Imprimer · Échap Fermer',
+      shortcutsHint: 'Raccourcis : F1 Recherche · F4 Vider · F8 Sans impr. · F9 Avec impr. · Échap Fermer',
       cashierPriceLocked: 'Prix verrouillés (mode caissier)',
       allCategories: 'Toutes les catégories',
       uncategorized: 'Sans catégorie',
@@ -248,6 +250,9 @@ export const translations = {
       nextPage: 'Suivant',
       totalItems: 'produits',
       barcodeSearchPlaceholder: 'Scanner ou chercher code-barres...',
+      favorites: 'Favoris',
+      addToFavorites: 'Ajouter aux favoris',
+      builtInCategory: 'Par défaut',
     },
 
     // Inventory
@@ -318,6 +323,8 @@ export const translations = {
       partial: 'Partielle',
       unpaid: 'Impayée',
       submitPurchase: "Enregistrer l'achat & Mettre à jour stock",
+      searchPlaceholder: 'Chercher par nom ou code-barres...',
+      scanBarcodeBtn: 'Scanner',
     },
 
     // Expenses
@@ -574,6 +581,8 @@ export const translations = {
       completeSale: 'تأكيد البيع وطباعة الوصل',
       sellWithoutPrint: 'بيع بدون طباعة [F8]',
       sellWithPrint: 'بيع مع الطباعة [F9]',
+      sellWithoutPrintLabel: 'بيع بدون طباعة',
+      sellWithPrintLabel: 'بيع مع الطباعة',
       completeWithoutPrint: 'تأكيد بدون طباعة [F8]',
       completeWithPrint: 'تأكيد مع الطباعة [F9]',
       packBadge: 'حزمة/علبة',
@@ -583,7 +592,7 @@ export const translations = {
       goToCashRegister: 'فتح الصندوق',
       barcodeNotFound: 'الباركود غير مسجل في قاعدة المنتجات النشطة.',
       saleSuccess: 'تم تسجيل الفاتورة وتحديث المخزون بنجاح!',
-      shortcutsHint: 'اختصارات: F1 بحث · F4 إفراغ · F8 بدون طباعة · F12 / F9 مع الطباعة · Esc إغلاق',
+      shortcutsHint: 'اختصارات: F1 بحث · F4 إفراغ · F8 بدون طباعة · F9 مع الطباعة · Esc إغلاق',
       cashierPriceLocked: 'الأسعار مقفلة (صلاحية كاشير)',
       allCategories: 'كل الفئات',
       uncategorized: 'بدون فئة',
@@ -694,6 +703,9 @@ export const translations = {
       nextPage: 'التالي',
       totalItems: 'منتج',
       barcodeSearchPlaceholder: 'امسح أو ابحث بالباركود...',
+      favorites: 'المفضلة',
+      addToFavorites: 'إضافة إلى المفضلة',
+      builtInCategory: 'افتراضية',
     },
 
     inv: {
@@ -761,6 +773,8 @@ export const translations = {
       partial: 'مدفوعة جزئياً',
       unpaid: 'غير مدفوعة',
       submitPurchase: 'حفظ المشتريات وتحديث المخزون',
+      searchPlaceholder: 'ابحث باسم المنتج أو امسح الباركود...',
+      scanBarcodeBtn: 'مسح',
     },
 
     exp: {

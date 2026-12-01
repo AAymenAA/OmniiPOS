@@ -274,12 +274,12 @@ export const TOUR_DEFINITIONS: TourDefinition[] = [
         targetSelector: '[data-tour="pos-checkout-actions"]',
         placement: 'top',
         title: {
-          ar: 'إتمام البيع والطباعة [F12] / [F9]',
-          fr: 'Encaissement & impression [F12] / [F9]',
+          ar: 'إتمام البيع [F9] / [F8]',
+          fr: 'Encaissement [F9] / [F8]',
         },
         description: {
-          ar: 'استخدم "طباعة الفاتورة [F12]" لإدخال المبلغ المستلم وحساب الباقي وطباعة الوصل، أو "بيع بدون طباعة [F8]" للحفظ المباشر، و[F4] لإفراغ السلة.',
-          fr: 'Utilisez « Imprimer facture [F12] » pour saisir le montant reçu et imprimer le ticket, « Vendre sans imprimer [F8] » pour encaisser vite, ou [F4] pour vider.',
+          ar: 'استخدم "بيع مع الطباعة [F9]" لإتمام البيع وعرض الفاتورة وطباعتها (اضغط F9 مجدداً للإغلاق)، أو "بيع بدون طباعة [F8]" للحفظ المباشر، و[F4] لإفراغ السلة.',
+          fr: 'Utilisez « Avec impression [F9] » pour valider et afficher/imprimer le ticket (appuyez encore sur F9 pour fermer), « Sans impression [F8] » pour encaisser vite, ou [F4] pour vider.',
         },
       },
     ],

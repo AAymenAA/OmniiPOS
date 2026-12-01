@@ -587,6 +587,7 @@ export interface ProductInput {
   allow_decimal?: boolean | number;
   expiration_date?: string | null;
   is_active?: boolean | number;
+  is_favorite?: boolean | number;
 }
 
 export function createProduct(db: DatabaseSync, actor: User, input: ProductInput): Product {
@@ -622,8 +623,8 @@ export function createProduct(db: DatabaseSync, actor: User, input: ProductInput
           name_fr, name_ar, category_id, description, unit_barcode,
           purchase_price_cents, unit_selling_price_cents, has_pack,
           pack_barcode, pack_selling_price_cents, units_per_pack,
-          min_stock_qty, stock_qty, allow_decimal, expiration_date, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          min_stock_qty, stock_qty, allow_decimal, expiration_date, is_active, is_favorite
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         nameFr,
@@ -641,7 +642,8 @@ export function createProduct(db: DatabaseSync, actor: User, input: ProductInput
         initialStock,
         allowDecimal,
         input.expiration_date?.trim() || null,
-        input.is_active === false || input.is_active === 0 ? 0 : 1
+        input.is_active === false || input.is_active === 0 ? 0 : 1,
+        input.is_favorite === true || input.is_favorite === 1 ? 1 : 0
       );
 
     const productId = Number(res.lastInsertRowid);
@@ -726,7 +728,7 @@ export function updateProduct(
         purchase_price_cents = ?, unit_selling_price_cents = ?, has_pack = ?,
         pack_barcode = ?, pack_selling_price_cents = ?, units_per_pack = ?,
         min_stock_qty = ?, allow_decimal = ?, expiration_date = ?, is_active = ?,
-        updated_at = datetime('now')
+        is_favorite = ?, updated_at = datetime('now')
        WHERE id = ?`
     ).run(
       nameFr,
@@ -744,6 +746,7 @@ export function updateProduct(
       input.allow_decimal !== undefined ? (input.allow_decimal ? 1 : 0) : existing.allow_decimal,
       input.expiration_date !== undefined ? input.expiration_date?.trim() || null : existing.expiration_date,
       input.is_active !== undefined ? (input.is_active ? 1 : 0) : existing.is_active,
+      input.is_favorite !== undefined ? (input.is_favorite ? 1 : 0) : (existing.is_favorite ?? 0),
       productId
     );
 
