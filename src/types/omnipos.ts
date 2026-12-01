@@ -1,0 +1,333 @@
+export type Language = 'fr' | 'ar';
+
+export type UserRole = 'admin' | 'manager' | 'cashier' | 'inventory_manager';
+
+export type PermissionKey =
+  | 'dashboard.view'
+  | 'pos.sell'
+  | 'invoices.view'
+  | 'invoices.reprint'
+  | 'products.view'
+  | 'products.manage'
+  | 'products.edit_price'
+  | 'inventory.view'
+  | 'inventory.adjust'
+  | 'returns.create'
+  | 'returns.view'
+  | 'suppliers.view'
+  | 'suppliers.manage'
+  | 'purchases.view'
+  | 'purchases.create'
+  | 'expenses.view'
+  | 'expenses.manage'
+  | 'cash.manage'
+  | 'cash.history'
+  | 'reports.view'
+  | 'reports.export'
+  | 'users.manage'
+  | 'settings.manage'
+  | 'backup.manage'
+  | 'audit.view';
+
+export interface User {
+  id: number;
+  username: string;
+  full_name: string;
+  role: UserRole;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Category {
+  id: number;
+  name_fr: string;
+  name_ar: string;
+  created_at: string;
+}
+
+export interface Product {
+  id: number;
+  name_fr: string;
+  name_ar: string;
+  category_id: number | null;
+  category_name_fr?: string;
+  category_name_ar?: string;
+  description: string | null;
+  unit_barcode: string | null;
+  purchase_price_cents: number;
+  unit_selling_price_cents: number;
+  has_pack: number;
+  pack_barcode: string | null;
+  pack_selling_price_cents: number | null;
+  units_per_pack: number;
+  min_stock_qty: number;
+  stock_qty: number;
+  damaged_qty: number;
+  allow_decimal: number;
+  expiration_date: string | null;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export type StockMovementType =
+  | 'initial'
+  | 'addition'
+  | 'reduction'
+  | 'adjustment'
+  | 'purchase'
+  | 'sale'
+  | 'return_sellable'
+  | 'return_damaged'
+  | 'damaged'
+  | 'lost'
+  | 'transfer';
+
+export interface StockMovement {
+  id: number;
+  product_id: number;
+  product_name_fr?: string;
+  product_name_ar?: string;
+  movement_type: StockMovementType;
+  quantity_delta: number;
+  previous_stock: number;
+  new_stock: number;
+  reference_type: string | null;
+  reference_id: number | null;
+  user_id: number;
+  user_name_snapshot: string;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface Supplier {
+  id: number;
+  name: string;
+  phone: string | null;
+  address: string | null;
+  email: string | null;
+  notes: string | null;
+  opening_balance_cents: number;
+  current_balance_cents: number;
+  is_active: number;
+  created_at: string;
+}
+
+export interface PurchaseItem {
+  id?: number;
+  purchase_invoice_id?: number;
+  product_id: number;
+  product_name_snapshot: string;
+  qty: number;
+  unit_cost_cents: number;
+  line_total_cents: number;
+}
+
+export interface PurchaseInvoice {
+  id: number;
+  invoice_number: string;
+  supplier_id: number;
+  supplier_name?: string;
+  supplier_ref: string | null;
+  user_id: number;
+  user_name?: string;
+  total_cents: number;
+  paid_cents: number;
+  remaining_cents: number;
+  costing_policy: string;
+  status: 'paid' | 'partial' | 'unpaid';
+  invoice_date: string;
+  notes: string | null;
+  created_at: string;
+  items?: PurchaseItem[];
+}
+
+export interface SupplierPayment {
+  id: number;
+  supplier_id: number;
+  supplier_name?: string;
+  purchase_invoice_id: number | null;
+  user_id: number;
+  user_name?: string;
+  cash_session_id: number | null;
+  amount_cents: number;
+  payment_date: string;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface SaleItem {
+  id: number;
+  sale_id: number;
+  product_id: number;
+  product_name_snapshot: string;
+  barcode_scanned: string | null;
+  is_pack: number;
+  units_per_pack_snapshot: number;
+  qty: number;
+  base_units_deducted: number;
+  unit_price_cents: number;
+  unit_cost_cents_snapshot: number;
+  line_total_cents: number;
+}
+
+export interface SaleInvoice {
+  id: number;
+  invoice_number: string;
+  user_id: number;
+  cashier_name_snapshot: string;
+  cash_session_id: number | null;
+  total_cents: number;
+  amount_received_cents: number;
+  change_cents: number;
+  payment_method: 'cash';
+  created_at: string;
+  items?: SaleItem[];
+}
+
+export interface ReturnItem {
+  id?: number;
+  return_invoice_id?: number;
+  product_id: number;
+  product_name_snapshot: string;
+  qty: number;
+  unit_price_cents: number;
+  line_total_cents: number;
+  condition: 'sellable' | 'damaged';
+}
+
+export interface ReturnInvoice {
+  id: number;
+  return_number: string;
+  user_id: number;
+  user_name_snapshot: string;
+  cash_session_id: number | null;
+  total_cents: number;
+  notes: string | null;
+  created_at: string;
+  items?: ReturnItem[];
+}
+
+export type ExpenseCategory =
+  | 'rent'
+  | 'electricity'
+  | 'water'
+  | 'transport'
+  | 'maintenance'
+  | 'salaries'
+  | 'supplier_payment'
+  | 'other';
+
+export interface Expense {
+  id: number;
+  category: ExpenseCategory;
+  amount_cents: number;
+  description: string;
+  expense_date: string;
+  user_id: number;
+  user_name?: string;
+  cash_session_id: number | null;
+  supplier_payment_id: number | null;
+  created_at: string;
+}
+
+export interface CashSession {
+  id: number;
+  user_id: number;
+  user_name_snapshot: string;
+  opened_at: string;
+  closed_at: string | null;
+  opening_cash_cents: number;
+  opening_float_cents: number;
+  cash_sales_cents: number;
+  cash_returns_cents: number;
+  cash_expenses_cents: number;
+  supplier_payments_cents: number;
+  expected_cash_cents: number;
+  actual_cash_cents: number | null;
+  difference_cents: number | null;
+  status: 'open' | 'closed';
+  notes: string | null;
+}
+
+export interface ApplicationSettings {
+  store_name: string;
+  store_address: string;
+  store_phone: string;
+  store_logo_url: string;
+  currency: string;
+  default_language: Language;
+  receipt_paper_width: '58mm' | '80mm';
+  receipt_footer_fr: string;
+  receipt_footer_ar: string;
+  allow_negative_stock: string; // 'true' | 'false'
+  costing_policy: 'last_cost' | 'weighted_average' | 'keep_existing';
+  expiry_alert_days: string;
+  invoice_prefix: string;
+  return_prefix: string;
+  purchase_prefix: string;
+  auto_backup_enabled: string; // 'true' | 'false'
+  auto_backup_interval_hours: string;
+}
+
+export interface AuditLog {
+  id: number;
+  user_id: number | null;
+  username_snapshot: string;
+  action: string;
+  entity_type: string;
+  entity_id: string | null;
+  details_json: string | null;
+  created_at: string;
+}
+
+export interface BackupEntry {
+  id: number;
+  filename: string;
+  file_path: string;
+  size_bytes: number;
+  created_by: string;
+  status: string;
+  created_at: string;
+}
+
+export interface CsvImportError {
+  rowNumber: number;
+  name: string;
+  barcode: string | null;
+  reason: string;
+}
+
+export interface CsvImportResult {
+  totalRows: number;
+  created: number;
+  updated: number;
+  skipped: number;
+  categoriesCreated: number;
+  totalErrors: number;
+  errors: CsvImportError[];
+}
+
+export type TourId = 'welcome' | 'pos' | 'products' | 'inventory' | 'invoices' | 'reports';
+
+export interface UserTourProgress {
+  firstLoginCompleted: boolean;
+  completedTours: TourId[];
+  dismissedTours: TourId[];
+  lastStepByTour: Partial<Record<TourId, number>>;
+  updatedAt: string;
+}
+
+export type TourProgressStore = Record<string, UserTourProgress>;
+
+declare global {
+  interface Window {
+    omniposDesktop?: {
+      isElectron: boolean;
+      platform: string;
+      getTourProgress?: () => Promise<TourProgressStore>;
+      saveTourProgress?: (data: TourProgressStore) => Promise<boolean>;
+    };
+  }
+}

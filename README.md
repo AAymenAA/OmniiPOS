@@ -1,0 +1,2 @@
+# OmniPOS
+A supermarket system 

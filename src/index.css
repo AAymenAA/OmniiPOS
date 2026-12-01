@@ -1,0 +1,215 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-latin: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-arabic: 'Cairo', 'Plus Jakarta Sans', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html[dir="ltr"] body {
+    font-family: var(--font-latin);
+  }
+
+  html[dir="rtl"] body {
+    font-family: var(--font-arabic);
+  }
+
+  .font-mono,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* Comprehensive Dark Theme across all screen modules (never affects thermal print) */
+@media screen {
+  html.dark {
+    color-scheme: dark;
+  }
+
+  html.dark body {
+    background-color: #0f172a;
+    color: #f1f5f9;
+  }
+
+  html.dark .bg-white {
+    background-color: #1e293b;
+  }
+
+  html.dark .bg-slate-50,
+  html.dark .bg-slate-50\/70 {
+    background-color: #0f172a;
+  }
+
+  html.dark .bg-slate-100 {
+    background-color: #334155;
+  }
+
+  html.dark .bg-slate-900 {
+    background-color: #020617;
+  }
+
+  html.dark .hover\:bg-slate-50:hover,
+  html.dark .hover\:bg-slate-100:hover {
+    background-color: #334155;
+  }
+
+  html.dark .hover\:bg-slate-800:hover {
+    background-color: #1e293b;
+  }
+
+  html.dark .text-slate-900 {
+    color: #f8fafc;
+  }
+
+  html.dark .text-slate-800 {
+    color: #f1f5f9;
+  }
+
+  html.dark .text-slate-700 {
+    color: #e2e8f0;
+  }
+
+  html.dark .text-slate-600 {
+    color: #cbd5e1;
+  }
+
+  html.dark .text-slate-500,
+  html.dark .text-slate-400 {
+    color: #94a3b8;
+  }
+
+  html.dark .border-slate-100,
+  html.dark .border-slate-200,
+  html.dark .border-slate-300 {
+    border-color: #334155;
+  }
+
+  html.dark .divide-slate-100 > :not(:last-child),
+  html.dark .divide-slate-200 > :not(:last-child) {
+    border-color: #334155;
+  }
+
+  html.dark input,
+  html.dark select,
+  html.dark textarea {
+    background-color: #0f172a;
+    color: #f1f5f9;
+    border-color: #475569;
+  }
+
+  html.dark input::placeholder,
+  html.dark textarea::placeholder {
+    color: #64748b;
+  }
+
+  html.dark input:disabled,
+  html.dark select:disabled {
+    background-color: #1e293b;
+    color: #64748b;
+  }
+
+  html.dark .bg-emerald-50 {
+    background-color: rgba(6, 78, 59, 0.35);
+  }
+
+  html.dark .border-emerald-200,
+  html.dark .border-emerald-100 {
+    border-color: rgba(16, 185, 129, 0.35);
+  }
+
+  html.dark .text-emerald-700,
+  html.dark .text-emerald-800,
+  html.dark .text-emerald-900 {
+    color: #6ee7b7;
+  }
+
+  html.dark .bg-amber-50 {
+    background-color: rgba(120, 53, 15, 0.35);
+  }
+
+  html.dark .border-amber-200,
+  html.dark .border-amber-300 {
+    border-color: rgba(245, 158, 11, 0.35);
+  }
+
+  html.dark .text-amber-700,
+  html.dark .text-amber-900 {
+    color: #fcd34d;
+  }
+
+  html.dark .bg-red-50 {
+    background-color: rgba(127, 29, 29, 0.35);
+  }
+
+  html.dark .border-red-200 {
+    border-color: rgba(239, 68, 68, 0.35);
+  }
+
+  html.dark .text-red-600,
+  html.dark .text-red-700 {
+    color: #fca5a5;
+  }
+
+  /* Keep thermal receipt preview crisp white paper even in dark mode */
+  html.dark .receipt-paper {
+    background-color: #ffffff !important;
+    color: #0f172a !important;
+    border-color: #cbd5e1 !important;
+  }
+
+  html.dark .receipt-paper .text-slate-700,
+  html.dark .receipt-paper .text-slate-600 {
+    color: #334155 !important;
+  }
+}
+
+/* Thermal Receipt & Report Printing Rules */
+@media print {
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  @page {
+    margin: 6mm;
+  }
+
+  .thermal-58mm {
+    width: 58mm !important;
+    max-width: 58mm !important;
+    margin: 0 auto !important;
+    font-size: 10px !important;
+    line-height: 1.35 !important;
+  }
+
+  .thermal-80mm {
+    width: 80mm !important;
+    max-width: 80mm !important;
+    margin: 0 auto !important;
+    font-size: 11px !important;
+    line-height: 1.4 !important;
+  }
+}

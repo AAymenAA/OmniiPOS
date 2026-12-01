@@ -1,0 +1,329 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Edit2, Plus, Shield, X } from 'lucide-react';
+import { useApp } from '../context/AppContext';
+import { apiRequest } from '../services/api';
+import type { AuditLog, PermissionKey, User, UserRole } from '../types/omnipos';
+import { formatDateTime } from '../utils/format';
+
+export const UsersPage: React.FC = () => {
+  const { lang, t, notify } = useApp();
+  const [tab, setTab] = useState<'users' | 'permissions' | 'audit'>('users');
+  const [users, setUsers] = useState<User[]>([]);
+  const [rolePermissions, setRolePermissions] = useState<Record<string, PermissionKey[]>>({});
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [showModal, setShowModal] = useState(false);
+  const [editing, setEditing] = useState<User | null>(null);
+
+  const [form, setForm] = useState({
+    username: '',
+    full_name: '',
+    password: '',
+    role: 'cashier' as UserRole,
+    is_active: true,
+  });
+
+  const loadData = useCallback(async () => {
+    try {
+      const [usersRes, logs] = await Promise.all([
+        apiRequest<{ users: User[]; rolePermissions: Record<string, PermissionKey[]> }>('/users'),
+        apiRequest<AuditLog[]>('/audit-logs').catch(() => [] as AuditLog[]),
+      ]);
+      setUsers(usersRes.users);
+      setRolePermissions(usersRes.rolePermissions);
+      setAuditLogs(logs);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load users');
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const openCreate = () => {
+    setEditing(null);
+    setForm({ username: '', full_name: '', password: '', role: 'cashier', is_active: true });
+    setShowModal(true);
+  };
+
+  const openEdit = (u: User) => {
+    setEditing(u);
+    setForm({
+      username: u.username,
+      full_name: u.full_name,
+      password: '',
+      role: u.role,
+      is_active: Boolean(u.is_active),
+    });
+    setShowModal(true);
+  };
+
+  const submitUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      if (editing) {
+        await apiRequest(`/users/${editing.id}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            full_name: form.full_name,
+            role: form.role,
+            is_active: form.is_active ? 1 : 0,
+            password: form.password || undefined,
+          }),
+        });
+      } else {
+        await apiRequest('/users', {
+          method: 'POST',
+          body: JSON.stringify({
+            username: form.username,
+            full_name: form.full_name,
+            password: form.password,
+            role: form.role,
+          }),
+        });
+      }
+      setShowModal(false);
+      notify('success', t.saveBtn);
+      loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to save user');
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 text-xs">
+          <button
+            type="button"
+            onClick={() => setTab('users')}
+            className={`rounded-lg px-3.5 py-2 font-medium ${
+              tab === 'users' ? 'bg-slate-900 text-white' : 'text-slate-600'
+            }`}
+          >
+            {t.nav.users}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('permissions')}
+            className={`rounded-lg px-3.5 py-2 font-medium ${
+              tab === 'permissions' ? 'bg-slate-900 text-white' : 'text-slate-600'
+            }`}
+          >
+            {t.usr.permissionsMatrix}
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('audit')}
+            className={`rounded-lg px-3.5 py-2 font-medium ${
+              tab === 'audit' ? 'bg-slate-900 text-white' : 'text-slate-600'
+            }`}
+          >
+            {t.usr.auditLogs}
+          </button>
+        </div>
+
+        {tab === 'users' && (
+          <button
+            type="button"
+            onClick={openCreate}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+          >
+            <Plus className="h-4 w-4" />
+            <span>{t.usr.newUser}</span>
+          </button>
+        )}
+      </div>
+
+      {tab === 'users' && (
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
+              <tr>
+                <th className="px-4 py-3 text-start">{t.username}</th>
+                <th className="px-4 py-3 text-start">{t.fullName}</th>
+                <th className="px-4 py-3 text-start">{t.usr.role}</th>
+                <th className="px-4 py-3 text-start">{t.status}</th>
+                <th className="px-4 py-3 text-end">{t.actions}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {users.map((u) => (
+                <tr key={u.id} className="hover:bg-slate-50">
+                  <td className="px-4 py-3 font-mono font-semibold text-slate-900">{u.username}</td>
+                  <td className="px-4 py-3 text-slate-700">{u.full_name}</td>
+                  <td className="px-4 py-3 text-xs font-medium text-slate-700">
+                    {t.roles[u.role]}
+                  </td>
+                  <td className="px-4 py-3 text-xs">
+                    <span className={u.is_active ? 'text-emerald-700 font-medium' : 'text-red-600'}>
+                      {u.is_active ? t.active : t.inactive}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-end">
+                    <button
+                      type="button"
+                      onClick={() => openEdit(u)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      <Edit2 className="h-3.5 w-3.5" />
+                      <span>{t.editBtn}</span>
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {tab === 'permissions' && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {Object.entries(rolePermissions).map(([role, perms]) => (
+            <div key={role} className="rounded-xl border border-slate-200 bg-white p-5">
+              <div className="flex items-center gap-2 font-semibold text-sm text-slate-900 mb-3">
+                <Shield className="h-4 w-4 text-emerald-600" />
+                <span>{t.roles[role as UserRole] || role}</span>
+              </div>
+              <div className="font-mono text-xs text-slate-600 leading-relaxed">
+                {perms.join(' · ')}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === 'audit' && (
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                <tr>
+                  <th className="px-4 py-3 text-start">{t.date}</th>
+                  <th className="px-4 py-3 text-start">{t.username}</th>
+                  <th className="px-4 py-3 text-start">{t.usr.action}</th>
+                  <th className="px-4 py-3 text-start">{t.usr.entity}</th>
+                  <th className="px-4 py-3 text-start">{t.notes}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {auditLogs.map((log) => (
+                  <tr key={log.id} className="hover:bg-slate-50">
+                    <td className="px-4 py-2.5 tabular-nums text-slate-500">
+                      {formatDateTime(log.created_at, lang)}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono font-medium">{log.username_snapshot}</td>
+                    <td className="px-4 py-2.5 font-mono text-slate-900">{log.action}</td>
+                    <td className="px-4 py-2.5 font-mono text-slate-600">
+                      {log.entity_type} {log.entity_id ? `#${log.entity_id}` : ''}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500 max-w-md truncate">
+                      {log.details_json || '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {showModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form
+            onSubmit={submitUser}
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
+              <h3 className="text-sm font-semibold text-slate-900">
+                {editing ? t.usr.editUser : t.usr.newUser}
+              </h3>
+              <button type="button" onClick={() => setShowModal(false)}>
+                <X className="h-4 w-4 text-slate-500" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3">
+              {!editing && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {t.username}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={3}
+                    value={form.username}
+                    onChange={(e) => setForm({ ...form, username: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">{t.fullName}</label>
+                <input
+                  type="text"
+                  required
+                  value={form.full_name}
+                  onChange={(e) => setForm({ ...form, full_name: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">{t.usr.role}</label>
+                <select
+                  value={form.role}
+                  onChange={(e) => setForm({ ...form, role: e.target.value as UserRole })}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm bg-white"
+                >
+                  <option value="admin">{t.roles.admin}</option>
+                  <option value="manager">{t.roles.manager}</option>
+                  <option value="cashier">{t.roles.cashier}</option>
+                  <option value="inventory_manager">{t.roles.inventory_manager}</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {editing ? t.usr.resetPassword : t.password}
+                </label>
+                <input
+                  type="password"
+                  required={!editing}
+                  minLength={editing ? undefined : 6}
+                  value={form.password}
+                  onChange={(e) => setForm({ ...form, password: e.target.value })}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
+                />
+              </div>
+              {editing && (
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.is_active}
+                    onChange={(e) => setForm({ ...form, is_active: e.target.checked })}
+                    className="rounded border-slate-300 text-emerald-600"
+                  />
+                  <span>{t.active}</span>
+                </label>
+              )}
+            </div>
+            <div className="border-t border-slate-200 px-5 py-3.5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowModal(false)}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium"
+              >
+                {t.cancelBtn}
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white"
+              >
+                {t.saveBtn}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

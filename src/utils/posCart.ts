@@ -1,0 +1,135 @@
+import type { Product } from '../types/omnipos';
+
+export interface PosCartLine {
+  key: string;
+  product: Product;
+  isPack: boolean;
+  qty: number;
+  unitPriceCents: number;
+  barcodeScanned: string | null;
+}
+
+export interface TieredLinePricing {
+  qty: number;
+  packsCount: number;
+  remainderUnits: number;
+  unitsPerPack: number;
+  unitPriceCents: number;
+  packPriceCents: number;
+  lineTotalCents: number;
+  hasPackPricing: boolean;
+}
+
+export function calculateTieredLinePricing(
+  product: Pick<
+    Product,
+    'has_pack' | 'units_per_pack' | 'unit_selling_price_cents' | 'pack_selling_price_cents'
+  >,
+  qty: number
+): TieredLinePricing {
+  const cleanQty = Math.max(0, Math.round(qty * 1000) / 1000);
+  const unitPriceCents = product.unit_selling_price_cents;
+
+  if (product.has_pack && product.units_per_pack >= 2) {
+    const unitsPerPack = product.units_per_pack;
+    const packPriceCents = Number(
+      product.pack_selling_price_cents ?? unitPriceCents * unitsPerPack
+    );
+    const packsCount = Math.floor((cleanQty + 1e-9) / unitsPerPack);
+    const remainderUnits = Math.max(
+      0,
+      Math.round((cleanQty - packsCount * unitsPerPack) * 1000) / 1000
+    );
+    const lineTotalCents =
+      packsCount * packPriceCents + Math.round(remainderUnits * unitPriceCents);
+
+    return {
+      qty: cleanQty,
+      packsCount,
+      remainderUnits,
+      unitsPerPack,
+      unitPriceCents,
+      packPriceCents,
+      lineTotalCents,
+      hasPackPricing: packsCount > 0,
+    };
+  }
+
+  return {
+    qty: cleanQty,
+    packsCount: 0,
+    remainderUnits: cleanQty,
+    unitsPerPack: 1,
+    unitPriceCents,
+    packPriceCents: unitPriceCents,
+    lineTotalCents: Math.round(cleanQty * unitPriceCents),
+    hasPackPricing: false,
+  };
+}
+
+export interface ProductCategoryGroup {
+  categoryKey: string;
+  categoryId: number | null;
+  categoryName: string;
+  products: Product[];
+}
+
+export function groupNoBarcodeProductsByCategory(
+  products: Product[],
+  lang: 'fr' | 'ar',
+  uncategorizedLabel: string
+): ProductCategoryGroup[] {
+  return groupProductsByCategory(
+    products.filter((p) => !p.unit_barcode && !p.pack_barcode),
+    lang,
+    uncategorizedLabel
+  );
+}
+
+export function groupProductsByCategory(
+  products: Product[],
+  lang: 'fr' | 'ar',
+  uncategorizedLabel: string
+): ProductCategoryGroup[] {
+  const groupsMap = new Map<string, ProductCategoryGroup>();
+  const locale = lang === 'ar' ? 'ar' : 'fr';
+
+  for (const product of products) {
+    const hasCat = product.category_id != null;
+    const categoryKey = hasCat ? String(product.category_id) : 'uncategorized';
+    const rawName = lang === 'ar'
+      ? product.category_name_ar || product.category_name_fr
+      : product.category_name_fr || product.category_name_ar;
+    const categoryName = hasCat && rawName?.trim() ? rawName.trim() : uncategorizedLabel;
+
+    let group = groupsMap.get(categoryKey);
+    if (!group) {
+      group = {
+        categoryKey,
+        categoryId: product.category_id ?? null,
+        categoryName,
+        products: [],
+      };
+      groupsMap.set(categoryKey, group);
+    }
+    group.products.push(product);
+  }
+
+  const groups = Array.from(groupsMap.values());
+  for (const group of groups) {
+    group.products.sort((a, b) => {
+      const nameA = lang === 'ar' ? a.name_ar || a.name_fr : a.name_fr || a.name_ar;
+      const nameB = lang === 'ar' ? b.name_ar || b.name_fr : b.name_fr || b.name_ar;
+      return nameA.localeCompare(nameB, locale);
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.categoryKey === 'uncategorized' && b.categoryKey !== 'uncategorized') return 1;
+    if (b.categoryKey === 'uncategorized' && a.categoryKey !== 'uncategorized') return -1;
+    return a.categoryName.localeCompare(b.categoryName, locale);
+  });
+
+  return groups;
+}
+

@@ -1,0 +1,348 @@
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { ApplicationSettings } from '../src/types/omnipos.ts';
+
+export const DEFAULT_SETTINGS: ApplicationSettings = {
+  store_name: 'OmniPOS Market',
+  store_address: 'Alger, Algérie',
+  store_phone: '+213 550 00 00 00',
+  store_logo_url: '',
+  currency: 'DZD',
+  default_language: 'ar',
+  receipt_paper_width: '80mm',
+  receipt_footer_fr: 'Merci pour votre visite ! À bientôt.',
+  receipt_footer_ar: 'شكراً لزيارتكم! نرحب بكم دائماً.',
+  allow_negative_stock: 'false',
+  costing_policy: 'last_cost',
+  expiry_alert_days: '30',
+  invoice_prefix: 'FAC',
+  return_prefix: 'RET',
+  purchase_prefix: 'ACH',
+  auto_backup_enabled: 'true',
+  auto_backup_interval_hours: '24',
+};
+
+export function createDatabase(dbFilePath: string): DatabaseSync {
+  if (dbFilePath !== ':memory:') {
+    const dir = path.dirname(dbFilePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  }
+
+  const db = new DatabaseSync(dbFilePath);
+  db.exec('PRAGMA foreign_keys = ON;');
+  if (dbFilePath !== ':memory:') {
+    db.exec('PRAGMA journal_mode = WAL;');
+    db.exec('PRAGMA synchronous = NORMAL;');
+  }
+
+  initializeSchema(db);
+  return db;
+}
+
+export function initializeSchema(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      full_name TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK(role IN ('admin', 'manager', 'cashier', 'inventory_manager')),
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name_fr TEXT NOT NULL,
+      name_ar TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS products (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name_fr TEXT NOT NULL,
+      name_ar TEXT NOT NULL,
+      category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+      description TEXT,
+      unit_barcode TEXT,
+      purchase_price_cents INTEGER NOT NULL DEFAULT 0 CHECK(purchase_price_cents >= 0),
+      unit_selling_price_cents INTEGER NOT NULL DEFAULT 0 CHECK(unit_selling_price_cents >= 0),
+      has_pack INTEGER NOT NULL DEFAULT 0,
+      pack_barcode TEXT,
+      pack_selling_price_cents INTEGER CHECK(pack_selling_price_cents IS NULL OR pack_selling_price_cents >= 0),
+      units_per_pack INTEGER NOT NULL DEFAULT 1 CHECK(units_per_pack >= 1),
+      min_stock_qty REAL NOT NULL DEFAULT 5 CHECK(min_stock_qty >= 0),
+      stock_qty REAL NOT NULL DEFAULT 0,
+      damaged_qty REAL NOT NULL DEFAULT 0 CHECK(damaged_qty >= 0),
+      allow_decimal INTEGER NOT NULL DEFAULT 0,
+      expiration_date TEXT,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_products_unit_barcode
+      ON products(unit_barcode) WHERE unit_barcode IS NOT NULL AND unit_barcode != '';
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_products_pack_barcode
+      ON products(pack_barcode) WHERE pack_barcode IS NOT NULL AND pack_barcode != '';
+
+    CREATE INDEX IF NOT EXISTS idx_products_name_fr ON products(name_fr);
+    CREATE INDEX IF NOT EXISTS idx_products_name_ar ON products(name_ar);
+    CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id);
+
+    CREATE TABLE IF NOT EXISTS suppliers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      phone TEXT,
+      address TEXT,
+      email TEXT,
+      notes TEXT,
+      opening_balance_cents INTEGER NOT NULL DEFAULT 0,
+      current_balance_cents INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS cash_sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      user_name_snapshot TEXT NOT NULL,
+      opened_at TEXT NOT NULL DEFAULT (datetime('now')),
+      closed_at TEXT,
+      opening_cash_cents INTEGER NOT NULL DEFAULT 0,
+      opening_float_cents INTEGER NOT NULL DEFAULT 0,
+      cash_sales_cents INTEGER NOT NULL DEFAULT 0,
+      cash_returns_cents INTEGER NOT NULL DEFAULT 0,
+      cash_expenses_cents INTEGER NOT NULL DEFAULT 0,
+      supplier_payments_cents INTEGER NOT NULL DEFAULT 0,
+      expected_cash_cents INTEGER NOT NULL DEFAULT 0,
+      actual_cash_cents INTEGER,
+      difference_cents INTEGER,
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed')),
+      notes TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_cash_sessions_status ON cash_sessions(status);
+
+    CREATE TABLE IF NOT EXISTS purchase_invoices (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      invoice_number TEXT NOT NULL UNIQUE,
+      supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+      supplier_ref TEXT,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      total_cents INTEGER NOT NULL CHECK(total_cents >= 0),
+      paid_cents INTEGER NOT NULL DEFAULT 0 CHECK(paid_cents >= 0),
+      remaining_cents INTEGER NOT NULL DEFAULT 0 CHECK(remaining_cents >= 0),
+      costing_policy TEXT NOT NULL DEFAULT 'last_cost',
+      status TEXT NOT NULL CHECK(status IN ('paid', 'partial', 'unpaid')),
+      invoice_date TEXT NOT NULL,
+      notes TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_purchase_supplier_ref
+      ON purchase_invoices(supplier_id, supplier_ref)
+      WHERE supplier_ref IS NOT NULL AND supplier_ref != '';
+
+    CREATE TABLE IF NOT EXISTS purchase_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      purchase_invoice_id INTEGER NOT NULL REFERENCES purchase_invoices(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL REFERENCES products(id),
+      product_name_snapshot TEXT NOT NULL,
+      qty REAL NOT NULL CHECK(qty > 0),
+      unit_cost_cents INTEGER NOT NULL CHECK(unit_cost_cents >= 0),
+      line_total_cents INTEGER NOT NULL CHECK(line_total_cents >= 0)
+    );
+
+    CREATE TABLE IF NOT EXISTS supplier_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+      purchase_invoice_id INTEGER REFERENCES purchase_invoices(id),
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      cash_session_id INTEGER REFERENCES cash_sessions(id),
+      amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+      payment_date TEXT NOT NULL,
+      notes TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS sales (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      invoice_number TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      cashier_name_snapshot TEXT NOT NULL,
+      cash_session_id INTEGER REFERENCES cash_sessions(id),
+      total_cents INTEGER NOT NULL CHECK(total_cents >= 0),
+      amount_received_cents INTEGER NOT NULL CHECK(amount_received_cents >= 0),
+      change_cents INTEGER NOT NULL CHECK(change_cents >= 0),
+      payment_method TEXT NOT NULL DEFAULT 'cash' CHECK(payment_method IN ('cash')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_sales_created_at ON sales(created_at);
+    CREATE INDEX IF NOT EXISTS idx_sales_user_id ON sales(user_id);
+
+    CREATE TABLE IF NOT EXISTS sale_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL REFERENCES products(id),
+      product_name_snapshot TEXT NOT NULL,
+      barcode_scanned TEXT,
+      is_pack INTEGER NOT NULL DEFAULT 0,
+      units_per_pack_snapshot INTEGER NOT NULL DEFAULT 1,
+      qty REAL NOT NULL CHECK(qty > 0),
+      base_units_deducted REAL NOT NULL CHECK(base_units_deducted > 0),
+      unit_price_cents INTEGER NOT NULL CHECK(unit_price_cents >= 0),
+      unit_cost_cents_snapshot INTEGER NOT NULL DEFAULT 0,
+      line_total_cents INTEGER NOT NULL CHECK(line_total_cents >= 0)
+    );
+
+    CREATE TABLE IF NOT EXISTS return_invoices (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      return_number TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      user_name_snapshot TEXT NOT NULL,
+      cash_session_id INTEGER REFERENCES cash_sessions(id),
+      total_cents INTEGER NOT NULL CHECK(total_cents >= 0),
+      notes TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_returns_created_at ON return_invoices(created_at);
+
+    CREATE TABLE IF NOT EXISTS return_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      return_invoice_id INTEGER NOT NULL REFERENCES return_invoices(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL REFERENCES products(id),
+      product_name_snapshot TEXT NOT NULL,
+      qty REAL NOT NULL CHECK(qty > 0),
+      unit_price_cents INTEGER NOT NULL CHECK(unit_price_cents >= 0),
+      line_total_cents INTEGER NOT NULL CHECK(line_total_cents >= 0),
+      condition TEXT NOT NULL CHECK(condition IN ('sellable', 'damaged'))
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_movements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER NOT NULL REFERENCES products(id),
+      movement_type TEXT NOT NULL CHECK(movement_type IN (
+        'initial', 'addition', 'reduction', 'adjustment',
+        'purchase', 'sale', 'return_sellable', 'return_damaged',
+        'damaged', 'lost', 'transfer'
+      )),
+      quantity_delta REAL NOT NULL,
+      previous_stock REAL NOT NULL,
+      new_stock REAL NOT NULL,
+      reference_type TEXT,
+      reference_id INTEGER,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      user_name_snapshot TEXT NOT NULL,
+      notes TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_stock_movements_product ON stock_movements(product_id);
+    CREATE INDEX IF NOT EXISTS idx_stock_movements_created ON stock_movements(created_at);
+
+    CREATE TABLE IF NOT EXISTS expenses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      category TEXT NOT NULL CHECK(category IN (
+        'rent', 'electricity', 'water', 'transport',
+        'maintenance', 'salaries', 'supplier_payment', 'other'
+      )),
+      amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+      description TEXT NOT NULL,
+      expense_date TEXT NOT NULL,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      cash_session_id INTEGER REFERENCES cash_sessions(id),
+      supplier_payment_id INTEGER REFERENCES supplier_payments(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
+
+    CREATE TABLE IF NOT EXISTS cash_movements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cash_session_id INTEGER NOT NULL REFERENCES cash_sessions(id),
+      movement_type TEXT NOT NULL,
+      amount_cents INTEGER NOT NULL,
+      reference_type TEXT,
+      reference_id INTEGER,
+      user_id INTEGER NOT NULL REFERENCES users(id),
+      notes TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS application_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS audit_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER REFERENCES users(id),
+      username_snapshot TEXT NOT NULL,
+      action TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT,
+      details_json TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS backup_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      filename TEXT NOT NULL,
+      file_path TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      created_by TEXT NOT NULL,
+      status TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_products_active_stock ON products(is_active, stock_qty);
+    CREATE INDEX IF NOT EXISTS idx_products_active_expiry ON products(is_active, expiration_date);
+    CREATE INDEX IF NOT EXISTS idx_cash_sessions_opened_at ON cash_sessions(opened_at);
+    CREATE INDEX IF NOT EXISTS idx_purchase_invoices_date ON purchase_invoices(invoice_date);
+    CREATE INDEX IF NOT EXISTS idx_purchase_invoices_supplier ON purchase_invoices(supplier_id);
+    CREATE INDEX IF NOT EXISTS idx_purchase_items_invoice ON purchase_items(purchase_invoice_id);
+    CREATE INDEX IF NOT EXISTS idx_supplier_payments_date ON supplier_payments(payment_date);
+    CREATE INDEX IF NOT EXISTS idx_supplier_payments_supplier ON supplier_payments(supplier_id);
+    CREATE INDEX IF NOT EXISTS idx_sale_items_sale ON sale_items(sale_id);
+    CREATE INDEX IF NOT EXISTS idx_sale_items_product ON sale_items(product_id);
+    CREATE INDEX IF NOT EXISTS idx_return_items_invoice ON return_items(return_invoice_id);
+    CREATE INDEX IF NOT EXISTS idx_return_items_product ON return_items(product_id);
+    CREATE INDEX IF NOT EXISTS idx_expenses_sp_date ON expenses(supplier_payment_id, expense_date);
+  `);
+
+  const insertSetting = db.prepare(
+    'INSERT OR IGNORE INTO application_settings (key, value) VALUES (?, ?)'
+  );
+  for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
+    insertSetting.run(k, String(v));
+  }
+}
+
+export function runTransaction<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const result = fn();
+    db.exec('COMMIT;');
+    return result;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // ignore rollback failure
+    }
+    throw err;
+  }
+}
+
+export function verifyDatabaseIntegrity(db: DatabaseSync): boolean {
+  const row = db.prepare('PRAGMA integrity_check;').get() as { integrity_check: string } | undefined;
+  return row?.integrity_check === 'ok';
+}

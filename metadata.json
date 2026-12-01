@@ -1,0 +1,6 @@
+{
+  "name": "OmniPOS",
+  "description": "Intelligent Retail Point of Sale & Inventory Management System (Arabic/French, DZD)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

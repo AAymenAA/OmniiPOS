@@ -1,0 +1,297 @@
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { translations } from '../i18n/translations';
+import { apiRequest, setApiLanguage, setApiToken } from '../services/api';
+import type {
+  ApplicationSettings,
+  CashSession,
+  Language,
+  PermissionKey,
+  User,
+} from '../types/omnipos';
+
+interface ToastItem {
+  id: number;
+  type: 'success' | 'error' | 'info';
+  message: string;
+}
+
+interface ConfirmOptions {
+  title?: string;
+  message: string;
+  onConfirm: () => Promise<void> | void;
+}
+
+export type ThemeMode = 'light' | 'dark';
+
+interface AppContextValue {
+  lang: Language;
+  setLang: (lang: Language) => void;
+  theme: ThemeMode;
+  toggleTheme: () => void;
+  isFullscreen: boolean;
+  toggleFullscreen: () => void;
+  t: (typeof translations)['fr'];
+  user: User | null;
+  permissions: PermissionKey[];
+  settings: ApplicationSettings | null;
+  activeCashSession: CashSession | null;
+  needsSetup: boolean | null;
+  authLoading: boolean;
+  setSessionData: (data: {
+    user: User;
+    token: string;
+    permissions: PermissionKey[];
+    settings: ApplicationSettings;
+  }) => void;
+  logout: () => void;
+  hasPerm: (perm: PermissionKey) => boolean;
+  refreshActiveSession: () => Promise<void>;
+  refreshSettings: () => Promise<void>;
+  notify: (type: 'success' | 'error' | 'info', message: string) => void;
+  confirmAction: (opts: ConfirmOptions) => void;
+  markSetupComplete: () => void;
+}
+
+const AppContext = createContext<AppContextValue | null>(null);
+
+export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [lang, setLangState] = useState<Language>('ar');
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      return localStorage.getItem('omnipos_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => Boolean(document.fullscreenElement));
+  const [user, setUser] = useState<User | null>(null);
+  const [permissions, setPermissions] = useState<PermissionKey[]>([]);
+  const [settings, setSettings] = useState<ApplicationSettings | null>(null);
+  const [activeCashSession, setActiveCashSession] = useState<CashSession | null>(null);
+  const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [confirmState, setConfirmState] = useState<ConfirmOptions | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
+  const setLang = useCallback((nextLang: Language) => {
+    setLangState(nextLang);
+    setApiLanguage(nextLang);
+    document.documentElement.lang = nextLang;
+    document.documentElement.dir = nextLang === 'ar' ? 'rtl' : 'ltr';
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      localStorage.setItem('omnipos_theme', theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    const syncFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', syncFs);
+    return () => document.removeEventListener('fullscreenchange', syncFs);
+  }, []);
+
+  useEffect(() => {
+    setApiLanguage(lang);
+    document.documentElement.lang = lang;
+    document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+  }, [lang]);
+
+  useEffect(() => {
+    let mounted = true;
+    apiRequest<{ needsSetup: boolean; storeName: string }>('/setup/status')
+      .then((res) => {
+        if (mounted) {
+          setNeedsSetup(res.needsSetup);
+          setAuthLoading(false);
+        }
+      })
+      .catch(() => {
+        if (mounted) setAuthLoading(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const notify = useCallback((type: 'success' | 'error' | 'info', message: string) => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev, { id, type, message }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 4200);
+  }, []);
+
+  const refreshActiveSession = useCallback(async () => {
+    try {
+      const res = await apiRequest<{ session: CashSession | null }>('/cash-sessions/active');
+      setActiveCashSession(res.session);
+    } catch {
+      // ignore if unauthenticated
+    }
+  }, []);
+
+  const refreshSettings = useCallback(async () => {
+    try {
+      const s = await apiRequest<ApplicationSettings>('/settings');
+      setSettings(s);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const setSessionData = useCallback(
+    (data: {
+      user: User;
+      token: string;
+      permissions: PermissionKey[];
+      settings: ApplicationSettings;
+    }) => {
+      setApiToken(data.token);
+      setUser(data.user);
+      setPermissions(data.permissions);
+      setSettings(data.settings);
+      setNeedsSetup(false);
+      if (data.settings?.default_language === 'ar' || data.settings?.default_language === 'fr') {
+        setLang(data.settings.default_language);
+      }
+      refreshActiveSession();
+    },
+    [refreshActiveSession, setLang]
+  );
+
+  const logout = useCallback(() => {
+    setApiToken(null);
+    setUser(null);
+    setPermissions([]);
+    setActiveCashSession(null);
+  }, []);
+
+  const hasPerm = useCallback(
+    (perm: PermissionKey) => permissions.includes(perm),
+    [permissions]
+  );
+
+  const confirmAction = useCallback((opts: ConfirmOptions) => {
+    setConfirmState(opts);
+  }, []);
+
+  const markSetupComplete = useCallback(() => {
+    setNeedsSetup(false);
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      if (!document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else {
+        await document.exitFullscreen();
+      }
+    } catch {
+      notify('info', lang === 'ar' ? 'المتصفح منع وضع ملء الشاشة في هذا الإطار' : 'Fullscreen blocked by browser');
+    }
+  }, [lang, notify]);
+
+  const t = translations[lang] as (typeof translations)['fr'];
+
+  return (
+    <AppContext.Provider
+      value={{
+        lang,
+        setLang,
+        theme,
+        toggleTheme,
+        isFullscreen,
+        toggleFullscreen,
+        t,
+        user,
+        permissions,
+        settings,
+        activeCashSession,
+        needsSetup,
+        authLoading,
+        setSessionData,
+        logout,
+        hasPerm,
+        refreshActiveSession,
+        refreshSettings,
+        notify,
+        confirmAction,
+        markSetupComplete,
+      }}
+    >
+      {children}
+
+      {/* Notification Toast Stack */}
+      <div className="no-print fixed bottom-20 end-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0">
+        {toasts.map((item) => (
+          <div
+            key={item.id}
+            className={`pointer-events-auto rounded-lg border px-4 py-3 text-sm font-medium shadow-md transition-all ${
+              item.type === 'success'
+                ? 'bg-emerald-950 text-emerald-50 border-emerald-800'
+                : item.type === 'error'
+                  ? 'bg-red-950 text-red-50 border-red-800'
+                  : 'bg-slate-900 text-slate-50 border-slate-700'
+            }`}
+          >
+            {item.message}
+          </div>
+        ))}
+      </div>
+
+      {/* Confirmation Modal */}
+      {confirmState && (
+        <div className="no-print fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+            <h3 className="text-base font-semibold text-slate-900">
+              {confirmState.title || t.confirmTitle}
+            </h3>
+            <p className="mt-2 text-sm text-slate-600 leading-relaxed">{confirmState.message}</p>
+            <div className="mt-6 flex items-center justify-end gap-3">
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={() => setConfirmState(null)}
+                className="rounded-lg border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {t.cancelBtn}
+              </button>
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onClick={async () => {
+                  setConfirmBusy(true);
+                  try {
+                    await confirmState.onConfirm();
+                    setConfirmState(null);
+                  } finally {
+                    setConfirmBusy(false);
+                  }
+                }}
+                className="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {confirmBusy ? t.loading : t.confirmBtn}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </AppContext.Provider>
+  );
+};
+
+export function useApp() {
+  const ctx = useContext(AppContext);
+  if (!ctx) throw new Error('useApp must be used inside AppProvider');
+  return ctx;
+}

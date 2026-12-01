@@ -1,0 +1,432 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { Eye, Plus, Trash2, X } from 'lucide-react';
+import { NumericKeypadInput } from '../components/NumericKeypad';
+import { useApp } from '../context/AppContext';
+import { apiRequest } from '../services/api';
+import type { Product, PurchaseInvoice, Supplier } from '../types/omnipos';
+import {
+  centsToInput,
+  formatDZD,
+  formatQty,
+  inputToCents,
+  todayDateInput,
+} from '../utils/format';
+
+export const PurchasesPage: React.FC = () => {
+  const { lang, t, settings, hasPerm, refreshActiveSession, notify } = useApp();
+  const currency = settings?.currency || 'DZD';
+  const canCreate = hasPerm('purchases.create');
+
+  const [purchases, setPurchases] = useState<PurchaseInvoice[]>([]);
+  const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [detail, setDetail] = useState<PurchaseInvoice | null>(null);
+  const [showCreate, setShowCreate] = useState(false);
+
+  const [supplierId, setSupplierId] = useState('');
+  const [supplierRef, setSupplierRef] = useState('');
+  const [invoiceDate, setInvoiceDate] = useState(todayDateInput());
+  const [paidAmount, setPaidAmount] = useState('0');
+  const [payFromCash, setPayFromCash] = useState(true);
+  const [notes, setNotes] = useState('');
+
+  const [selectedProdId, setSelectedProdId] = useState('');
+  const [lineQty, setLineQty] = useState('1');
+  const [lineCost, setLineCost] = useState('0');
+  const [items, setItems] = useState<
+    Array<{ product: Product; qty: number; unitCostCents: number }>
+  >([]);
+
+  const loadData = useCallback(async () => {
+    try {
+      const [purList, supList, prodList] = await Promise.all([
+        apiRequest<PurchaseInvoice[]>('/purchases'),
+        apiRequest<Supplier[]>('/suppliers'),
+        apiRequest<Product[]>('/products?active=true'),
+      ]);
+      setPurchases(purList);
+      setSuppliers(supList);
+      setProducts(prodList);
+      if (supList.length > 0 && !supplierId) setSupplierId(String(supList[0].id));
+      if (prodList.length > 0 && !selectedProdId) {
+        setSelectedProdId(String(prodList[0].id));
+        setLineCost(centsToInput(prodList[0].purchase_price_cents));
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load purchases');
+    }
+  }, [notify, selectedProdId, supplierId]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const addItemLine = () => {
+    const prod = products.find((p) => String(p.id) === selectedProdId);
+    const q = Number.parseFloat(lineQty);
+    const costCents = inputToCents(lineCost);
+    if (!prod || Number.isNaN(q) || q <= 0 || costCents < 0) return;
+    setItems((prev) => [...prev, { product: prod, qty: q, unitCostCents: costCents }]);
+    setLineQty('1');
+  };
+
+  const totalCents = items.reduce((s, it) => s + Math.round(it.qty * it.unitCostCents), 0);
+
+  const submitPurchase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (items.length === 0 || !supplierId) return;
+    try {
+      await apiRequest('/purchases', {
+        method: 'POST',
+        body: JSON.stringify({
+          supplier_id: Number(supplierId),
+          supplier_ref: supplierRef || null,
+          invoice_date: invoiceDate,
+          paid_cents: inputToCents(paidAmount),
+          pay_from_cash_register: payFromCash,
+          notes,
+          items: items.map((it) => ({
+            product_id: it.product.id,
+            qty: it.qty,
+            unit_cost_cents: it.unitCostCents,
+          })),
+        }),
+      });
+      setShowCreate(false);
+      setItems([]);
+      setSupplierRef('');
+      setPaidAmount('0');
+      setNotes('');
+      notify('success', t.saveBtn);
+      await Promise.all([loadData(), refreshActiveSession()]);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Purchase failed');
+    }
+  };
+
+  const openDetail = async (id: number) => {
+    try {
+      const inv = await apiRequest<PurchaseInvoice>(`/purchases/${id}`);
+      setDetail(inv);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load purchase');
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex justify-end">
+        {canCreate && (
+          <button
+            type="button"
+            onClick={() => setShowCreate(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+          >
+            <Plus className="h-4 w-4" />
+            <span>{t.pur.newPurchase}</span>
+          </button>
+        )}
+      </div>
+
+      <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
+              <tr>
+                <th className="px-4 py-3 text-start font-medium">{t.receipt.invoiceNo}</th>
+                <th className="px-4 py-3 text-start font-medium">{t.pur.supplier}</th>
+                <th className="px-4 py-3 text-start font-medium">{t.pur.invoiceDate}</th>
+                <th className="px-4 py-3 text-end font-medium">{t.total}</th>
+                <th className="px-4 py-3 text-end font-medium">{t.pur.paidAmount}</th>
+                <th className="px-4 py-3 text-end font-medium">{t.pur.remainingDebt}</th>
+                <th className="px-4 py-3 text-start font-medium">{t.status}</th>
+                <th className="px-4 py-3 text-end font-medium">{t.actions}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {purchases.map((p) => (
+                <tr key={p.id} className="hover:bg-slate-50">
+                  <td className="px-4 py-3 font-mono font-semibold text-slate-900">
+                    {p.invoice_number}
+                  </td>
+                  <td className="px-4 py-3 text-slate-700">
+                    {p.supplier_name}
+                    {p.supplier_ref && (
+                      <span className="ms-2 font-mono text-xs text-slate-400">({p.supplier_ref})</span>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 font-mono text-xs text-slate-600">{p.invoice_date}</td>
+                  <td className="px-4 py-3 text-end font-mono font-semibold tabular-nums">
+                    {formatDZD(p.total_cents, lang, currency)}
+                  </td>
+                  <td className="px-4 py-3 text-end font-mono text-emerald-700 tabular-nums">
+                    {formatDZD(p.paid_cents, lang, currency)}
+                  </td>
+                  <td className="px-4 py-3 text-end font-mono text-red-600 tabular-nums">
+                    {formatDZD(p.remaining_cents, lang, currency)}
+                  </td>
+                  <td className="px-4 py-3 text-xs font-medium">
+                    {t.pur[p.status]}
+                  </td>
+                  <td className="px-4 py-3 text-end">
+                    <button
+                      type="button"
+                      onClick={() => openDetail(p.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      <span>{t.nav.invoices}</span>
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {purchases.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="py-10 text-center text-xs text-slate-400">
+                    {t.noData}
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Create Purchase Invoice Modal */}
+      {showCreate && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
+          <form
+            onSubmit={submitPurchase}
+            className="w-full max-w-3xl rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden my-8"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+              <h3 className="text-base font-semibold text-slate-900">{t.pur.newPurchase}</h3>
+              <button type="button" onClick={() => setShowCreate(false)}>
+                <X className="h-4 w-4 text-slate-500" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 max-h-[75vh] overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {t.pur.supplier}
+                  </label>
+                  <select
+                    required
+                    value={supplierId}
+                    onChange={(e) => setSupplierId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm bg-white"
+                  >
+                    {suppliers.map((s) => (
+                      <option key={s.id} value={String(s.id)}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {t.pur.supplierRef}
+                  </label>
+                  <input
+                    type="text"
+                    value={supplierRef}
+                    onChange={(e) => setSupplierRef(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {t.pur.invoiceDate}
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={invoiceDate}
+                    onChange={(e) => setInvoiceDate(e.target.value)}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
+                  />
+                </div>
+              </div>
+
+              {/* Add Item Line */}
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+                <div className="sm:col-span-5">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {t.nav.products}
+                  </label>
+                  <select
+                    value={selectedProdId}
+                    onChange={(e) => {
+                      setSelectedProdId(e.target.value);
+                      const p = products.find((x) => String(x.id) === e.target.value);
+                      if (p) setLineCost(centsToInput(p.purchase_price_cents));
+                    }}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+                  >
+                    {products.map((p) => (
+                      <option key={p.id} value={String(p.id)}>
+                        {lang === 'ar' ? p.name_ar : p.name_fr}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">{t.qty}</label>
+                  <NumericKeypadInput
+                    allowDecimal={Boolean(products.find((p) => String(p.id) === selectedProdId)?.allow_decimal)}
+                    value={lineQty}
+                    onChangeValue={setLineQty}
+                    onEnter={addItemLine}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs"
+                  />
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {t.pur.unitCost}
+                  </label>
+                  <NumericKeypadInput
+                    allowDecimal={false}
+                    value={lineCost}
+                    onChangeValue={setLineCost}
+                    onEnter={addItemLine}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <button
+                    type="button"
+                    onClick={addItemLine}
+                    className="w-full rounded-lg bg-slate-900 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                  >
+                    {t.addBtn}
+                  </button>
+                </div>
+              </div>
+
+              {/* Lines List */}
+              <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                {items.map((it, idx) => (
+                  <div key={idx} className="px-3 py-2 flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-900">
+                      {lang === 'ar' ? it.product.name_ar : it.product.name_fr}
+                    </span>
+                    <div className="flex items-center gap-4">
+                      <span className="font-mono tabular-nums">
+                        {formatQty(it.qty)} × {formatDZD(it.unitCostCents, lang, currency)}
+                      </span>
+                      <span className="font-mono font-bold tabular-nums">
+                        {formatDZD(Math.round(it.qty * it.unitCostCents), lang, currency)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setItems((prev) => prev.filter((_, i) => i !== idx))}
+                        className="text-slate-400 hover:text-red-600"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {items.length === 0 && (
+                  <div className="py-6 text-center text-xs text-slate-400">{t.noData}</div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {t.pur.paidAmount}
+                  </label>
+                  <NumericKeypadInput
+                    allowDecimal={false}
+                    value={paidAmount}
+                    onChangeValue={setPaidAmount}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
+                  />
+                  <label className="mt-2 inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={payFromCash}
+                      onChange={(e) => setPayFromCash(e.target.checked)}
+                      className="rounded border-slate-300 text-emerald-600"
+                    />
+                    <span>{t.sup.payFromCash}</span>
+                  </label>
+                </div>
+
+                <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 space-y-1 text-xs">
+                  <div className="flex justify-between">
+                    <span>{t.total}:</span>
+                    <span className="font-mono font-bold tabular-nums">
+                      {formatDZD(totalCents, lang, currency)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-red-600">
+                    <span>{t.pur.remainingDebt}:</span>
+                    <span className="font-mono font-bold tabular-nums">
+                      {formatDZD(Math.max(0, totalCents - inputToCents(paidAmount)), lang, currency)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="border-t border-slate-200 px-6 py-4 flex justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setShowCreate(false)}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium"
+              >
+                {t.cancelBtn}
+              </button>
+              <button
+                type="submit"
+                disabled={items.length === 0}
+                className="rounded-lg bg-emerald-600 px-5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-45"
+              >
+                {t.pur.submitPurchase}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Purchase Detail Modal */}
+      {detail && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
+              <h3 className="text-sm font-semibold text-slate-900">
+                {detail.invoice_number} — {detail.supplier_name}
+              </h3>
+              <button type="button" onClick={() => setDetail(null)}>
+                <X className="h-4 w-4 text-slate-500" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                {detail.items?.map((it, i) => (
+                  <div key={i} className="p-2.5 flex justify-between">
+                    <span className="font-medium">{it.product_name_snapshot}</span>
+                    <span className="font-mono tabular-nums">
+                      {formatQty(it.qty)} × {formatDZD(it.unit_cost_cents, lang, currency)} ={' '}
+                      {formatDZD(it.line_total_cents, lang, currency)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <div className="flex justify-between font-bold text-sm pt-2">
+                <span>{t.total}</span>
+                <span className="font-mono tabular-nums">
+                  {formatDZD(detail.total_cents, lang, currency)}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
