@@ -18,15 +18,21 @@ import {
 } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
 import { useApp } from '../context/AppContext';
-import { apiRequest } from '../services/api';
+import { ApiError, apiRequest } from '../services/api';
 import type { Category, CsvImportResult, Product } from '../types/omnipos';
 import { generateSampleCsvTemplate, parseProductCsv, type ParsedCsvResult } from '../utils/csvProducts';
 import {
-  centsToInput,
   formatDZD,
   formatQty,
   inputToCents,
 } from '../utils/format';
+import {
+  createEditProductForm,
+  createEmptyProductForm,
+  type ProductFormState,
+  validateProductForm,
+  validateRequiredText,
+} from '../utils/formValidation';
 
 const PAGE_SIZE = 100;
 
@@ -69,25 +75,8 @@ export const ProductsPage: React.FC = () => {
   const [catAr, setCatAr] = useState('');
 
   // Product form
-  const [form, setForm] = useState({
-    name_fr: '',
-    name_ar: '',
-    category_id: '',
-    description: '',
-    unit_barcode: '',
-    purchase_price: '0',
-    unit_selling_price: '0',
-    has_pack: false,
-    pack_barcode: '',
-    pack_selling_price: '0',
-    units_per_pack: '6',
-    min_stock_qty: '5',
-    initial_stock_qty: '0',
-    allow_decimal: false,
-    expiration_date: '',
-    is_active: true,
-    is_favorite: false,
-  });
+  const [form, setForm] = useState<ProductFormState>(createEmptyProductForm);
+  const [extraBarcodeDraft, setExtraBarcodeDraft] = useState('');
 
   const loadData = useCallback(async () => {
     try {
@@ -108,80 +97,75 @@ export const ProductsPage: React.FC = () => {
 
   const openCreate = () => {
     setEditing(null);
-    setForm({
-      name_fr: '',
-      name_ar: '',
-      category_id: categories[0] ? String(categories[0].id) : '',
-      description: '',
-      unit_barcode: '',
-      purchase_price: '0',
-      unit_selling_price: '0',
-      has_pack: false,
-      pack_barcode: '',
-      pack_selling_price: '0',
-      units_per_pack: '6',
-      min_stock_qty: '5',
-      initial_stock_qty: '0',
-      allow_decimal: false,
-      expiration_date: '',
-      is_active: true,
-      is_favorite: false,
-    });
+    setExtraBarcodeDraft('');
+    setForm(createEmptyProductForm());
     setShowModal(true);
   };
 
   const openEdit = (p: Product) => {
     setEditing(p);
-    setForm({
-      name_fr: p.name_fr,
-      name_ar: p.name_ar,
-      category_id: p.category_id ? String(p.category_id) : '',
-      description: p.description || '',
-      unit_barcode: p.unit_barcode || '',
-      purchase_price: centsToInput(p.purchase_price_cents),
-      unit_selling_price: centsToInput(p.unit_selling_price_cents),
-      has_pack: Boolean(p.has_pack),
-      pack_barcode: p.pack_barcode || '',
-      pack_selling_price: centsToInput(p.pack_selling_price_cents),
-      units_per_pack: String(p.units_per_pack || 6),
-      min_stock_qty: String(p.min_stock_qty ?? 0),
-      initial_stock_qty: '0',
-      allow_decimal: Boolean(p.allow_decimal),
-      expiration_date: p.expiration_date || '',
-      is_active: Boolean(p.is_active),
-      is_favorite: Boolean(p.is_favorite),
-    });
+    setExtraBarcodeDraft('');
+    setForm(createEditProductForm(p));
     setShowModal(true);
+  };
+
+  const mergeExtraBarcodes = (existing: string[], rawInput: string): string[] => {
+    const tokens = rawInput
+      .split(/[\r\n,;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const primary = form.unit_barcode.trim();
+    const pack = form.has_pack ? form.pack_barcode.trim() : '';
+    const next = [...existing];
+    for (const code of tokens) {
+      if (code === primary || code === pack || next.includes(code)) continue;
+      next.push(code);
+    }
+    return next;
+  };
+
+  const addExtraBarcodeFromDraft = () => {
+    if (!extraBarcodeDraft.trim()) return;
+    setForm((prev) => ({
+      ...prev,
+      extra_barcodes: mergeExtraBarcodes(prev.extra_barcodes, extraBarcodeDraft),
+    }));
+    setExtraBarcodeDraft('');
   };
 
   const submitProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    const validationError = validateProductForm(
+      form,
+      { isEditing: Boolean(editing), canEditPrice },
+      t
+    );
+    if (validationError) {
+      notify('error', validationError);
+      return;
+    }
     const unitsPerPack = form.has_pack ? Number.parseInt(form.units_per_pack, 10) : 1;
-    if (form.has_pack && (Number.isNaN(unitsPerPack) || unitsPerPack < 2)) {
-      notify('error', `${t.prod.unitsPerPack} >= 2`);
-      return;
-    }
-    const minStock = form.min_stock_qty.trim() === '' ? 0 : Number.parseFloat(form.min_stock_qty);
-    if (Number.isNaN(minStock) || minStock < 0) {
-      notify('error', `${t.prod.minStock} >= 0`);
-      return;
-    }
-    const initialStock = editing ? 0 : Number.parseFloat(form.initial_stock_qty || '0');
-    if (!editing && (Number.isNaN(initialStock) || initialStock < 0)) {
-      notify('error', `${t.prod.initialStock} >= 0`);
-      return;
-    }
+    const minStock = Number.parseFloat(form.min_stock_qty);
+    const initialStock =
+      editing || form.initial_stock_qty.trim() === ''
+        ? 0
+        : Number.parseFloat(form.initial_stock_qty);
     try {
+      const mergedExtraBarcodes = extraBarcodeDraft.trim()
+        ? mergeExtraBarcodes(form.extra_barcodes, extraBarcodeDraft)
+        : form.extra_barcodes;
+
       const payload = {
-        name_fr: form.name_fr,
-        name_ar: form.name_ar || form.name_fr,
+        name_fr: form.name_fr.trim(),
+        name_ar: form.name_ar.trim() || form.name_fr.trim(),
         category_id: form.category_id ? Number(form.category_id) : null,
         description: form.description || null,
-        unit_barcode: form.unit_barcode || null,
+        unit_barcode: form.unit_barcode.trim() || null,
+        extra_barcodes: mergedExtraBarcodes,
         purchase_price_cents: inputToCents(form.purchase_price),
         unit_selling_price_cents: inputToCents(form.unit_selling_price),
         has_pack: form.has_pack,
-        pack_barcode: form.has_pack ? form.pack_barcode || null : null,
+        pack_barcode: form.has_pack ? form.pack_barcode.trim() || null : null,
         pack_selling_price_cents: form.has_pack ? inputToCents(form.pack_selling_price) : null,
         units_per_pack: unitsPerPack,
         min_stock_qty: minStock,
@@ -211,12 +195,70 @@ export const ProductsPage: React.FC = () => {
     }
   };
 
+  const handleExportCsv = () => {
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const headers = [
+      'ID',
+      'Name (FR)',
+      'Name (AR)',
+      'Barcode',
+      'Category',
+      'Purchase Price (DA)',
+      'Selling Price (DA)',
+      'Stock Qty',
+      'Has Pack',
+      'Units Per Pack',
+      'Pack Selling Price (DA)',
+      'Pack Barcode',
+      'Min Stock',
+      'Status',
+    ];
+
+    const rows = filtered.map((p) => {
+      const cat = categories.find((c) => c.id === p.category_id);
+      const catName = cat ? (lang === 'ar' ? cat.name_ar : cat.name_fr) : '';
+      return [
+        p.id,
+        `"${String(p.name_fr || '').replace(/"/g, '""')}"`,
+        `"${String(p.name_ar || '').replace(/"/g, '""')}"`,
+        `"${String(p.unit_barcode || '').replace(/"/g, '""')}"`,
+        `"${String(catName).replace(/"/g, '""')}"`,
+        (p.purchase_price_cents / 100).toFixed(2),
+        (p.unit_selling_price_cents / 100).toFixed(2),
+        p.stock_qty,
+        p.has_pack ? 'Yes' : 'No',
+        p.units_per_pack,
+        p.pack_selling_price_cents ? (p.pack_selling_price_cents / 100).toFixed(2) : '',
+        `"${String(p.pack_barcode || '').replace(/"/g, '""')}"`,
+        p.min_stock_qty,
+        p.is_active ? 'Active' : 'Inactive',
+      ].join(',');
+    });
+
+    const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', `omnipos-products-${dateStr}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    notify('success', t.prod.exportSuccess);
+  };
+
   const submitCategory = async (e: React.FormEvent) => {
     e.preventDefault();
+    const catError = validateRequiredText(catFr, `${t.prod.newCategory} (FR)`, t);
+    if (catError) {
+      notify('error', catError);
+      return;
+    }
     try {
       await apiRequest('/categories', {
         method: 'POST',
-        body: JSON.stringify({ name_fr: catFr, name_ar: catAr || catFr }),
+        body: JSON.stringify({ name_fr: catFr.trim(), name_ar: catAr.trim() || catFr.trim() }),
       });
       setCatFr('');
       setCatAr('');
@@ -235,6 +277,26 @@ export const ProductsPage: React.FC = () => {
           loadData();
         } catch (err) {
           notify('error', err instanceof Error ? err.message : 'Failed');
+        }
+      },
+    });
+  };
+
+  const handleDeleteProduct = (p: Product) => {
+    const productName = lang === 'ar' ? p.name_ar : p.name_fr;
+    confirmAction({
+      message: `${t.prod.confirmDeleteProduct} (${productName})`,
+      onConfirm: async () => {
+        try {
+          await apiRequest(`/products/${p.id}`, { method: 'DELETE' });
+          notify('success', t.prod.productDeleted);
+          await loadData();
+        } catch (err) {
+          if (err instanceof ApiError && err.code === 'PRODUCT_IN_USE') {
+            notify('error', t.prod.productInUseError);
+          } else {
+            notify('error', err instanceof Error ? err.message : 'Failed');
+          }
         }
       },
     });
@@ -324,7 +386,8 @@ export const ProductsPage: React.FC = () => {
       const anyMatch = products.some(
         (p) =>
           (p.unit_barcode && p.unit_barcode.toLowerCase().includes(lower)) ||
-          (p.pack_barcode && p.pack_barcode.toLowerCase().includes(lower))
+          (p.pack_barcode && p.pack_barcode.toLowerCase().includes(lower)) ||
+          (p.extra_barcodes?.some((b) => b.toLowerCase().includes(lower)) ?? false)
       );
       if (!anyMatch) {
         notify('error', `${t.pos.barcodeNotFound} (${code})`);
@@ -371,7 +434,8 @@ export const ProductsPage: React.FC = () => {
       if (bq) {
         const unitMatch = p.unit_barcode && p.unit_barcode.toLowerCase().includes(bq);
         const packMatch = p.pack_barcode && p.pack_barcode.toLowerCase().includes(bq);
-        if (!unitMatch && !packMatch) return false;
+        const extraMatch = p.extra_barcodes?.some((b) => b.toLowerCase().includes(bq)) ?? false;
+        if (!unitMatch && !packMatch && !extraMatch) return false;
       }
       if (!q) return true;
       return (
@@ -379,6 +443,7 @@ export const ProductsPage: React.FC = () => {
         p.name_ar.toLowerCase().includes(q) ||
         (p.unit_barcode && p.unit_barcode.toLowerCase().includes(q)) ||
         (p.pack_barcode && p.pack_barcode.toLowerCase().includes(q)) ||
+        (p.extra_barcodes?.some((b) => b.toLowerCase().includes(q)) ?? false) ||
         (p.description && p.description.toLowerCase().includes(q))
       );
     });
@@ -386,9 +451,17 @@ export const ProductsPage: React.FC = () => {
     if (!bq) return matches;
     return matches.sort((a, b) => {
       const aExact =
-        a.unit_barcode?.toLowerCase() === bq || a.pack_barcode?.toLowerCase() === bq ? 0 : 1;
+        a.unit_barcode?.toLowerCase() === bq ||
+        a.pack_barcode?.toLowerCase() === bq ||
+        (a.extra_barcodes?.some((x) => x.toLowerCase() === bq) ?? false)
+          ? 0
+          : 1;
       const bExact =
-        b.unit_barcode?.toLowerCase() === bq || b.pack_barcode?.toLowerCase() === bq ? 0 : 1;
+        b.unit_barcode?.toLowerCase() === bq ||
+        b.pack_barcode?.toLowerCase() === bq ||
+        (b.extra_barcodes?.some((x) => x.toLowerCase() === bq) ?? false)
+          ? 0
+          : 1;
       return aExact - bExact;
     });
   }, [products, catFilter, search, barcodeSearch]);
@@ -481,6 +554,14 @@ export const ProductsPage: React.FC = () => {
             </button>
             <button
               type="button"
+              onClick={handleExportCsv}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-4 w-4 text-emerald-600" />
+              <span>{t.prod.exportCsv}</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setShowCatModal(true)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
             >
@@ -533,7 +614,24 @@ export const ProductsPage: React.FC = () => {
                     {lang === 'ar' ? p.category_name_ar || '—' : p.category_name_fr || '—'}
                   </td>
                   <td className="px-4 py-3 font-mono text-xs text-slate-600">
-                    <div>{p.unit_barcode || t.prod.noBarcode}</div>
+                    <div>
+                      {p.unit_barcode ||
+                        (p.extra_barcodes && p.extra_barcodes.length > 0
+                          ? p.extra_barcodes[0]
+                          : t.prod.noBarcode)}
+                    </div>
+                    {p.extra_barcodes && p.extra_barcodes.length > 0 && (
+                      <div className="mt-0.5 flex flex-wrap gap-1">
+                        {(p.unit_barcode ? p.extra_barcodes : p.extra_barcodes.slice(1)).map((code) => (
+                          <span
+                            key={code}
+                            className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600"
+                          >
+                            +{code}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     {p.has_pack === 1 && p.pack_barcode && (
                       <div className="text-[11px] text-emerald-700">{p.pack_barcode}</div>
                     )}
@@ -569,14 +667,24 @@ export const ProductsPage: React.FC = () => {
                   </td>
                   {canManage && (
                     <td className="px-4 py-3 text-end">
-                      <button
-                        type="button"
-                        onClick={() => openEdit(p)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                      >
-                        <Edit2 className="h-3.5 w-3.5" />
-                        <span>{t.editBtn}</span>
-                      </button>
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEdit(p)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                        >
+                          <Edit2 className="h-3.5 w-3.5" />
+                          <span>{t.editBtn}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteProduct(p)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>{t.deleteBtn}</span>
+                        </button>
+                      </div>
                     </td>
                   )}
                 </tr>
@@ -625,6 +733,7 @@ export const ProductsPage: React.FC = () => {
       {showModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
           <form
+            noValidate
             onSubmit={submitProduct}
             className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden my-8"
           >
@@ -649,6 +758,7 @@ export const ProductsPage: React.FC = () => {
                   required
                   value={form.name_fr}
                   onChange={(e) => setForm({ ...form, name_fr: e.target.value })}
+                  placeholder={t.placeholders.nameFr}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                 />
               </div>
@@ -659,8 +769,73 @@ export const ProductsPage: React.FC = () => {
                   type="text"
                   value={form.name_ar}
                   onChange={(e) => setForm({ ...form, name_ar: e.target.value })}
+                  placeholder={t.placeholders.nameAr}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">{t.prod.unitBarcode}</label>
+                <input
+                  type="text"
+                  value={form.unit_barcode}
+                  onChange={(e) => setForm({ ...form, unit_barcode: e.target.value })}
+                  placeholder={t.placeholders.barcodeOptional}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t.prod.additionalBarcodes}
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={extraBarcodeDraft}
+                    onChange={(e) => setExtraBarcodeDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        addExtraBarcodeFromDraft();
+                      }
+                    }}
+                    placeholder={t.prod.additionalBarcodePlaceholder}
+                    className="w-full min-w-0 rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={addExtraBarcodeFromDraft}
+                    className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>{t.prod.addBarcodeBtn}</span>
+                  </button>
+                </div>
+                {form.extra_barcodes.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {form.extra_barcodes.map((code) => (
+                      <span
+                        key={code}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700"
+                      >
+                        <span>{code}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setForm((prev) => ({
+                              ...prev,
+                              extra_barcodes: prev.extra_barcodes.filter((c) => c !== code),
+                            }))
+                          }
+                          className="text-slate-400 hover:text-red-600"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div>
@@ -680,12 +855,13 @@ export const ProductsPage: React.FC = () => {
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">{t.prod.unitBarcode}</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t.prod.expirationDate}
+                </label>
                 <input
-                  type="text"
-                  value={form.unit_barcode}
-                  onChange={(e) => setForm({ ...form, unit_barcode: e.target.value })}
-                  placeholder={t.prod.noBarcode}
+                  type="date"
+                  value={form.expiration_date}
+                  onChange={(e) => setForm({ ...form, expiration_date: e.target.value })}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                 />
               </div>
@@ -700,6 +876,7 @@ export const ProductsPage: React.FC = () => {
                   disabled={Boolean(editing && !canEditPrice)}
                   value={form.purchase_price}
                   onChangeValue={(val) => setForm({ ...form, purchase_price: val })}
+                  placeholder={t.placeholders.purchasePrice}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm disabled:bg-slate-100"
                 />
               </div>
@@ -714,6 +891,7 @@ export const ProductsPage: React.FC = () => {
                   disabled={Boolean(editing && !canEditPrice)}
                   value={form.unit_selling_price}
                   onChangeValue={(val) => setForm({ ...form, unit_selling_price: val })}
+                  placeholder={t.placeholders.sellingPrice}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm disabled:bg-slate-100"
                 />
               </div>
@@ -725,6 +903,7 @@ export const ProductsPage: React.FC = () => {
                   required
                   value={form.min_stock_qty}
                   onChangeValue={(val) => setForm({ ...form, min_stock_qty: val })}
+                  placeholder={t.placeholders.minStock}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                 />
               </div>
@@ -738,22 +917,11 @@ export const ProductsPage: React.FC = () => {
                     allowDecimal={form.allow_decimal}
                     value={form.initial_stock_qty}
                     onChangeValue={(val) => setForm({ ...form, initial_stock_qty: val })}
+                    placeholder={t.placeholders.initialStock}
                     className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                   />
                 </div>
               )}
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  {t.prod.expirationDate}
-                </label>
-                <input
-                  type="date"
-                  value={form.expiration_date}
-                  onChange={(e) => setForm({ ...form, expiration_date: e.target.value })}
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
-                />
-              </div>
 
               <div className="sm:col-span-2 flex flex-wrap items-center gap-4 pt-2">
                 <button
@@ -816,6 +984,7 @@ export const ProductsPage: React.FC = () => {
                       type="text"
                       value={form.pack_barcode}
                       onChange={(e) => setForm({ ...form, pack_barcode: e.target.value })}
+                      placeholder={t.placeholders.packBarcode}
                       className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm"
                     />
                   </div>
@@ -828,6 +997,7 @@ export const ProductsPage: React.FC = () => {
                       required
                       value={form.units_per_pack}
                       onChangeValue={(val) => setForm({ ...form, units_per_pack: val })}
+                      placeholder={t.placeholders.unitsPerPack}
                       className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm"
                     />
                   </div>
@@ -841,6 +1011,7 @@ export const ProductsPage: React.FC = () => {
                       disabled={Boolean(editing && !canEditPrice)}
                       value={form.pack_selling_price}
                       onChangeValue={(val) => setForm({ ...form, pack_selling_price: val })}
+                      placeholder={t.placeholders.packSellingPrice}
                       className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-sm disabled:bg-slate-100"
                     />
                   </div>
@@ -882,20 +1053,20 @@ export const ProductsPage: React.FC = () => {
               </button>
             </div>
             <div className="p-5 space-y-4">
-              <form onSubmit={submitCategory} className="space-y-2.5">
+              <form noValidate onSubmit={submitCategory} className="space-y-2.5">
                 <input
                   type="text"
                   required
                   value={catFr}
                   onChange={(e) => setCatFr(e.target.value)}
-                  placeholder={`${t.prod.newCategory} (FR)`}
+                  placeholder={t.placeholders.categoryFr}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                 />
                 <input
                   type="text"
                   value={catAr}
                   onChange={(e) => setCatAr(e.target.value)}
-                  placeholder={`${t.prod.newCategory} (AR)`}
+                  placeholder={t.placeholders.categoryAr}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                 />
                 <button

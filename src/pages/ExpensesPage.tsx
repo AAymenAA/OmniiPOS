@@ -9,6 +9,7 @@ import {
   inputToCents,
   todayDateInput,
 } from '../utils/format';
+import { validateNumericInput, validateRequiredText } from '../utils/formValidation';
 
 export const ExpensesPage: React.FC = () => {
   const { lang, t, settings, hasPerm, refreshActiveSession, notify } = useApp();
@@ -58,18 +59,32 @@ export const ExpensesPage: React.FC = () => {
 
   const submitExpense = async (e: React.FormEvent) => {
     e.preventDefault();
-    const amountCents = inputToCents(form.amount);
-    if (amountCents <= 0) {
-      notify('error', `${t.exp.amount} > 0`);
+    const amtErr = validateNumericInput(form.amount, t.exp.amount, t, {
+      required: true,
+      min: 0,
+      strictPositive: true,
+    });
+    if (amtErr) {
+      notify('error', amtErr);
       return;
     }
+    const descErr = validateRequiredText(form.description, t.exp.description, t);
+    if (descErr) {
+      notify('error', descErr);
+      return;
+    }
+    if (!form.expense_date) {
+      notify('error', `${t.validation.requiredField}: ${t.date}`);
+      return;
+    }
+    const amountCents = inputToCents(form.amount);
     try {
       await apiRequest('/expenses', {
         method: 'POST',
         body: JSON.stringify({
           category: form.category,
           amount_cents: amountCents,
-          description: form.description,
+          description: form.description.trim(),
           expense_date: form.expense_date,
           deduct_from_cash_register: form.deduct_from_cash_register,
           supplier_id: form.category === 'supplier_payment' && form.supplier_id ? Number(form.supplier_id) : undefined,
@@ -186,6 +201,7 @@ export const ExpensesPage: React.FC = () => {
       {showModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form
+            noValidate
             onSubmit={submitExpense}
             className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden"
           >
@@ -244,6 +260,7 @@ export const ExpensesPage: React.FC = () => {
                   required
                   value={form.amount}
                   onChangeValue={(val) => setForm({ ...form, amount: val })}
+                  placeholder={t.placeholders.amount}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                 />
               </div>
@@ -257,6 +274,7 @@ export const ExpensesPage: React.FC = () => {
                   required
                   value={form.description}
                   onChange={(e) => setForm({ ...form, description: e.target.value })}
+                  placeholder={t.placeholders.expenseDesc}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                 />
               </div>

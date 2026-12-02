@@ -71,6 +71,18 @@ export function createApiRouter(ctx: DbContext) {
     };
   };
 
+  const requireAdmin: express.RequestHandler = (req, res, next) => {
+    if (!req.currentUser) {
+      res.status(401).json({ error: 'Authentication required' });
+      return;
+    }
+    if (req.currentUser.role !== 'admin') {
+      res.status(403).json({ error: 'Administrator access required', code: 'FORBIDDEN' });
+      return;
+    }
+    next();
+  };
+
   router.get('/health', (_req, res) => {
     res.json({ ok: true, timestamp: new Date().toISOString(), cache: cache.getStats() });
   });
@@ -146,6 +158,40 @@ export function createApiRouter(ctx: DbContext) {
       const updated = svc.updateSettings(ctx.db, req.currentUser!, req.body || {});
       await cache.onSettingsUpdated(updated);
       res.json(updated);
+    })
+  );
+
+  // Admin-only Data Management
+  router.post(
+    '/data-management/delete-all-products',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const result = svc.deleteAllProducts(ctx.db, req.currentUser!);
+      await cache.invalidateAll();
+      res.json(result);
+    })
+  );
+
+  router.post(
+    '/data-management/reset-all-stock',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const result = svc.resetAllStockToZero(ctx.db, req.currentUser!);
+      await cache.onStockAdjusted();
+      res.json(result);
+    })
+  );
+
+  router.post(
+    '/data-management/reset-negative-stock',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const result = svc.resetNegativeStockToZero(ctx.db, req.currentUser!);
+      await cache.onStockAdjusted();
+      res.json(result);
     })
   );
 
@@ -263,11 +309,57 @@ export function createApiRouter(ctx: DbContext) {
     })
   );
 
+  router.delete(
+    '/products/:id',
+    requireAuth,
+    requirePermission('products.manage'),
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid product ID');
+      const result = svc.deleteProduct(ctx.db, req.currentUser!, id);
+      await cache.onProductDeleted();
+      res.json(result);
+    })
+  );
+
   // Inventory
-  router.get('/inventory/movements', requireAuth, requirePermission('inventory.view'), (req, res) => {
-    const productId = req.query.productId ? Number.parseInt(String(req.query.productId), 10) : undefined;
-    res.json(svc.listStockMovements(ctx.db, productId));
-  });
+  router.get(
+    '/inventory/stock',
+    requireAuth,
+    requirePermission('inventory.view'),
+    asyncHandler(async (req, res) => {
+      const search = String(req.query.search || '').trim();
+      const alertsOnly = req.query.alertsOnly === 'true';
+      const page = req.query.page ? Number.parseInt(String(req.query.page), 10) || 1 : 1;
+      const pageSize = req.query.pageSize ? Number.parseInt(String(req.query.pageSize), 10) || 50 : 50;
+      const data = await cache.getInventoryStock(
+        { search, alertsOnly, page, pageSize },
+        () => svc.listInventoryStock(ctx.db, { search, alertsOnly, page, pageSize })
+      );
+      res.json(data);
+    })
+  );
+
+  router.get(
+    '/inventory/movements',
+    requireAuth,
+    requirePermission('inventory.view'),
+    asyncHandler(async (req, res) => {
+      const productId = req.query.productId ? Number.parseInt(String(req.query.productId), 10) : undefined;
+      if (req.query.paginated === 'true') {
+        const search = String(req.query.search || '').trim();
+        const page = req.query.page ? Number.parseInt(String(req.query.page), 10) || 1 : 1;
+        const pageSize = req.query.pageSize ? Number.parseInt(String(req.query.pageSize), 10) || 50 : 50;
+        const data = await cache.getInventoryMovementsPage(
+          { productId, search, page, pageSize },
+          () => svc.listStockMovementsPage(ctx.db, { productId, search, page, pageSize })
+        );
+        res.json(data);
+        return;
+      }
+      res.json(svc.listStockMovements(ctx.db, productId));
+    })
+  );
 
   router.post(
     '/inventory/adjust',

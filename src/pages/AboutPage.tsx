@@ -11,6 +11,7 @@ import {
   RotateCcw,
   ShieldCheck,
   ShoppingCart,
+  Users,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { useTour } from '../tours/TourProvider';
@@ -159,6 +160,32 @@ export const AboutPage: React.FC = () => {
         <div className="mt-5 pt-5 border-t border-slate-100 text-xs text-slate-500 flex items-center gap-2">
           <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
           <span>{t.about.subtitle}</span>
+        </div>
+      </div>
+
+      {/* Modérateurs */}
+      <div className="rounded-xl border border-slate-200 bg-white p-6">
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-900 mb-4">
+          <Users className="h-4 w-4 text-emerald-600 shrink-0" />
+          <span>Modérateurs</span>
+        </h3>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {[
+            { name: 'Lamoudi Isra', initials: 'LI' },
+            { name: 'Bendjellab Aymen', initials: 'BA' },
+          ].map((mod) => (
+            <div
+              key={mod.name}
+              className="flex items-center gap-3 rounded-lg border border-slate-100 bg-slate-50 px-4 py-3"
+            >
+              <div className="h-9 w-9 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-xs font-bold text-emerald-600 shrink-0">
+                {mod.initials}
+              </div>
+              <span dir="ltr" className="text-sm font-semibold text-slate-900">
+                {mod.name}
+              </span>
+            </div>
+          ))}
         </div>
       </div>
 

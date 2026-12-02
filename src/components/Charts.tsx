@@ -36,14 +36,16 @@ export const SalesBarChart: React.FC<BarChartProps> = ({ data, emptyText }) => {
               onMouseLeave={() => setHoveredIdx(null)}
             >
               {isHovered && (
-                <div className="absolute -top-2 z-10 -translate-y-full whitespace-nowrap rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white shadow-md tabular-nums">
+                <div className="absolute -top-2 z-10 -translate-y-full whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white shadow-md tabular-nums">
                   {item.label}: {formatDZD(item.valueCents, lang, currency)}
                 </div>
               )}
               <div
                 style={{ height: `${pct}%` }}
                 className={`w-full max-w-[36px] rounded-t-md transition-colors ${
-                  isHovered ? 'bg-emerald-600' : 'bg-slate-800'
+                  isHovered
+                    ? 'bg-emerald-600 dark:bg-emerald-400'
+                    : 'bg-slate-800 dark:bg-sky-400'
                 }`}
               />
             </div>

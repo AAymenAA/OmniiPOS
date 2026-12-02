@@ -386,6 +386,36 @@ export class PosCache {
     return this.getOrSet(key, TTL.productsList, loader);
   }
 
+  async getInventoryStock<T>(
+    filters: { search: string; alertsOnly: boolean; page: number; pageSize: number },
+    loader: () => T
+  ): Promise<T> {
+    const ver = await this.getVersion('products');
+    const normalized = JSON.stringify({
+      search: filters.search,
+      alertsOnly: filters.alertsOnly,
+      page: filters.page,
+      pageSize: filters.pageSize,
+    });
+    const key = this.k('inventory', 'stock', `v${ver}`, hashValue(normalized));
+    return this.getOrSet(key, TTL.productsList, loader);
+  }
+
+  async getInventoryMovementsPage<T>(
+    filters: { productId?: number; search: string; page: number; pageSize: number },
+    loader: () => T
+  ): Promise<T> {
+    const ver = await this.getVersion('products');
+    const normalized = JSON.stringify({
+      productId: filters.productId ?? null,
+      search: filters.search,
+      page: filters.page,
+      pageSize: filters.pageSize,
+    });
+    const key = this.k('inventory', 'movements', `v${ver}`, hashValue(normalized));
+    return this.getOrSet(key, TTL.productsList, loader);
+  }
+
   async getProductByBarcode(
     barcode: string,
     loader: () => { product: Product; matchedAs: 'unit' | 'pack' } | null
@@ -436,6 +466,16 @@ export class PosCache {
         TTL.barcodeHit
       );
     }
+    for (const extraCode of product.extra_barcodes ?? []) {
+      const clean = extraCode.trim();
+      if (!clean) continue;
+      const extraKey = this.k('products', `v${version}`, 'barcode', hashValue(clean));
+      await this.rawSet(
+        extraKey,
+        JSON.stringify({ found: true, data: { product, matchedAs: 'unit' as const } }),
+        TTL.barcodeHit
+      );
+    }
   }
 
   async getDashboard<T>(startDate: string | undefined, endDate: string | undefined, loader: () => T): Promise<T> {
@@ -480,6 +520,10 @@ export class PosCache {
   async onProductUpdated(product: Product): Promise<void> {
     const ver = await this.bumpVersion('products');
     await Promise.all([this.warmProductBarcodeCache(product, ver), this.bumpVersion('analytics')]);
+  }
+
+  async onProductDeleted(): Promise<void> {
+    await Promise.all([this.bumpVersion('products'), this.bumpVersion('analytics')]);
   }
 
   async onProductsBulkImported(): Promise<void> {

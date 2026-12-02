@@ -4,6 +4,7 @@ import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
 import type { AuditLog, PermissionKey, User, UserRole } from '../types/omnipos';
 import { formatDateTime } from '../utils/format';
+import { validateRequiredText } from '../utils/formValidation';
 
 export const UsersPage: React.FC = () => {
   const { lang, t, notify } = useApp();
@@ -60,12 +61,36 @@ export const UsersPage: React.FC = () => {
 
   const submitUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!editing) {
+      const usernameErr = validateRequiredText(form.username, t.username, t);
+      if (usernameErr) {
+        notify('error', usernameErr);
+        return;
+      }
+      if (form.username.trim().length < 3) {
+        notify('error', `${t.username}: ${t.validation.minLength} (3)`);
+        return;
+      }
+    }
+    const fullNameErr = validateRequiredText(form.full_name, t.fullName, t);
+    if (fullNameErr) {
+      notify('error', fullNameErr);
+      return;
+    }
+    if (!editing && !form.password) {
+      notify('error', `${t.validation.requiredField}: ${t.password}`);
+      return;
+    }
+    if (form.password && form.password.length < 6) {
+      notify('error', `${t.password}: ${t.validation.minLength} (6)`);
+      return;
+    }
     try {
       if (editing) {
         await apiRequest(`/users/${editing.id}`, {
           method: 'PUT',
           body: JSON.stringify({
-            full_name: form.full_name,
+            full_name: form.full_name.trim(),
             role: form.role,
             is_active: form.is_active ? 1 : 0,
             password: form.password || undefined,
@@ -75,8 +100,8 @@ export const UsersPage: React.FC = () => {
         await apiRequest('/users', {
           method: 'POST',
           body: JSON.stringify({
-            username: form.username,
-            full_name: form.full_name,
+            username: form.username.trim(),
+            full_name: form.full_name.trim(),
             password: form.password,
             role: form.role,
           }),
@@ -231,6 +256,7 @@ export const UsersPage: React.FC = () => {
       {showModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form
+            noValidate
             onSubmit={submitUser}
             className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden"
           >
@@ -254,6 +280,7 @@ export const UsersPage: React.FC = () => {
                     minLength={3}
                     value={form.username}
                     onChange={(e) => setForm({ ...form, username: e.target.value })}
+                    placeholder={t.placeholders.username}
                     className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                   />
                 </div>
@@ -265,6 +292,7 @@ export const UsersPage: React.FC = () => {
                   required
                   value={form.full_name}
                   onChange={(e) => setForm({ ...form, full_name: e.target.value })}
+                  placeholder={t.placeholders.fullName}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                 />
               </div>
@@ -291,6 +319,7 @@ export const UsersPage: React.FC = () => {
                   minLength={editing ? undefined : 6}
                   value={form.password}
                   onChange={(e) => setForm({ ...form, password: e.target.value })}
+                  placeholder={editing ? t.placeholders.newPassword : t.placeholders.password}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                 />
               </div>

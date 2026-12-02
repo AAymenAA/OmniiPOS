@@ -80,7 +80,9 @@ export function groupNoBarcodeProductsByCategory(
   uncategorizedLabel: string
 ): ProductCategoryGroup[] {
   return groupProductsByCategory(
-    products.filter((p) => !p.unit_barcode && !p.pack_barcode),
+    products.filter(
+      (p) => !p.unit_barcode && !p.pack_barcode && !(p.extra_barcodes && p.extra_barcodes.length > 0)
+    ),
     lang,
     uncategorizedLabel
   );
@@ -133,3 +135,80 @@ export function groupProductsByCategory(
   return groups;
 }
 
+export function getActiveCartStorageKey(userId?: number | null): string {
+  return `omnipos:pos-active-cart:${userId ?? 'guest'}`;
+}
+
+function cloneCartLine(line: PosCartLine): PosCartLine {
+  return {
+    ...line,
+    product: {
+      ...line.product,
+      extra_barcodes: line.product.extra_barcodes ? [...line.product.extra_barcodes] : undefined,
+    },
+  };
+}
+
+export function loadActiveCart(storageKey: string): PosCartLine[] {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (entry): entry is PosCartLine =>
+          Boolean(entry) &&
+          typeof entry.key === 'string' &&
+          typeof entry.qty === 'number' &&
+          Number.isFinite(entry.qty) &&
+          entry.qty > 0 &&
+          typeof entry.unitPriceCents === 'number' &&
+          typeof entry.isPack === 'boolean' &&
+          Boolean(entry.product) &&
+          typeof entry.product.id === 'number'
+      )
+      .map(cloneCartLine);
+  } catch {
+    return [];
+  }
+}
+
+export function saveActiveCart(storageKey: string, cart: PosCartLine[]): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    if (cart.length === 0) {
+      window.localStorage.removeItem(storageKey);
+    } else {
+      window.localStorage.setItem(storageKey, JSON.stringify(cart));
+    }
+  } catch {
+    // Ignore storage quota / private mode failures gracefully
+  }
+}
+
+export function reconcileCartWithProducts(
+  cart: PosCartLine[],
+  latestProducts: Product[]
+): PosCartLine[] {
+  if (cart.length === 0) return cart;
+  const productMap = new Map<number, Product>();
+  for (const p of latestProducts) {
+    productMap.set(p.id, p);
+  }
+  const reconciled: PosCartLine[] = [];
+  for (const line of cart) {
+    const latest = productMap.get(line.product.id);
+    if (!latest) continue;
+    reconciled.push({
+      ...line,
+      unitPriceCents: latest.unit_selling_price_cents,
+      product: {
+        ...latest,
+        extra_barcodes: latest.extra_barcodes ? [...latest.extra_barcodes] : undefined,
+      },
+    });
+  }
+  return reconciled;
+}

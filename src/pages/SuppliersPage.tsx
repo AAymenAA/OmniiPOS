@@ -5,11 +5,11 @@ import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
 import type { PurchaseInvoice, Supplier, SupplierPayment } from '../types/omnipos';
 import {
-  centsToInput,
   formatDZD,
   inputToCents,
   todayDateInput,
 } from '../utils/format';
+import { validateNumericInput, validateRequiredText } from '../utils/formValidation';
 
 export const SuppliersPage: React.FC = () => {
   const { lang, t, settings, hasPerm, refreshActiveSession, notify } = useApp();
@@ -31,7 +31,7 @@ export const SuppliersPage: React.FC = () => {
     address: '',
     email: '',
     notes: '',
-    opening_balance: '0',
+    opening_balance: '',
   });
 
   const [payForm, setPayForm] = useState({
@@ -56,20 +56,32 @@ export const SuppliersPage: React.FC = () => {
 
   const submitSupplier = async (e: React.FormEvent) => {
     e.preventDefault();
+    const nameErr = validateRequiredText(supForm.name, t.sup.name, t);
+    if (nameErr) {
+      notify('error', nameErr);
+      return;
+    }
+    const balErr = validateNumericInput(supForm.opening_balance, t.sup.openingBalance, t, {
+      required: false,
+    });
+    if (balErr) {
+      notify('error', balErr);
+      return;
+    }
     try {
       await apiRequest('/suppliers', {
         method: 'POST',
         body: JSON.stringify({
-          name: supForm.name,
-          phone: supForm.phone,
-          address: supForm.address,
-          email: supForm.email,
+          name: supForm.name.trim(),
+          phone: supForm.phone.trim(),
+          address: supForm.address.trim(),
+          email: supForm.email.trim(),
           notes: supForm.notes,
           opening_balance_cents: inputToCents(supForm.opening_balance),
         }),
       });
       setShowSupplierModal(false);
-      setSupForm({ name: '', phone: '', address: '', email: '', notes: '', opening_balance: '0' });
+      setSupForm({ name: '', phone: '', address: '', email: '', notes: '', opening_balance: '' });
       notify('success', t.saveBtn);
       loadSuppliers();
     } catch (err) {
@@ -80,11 +92,20 @@ export const SuppliersPage: React.FC = () => {
   const submitPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!showPaymentModal) return;
-    const amountCents = inputToCents(payForm.amount);
-    if (amountCents <= 0) {
-      notify('error', `${t.sup.paymentAmount} > 0`);
+    const amtErr = validateNumericInput(payForm.amount, t.sup.paymentAmount, t, {
+      required: true,
+      min: 0,
+      strictPositive: true,
+    });
+    if (amtErr) {
+      notify('error', amtErr);
       return;
     }
+    if (!payForm.payment_date) {
+      notify('error', `${t.validation.requiredField}: ${t.date}`);
+      return;
+    }
+    const amountCents = inputToCents(payForm.amount);
     try {
       await apiRequest(`/suppliers/${showPaymentModal.id}/payments`, {
         method: 'POST',
@@ -133,7 +154,17 @@ export const SuppliersPage: React.FC = () => {
         {canManage && (
           <button
             type="button"
-            onClick={() => setShowSupplierModal(true)}
+            onClick={() => {
+              setSupForm({
+                name: '',
+                phone: '',
+                address: '',
+                email: '',
+                notes: '',
+                opening_balance: '',
+              });
+              setShowSupplierModal(true);
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
           >
             <Plus className="h-4 w-4" />
@@ -179,7 +210,7 @@ export const SuppliersPage: React.FC = () => {
                         type="button"
                         onClick={() => {
                           setPayForm({
-                            amount: s.current_balance_cents > 0 ? centsToInput(s.current_balance_cents) : '',
+                            amount: '',
                             payment_date: todayDateInput(),
                             pay_from_cash_register: true,
                             notes: '',
@@ -211,6 +242,7 @@ export const SuppliersPage: React.FC = () => {
       {showSupplierModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form
+            noValidate
             onSubmit={submitSupplier}
             className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden"
           >
@@ -228,6 +260,7 @@ export const SuppliersPage: React.FC = () => {
                   required
                   value={supForm.name}
                   onChange={(e) => setSupForm({ ...supForm, name: e.target.value })}
+                  placeholder={t.placeholders.supplierName}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                 />
               </div>
@@ -237,6 +270,7 @@ export const SuppliersPage: React.FC = () => {
                   type="text"
                   value={supForm.phone}
                   onChange={(e) => setSupForm({ ...supForm, phone: e.target.value })}
+                  placeholder={t.placeholders.phone}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                 />
               </div>
@@ -246,6 +280,7 @@ export const SuppliersPage: React.FC = () => {
                   type="text"
                   value={supForm.address}
                   onChange={(e) => setSupForm({ ...supForm, address: e.target.value })}
+                  placeholder={t.placeholders.address}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                 />
               </div>
@@ -258,6 +293,7 @@ export const SuppliersPage: React.FC = () => {
                   allowNegative
                   value={supForm.opening_balance}
                   onChangeValue={(val) => setSupForm({ ...supForm, opening_balance: val })}
+                  placeholder={t.placeholders.openingBalance}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                 />
               </div>
@@ -285,6 +321,7 @@ export const SuppliersPage: React.FC = () => {
       {showPaymentModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form
+            noValidate
             onSubmit={submitPayment}
             className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden"
           >
@@ -306,6 +343,7 @@ export const SuppliersPage: React.FC = () => {
                   required
                   value={payForm.amount}
                   onChangeValue={(val) => setPayForm({ ...payForm, amount: val })}
+                  placeholder={t.placeholders.amount}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                 />
               </div>
@@ -336,6 +374,7 @@ export const SuppliersPage: React.FC = () => {
                   type="text"
                   value={payForm.notes}
                   onChange={(e) => setPayForm({ ...payForm, notes: e.target.value })}
+                  placeholder={t.placeholders.notes}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
                 />
               </div>

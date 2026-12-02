@@ -11,6 +11,7 @@ import {
   inputToCents,
   todayDateInput,
 } from '../utils/format';
+import { validateNumericInput } from '../utils/formValidation';
 
 export const PurchasesPage: React.FC = () => {
   const { lang, t, settings, hasPerm, refreshActiveSession, notify } = useApp();
@@ -27,15 +28,15 @@ export const PurchasesPage: React.FC = () => {
   const [supplierId, setSupplierId] = useState('');
   const [supplierRef, setSupplierRef] = useState('');
   const [invoiceDate, setInvoiceDate] = useState(todayDateInput());
-  const [paidAmount, setPaidAmount] = useState('0');
+  const [paidAmount, setPaidAmount] = useState('');
   const [payFromCash, setPayFromCash] = useState(true);
   const [notes, setNotes] = useState('');
 
   const [productSearch, setProductSearch] = useState('');
   const [selectedCategoryId, setSelectedCategoryId] = useState('');
   const [selectedProdId, setSelectedProdId] = useState('');
-  const [lineQty, setLineQty] = useState('1');
-  const [lineCost, setLineCost] = useState('0');
+  const [lineQty, setLineQty] = useState('');
+  const [lineCost, setLineCost] = useState('');
   const [items, setItems] = useState<
     Array<{ product: Product; qty: number; unitCostCents: number }>
   >([]);
@@ -55,15 +56,10 @@ export const PurchasesPage: React.FC = () => {
       setSuppliers(supList);
       setProducts(prodList);
       setCategories(catList);
-      if (supList.length > 0 && !supplierId) setSupplierId(String(supList[0].id));
-      if (prodList.length > 0 && !selectedProdId) {
-        setSelectedProdId(String(prodList[0].id));
-        setLineCost(centsToInput(prodList[0].purchase_price_cents));
-      }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load purchases');
     }
-  }, [notify, selectedProdId, supplierId]);
+  }, [notify]);
 
   useEffect(() => {
     loadData();
@@ -85,21 +81,18 @@ export const PurchasesPage: React.FC = () => {
         p.name_ar.toLowerCase().includes(q) ||
         (p.unit_barcode?.toLowerCase().includes(q) ?? false) ||
         (p.pack_barcode?.toLowerCase().includes(q) ?? false) ||
+        (p.extra_barcodes?.some((b) => b.toLowerCase().includes(q)) ?? false) ||
         (p.description?.toLowerCase().includes(q) ?? false)
       );
     });
   }, [productSearch, products, selectedCategoryId]);
 
   useEffect(() => {
-    if (filteredProducts.length === 0) {
-      if (selectedProdId) setSelectedProdId('');
-      return;
-    }
+    if (!selectedProdId) return;
     const stillVisible = filteredProducts.some((p) => String(p.id) === selectedProdId);
     if (!stillVisible) {
-      const first = filteredProducts[0];
-      setSelectedProdId(String(first.id));
-      setLineCost(centsToInput(first.purchase_price_cents));
+      setSelectedProdId('');
+      setLineCost('');
     }
   }, [filteredProducts, selectedProdId]);
 
@@ -107,7 +100,7 @@ export const PurchasesPage: React.FC = () => {
     setSelectedCategoryId('');
     setProductSearch('');
     setSelectedProdId(String(prod.id));
-    setLineCost(centsToInput(prod.purchase_price_cents));
+    setLineCost(prod.purchase_price_cents > 0 ? centsToInput(prod.purchase_price_cents) : '');
     if (matchedAs === 'pack' && prod.has_pack) {
       setLineQty(String(Math.max(1, prod.units_per_pack)));
     }
@@ -118,7 +111,9 @@ export const PurchasesPage: React.FC = () => {
       const code = rawCode.trim();
       if (!code) return;
 
-      const localUnit = products.find((p) => p.unit_barcode === code);
+      const localUnit = products.find(
+        (p) => p.unit_barcode === code || (p.extra_barcodes?.includes(code) ?? false)
+      );
       if (localUnit) {
         selectMatchedProduct(localUnit, 'unit');
         return;
@@ -132,7 +127,7 @@ export const PurchasesPage: React.FC = () => {
       if (!strictBarcode && filteredProducts.length > 0 && !/^\d{4,}$/.test(code)) {
         const first = filteredProducts[0];
         setSelectedProdId(String(first.id));
-        setLineCost(centsToInput(first.purchase_price_cents));
+        setLineCost(first.purchase_price_cents > 0 ? centsToInput(first.purchase_price_cents) : '');
         return;
       }
 
@@ -176,24 +171,63 @@ export const PurchasesPage: React.FC = () => {
 
   const addItemLine = () => {
     const prod = products.find((p) => String(p.id) === selectedProdId);
+    if (!prod) {
+      notify('error', t.validation.selectProduct);
+      return;
+    }
+    const qtyErr = validateNumericInput(lineQty, t.qty, t, {
+      required: true,
+      min: 0,
+      strictPositive: true,
+    });
+    if (qtyErr) {
+      notify('error', qtyErr);
+      return;
+    }
+    const costErr = validateNumericInput(lineCost, t.pur.unitCost, t, {
+      required: true,
+      min: 0,
+    });
+    if (costErr) {
+      notify('error', costErr);
+      return;
+    }
     const q = Number.parseFloat(lineQty);
     const costCents = inputToCents(lineCost);
-    if (!prod || Number.isNaN(q) || q <= 0 || costCents < 0) return;
     setItems((prev) => [...prev, { product: prod, qty: q, unitCostCents: costCents }]);
-    setLineQty('1');
+    setLineQty('');
   };
 
   const totalCents = items.reduce((s, it) => s + Math.round(it.qty * it.unitCostCents), 0);
 
   const submitPurchase = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (items.length === 0 || !supplierId) return;
+    if (!supplierId) {
+      notify('error', t.validation.selectSupplier);
+      return;
+    }
+    if (!invoiceDate) {
+      notify('error', `${t.validation.requiredField}: ${t.pur.invoiceDate}`);
+      return;
+    }
+    if (items.length === 0) {
+      notify('error', t.validation.addAtLeastOneItem);
+      return;
+    }
+    const paidErr = validateNumericInput(paidAmount, t.pur.paidAmount, t, {
+      required: false,
+      min: 0,
+    });
+    if (paidErr) {
+      notify('error', paidErr);
+      return;
+    }
     try {
       await apiRequest('/purchases', {
         method: 'POST',
         body: JSON.stringify({
           supplier_id: Number(supplierId),
-          supplier_ref: supplierRef || null,
+          supplier_ref: supplierRef.trim() || null,
           invoice_date: invoiceDate,
           paid_cents: inputToCents(paidAmount),
           pay_from_cash_register: payFromCash,
@@ -207,8 +241,12 @@ export const PurchasesPage: React.FC = () => {
       });
       setShowCreate(false);
       setItems([]);
+      setSupplierId('');
       setSupplierRef('');
-      setPaidAmount('0');
+      setPaidAmount('');
+      setLineQty('');
+      setLineCost('');
+      setSelectedProdId('');
       setNotes('');
       notify('success', t.saveBtn);
       await Promise.all([loadData(), refreshActiveSession()]);
@@ -235,6 +273,15 @@ export const PurchasesPage: React.FC = () => {
             onClick={() => {
               setProductSearch('');
               setSelectedCategoryId('');
+              setSelectedProdId('');
+              setLineQty('');
+              setLineCost('');
+              setPaidAmount('');
+              setSupplierId('');
+              setSupplierRef('');
+              setInvoiceDate(todayDateInput());
+              setNotes('');
+              setItems([]);
               setShowCreate(true);
             }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
@@ -313,6 +360,7 @@ export const PurchasesPage: React.FC = () => {
       {showCreate && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
           <form
+            noValidate
             onSubmit={submitPurchase}
             className="w-full max-w-3xl rounded-xl border border-slate-200 bg-white shadow-xl overflow-hidden my-8"
           >
@@ -335,6 +383,7 @@ export const PurchasesPage: React.FC = () => {
                     onChange={(e) => setSupplierId(e.target.value)}
                     className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm bg-white"
                   >
+                    <option value="">{t.validation.selectSupplier}</option>
                     {suppliers.map((s) => (
                       <option key={s.id} value={String(s.id)}>
                         {s.name}
@@ -350,6 +399,7 @@ export const PurchasesPage: React.FC = () => {
                     type="text"
                     value={supplierRef}
                     onChange={(e) => setSupplierRef(e.target.value)}
+                    placeholder={t.placeholders.supplierRef}
                     className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                   />
                 </div>
@@ -448,20 +498,21 @@ export const PurchasesPage: React.FC = () => {
                       onChange={(e) => {
                         setSelectedProdId(e.target.value);
                         const p = products.find((x) => String(x.id) === e.target.value);
-                        if (p) setLineCost(centsToInput(p.purchase_price_cents));
+                        if (p) {
+                          setLineCost(p.purchase_price_cents > 0 ? centsToInput(p.purchase_price_cents) : '');
+                        } else {
+                          setLineCost('');
+                        }
                       }}
                       className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
                     >
-                      {filteredProducts.length === 0 ? (
-                        <option value="">{t.noData}</option>
-                      ) : (
-                        filteredProducts.map((p) => (
-                          <option key={p.id} value={String(p.id)}>
-                            {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
-                            {p.unit_barcode ? ` · ${p.unit_barcode}` : ''}
-                          </option>
-                        ))
-                      )}
+                      <option value="">{t.validation.selectProduct}</option>
+                      {filteredProducts.map((p) => (
+                        <option key={p.id} value={String(p.id)}>
+                          {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
+                          {p.unit_barcode ? ` · ${p.unit_barcode}` : ''}
+                        </option>
+                      ))}
                     </select>
                   </div>
                   <div className="sm:col-span-2">
@@ -471,6 +522,7 @@ export const PurchasesPage: React.FC = () => {
                       value={lineQty}
                       onChangeValue={setLineQty}
                       onEnter={addItemLine}
+                      placeholder={t.placeholders.quantity}
                       className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs"
                     />
                   </div>
@@ -483,15 +535,15 @@ export const PurchasesPage: React.FC = () => {
                       value={lineCost}
                       onChangeValue={setLineCost}
                       onEnter={addItemLine}
+                      placeholder={t.placeholders.price}
                       className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 font-mono text-xs"
                     />
                   </div>
                   <div className="sm:col-span-2">
                     <button
                       type="button"
-                      disabled={!selectedProdId}
                       onClick={addItemLine}
-                      className="w-full rounded-lg bg-slate-900 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-45"
+                      className="w-full rounded-lg bg-slate-900 py-2 text-xs font-semibold text-white hover:bg-slate-800"
                     >
                       {t.addBtn}
                     </button>
@@ -537,6 +589,7 @@ export const PurchasesPage: React.FC = () => {
                     allowDecimal={false}
                     value={paidAmount}
                     onChangeValue={setPaidAmount}
+                    placeholder={t.placeholders.paidAmount}
                     className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                   />
                   <label className="mt-2 inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">

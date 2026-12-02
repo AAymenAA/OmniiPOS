@@ -96,6 +96,15 @@ export function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_products_name_ar ON products(name_ar);
     CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id);
 
+    CREATE TABLE IF NOT EXISTS product_barcodes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      barcode TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_product_barcodes_product ON product_barcodes(product_id);
+
     CREATE TABLE IF NOT EXISTS suppliers (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
@@ -153,7 +162,7 @@ export function initializeSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS purchase_items (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       purchase_invoice_id INTEGER NOT NULL REFERENCES purchase_invoices(id) ON DELETE CASCADE,
-      product_id INTEGER NOT NULL REFERENCES products(id),
+      product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
       product_name_snapshot TEXT NOT NULL,
       qty REAL NOT NULL CHECK(qty > 0),
       unit_cost_cents INTEGER NOT NULL CHECK(unit_cost_cents >= 0),
@@ -191,7 +200,7 @@ export function initializeSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS sale_items (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
-      product_id INTEGER NOT NULL REFERENCES products(id),
+      product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
       product_name_snapshot TEXT NOT NULL,
       barcode_scanned TEXT,
       is_pack INTEGER NOT NULL DEFAULT 0,
@@ -219,7 +228,7 @@ export function initializeSchema(db: DatabaseSync): void {
     CREATE TABLE IF NOT EXISTS return_items (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       return_invoice_id INTEGER NOT NULL REFERENCES return_invoices(id) ON DELETE CASCADE,
-      product_id INTEGER NOT NULL REFERENCES products(id),
+      product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
       product_name_snapshot TEXT NOT NULL,
       qty REAL NOT NULL CHECK(qty > 0),
       unit_price_cents INTEGER NOT NULL CHECK(unit_price_cents >= 0),
@@ -324,12 +333,107 @@ export function initializeSchema(db: DatabaseSync): void {
     db.exec('ALTER TABLE products ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0;');
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_products_favorite ON products(is_favorite);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_products_stock_min ON products(stock_qty, min_stock_qty);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_stock_movements_product_id ON stock_movements(product_id, id DESC);');
 
   const insertSetting = db.prepare(
     'INSERT OR IGNORE INTO application_settings (key, value) VALUES (?, ?)'
   );
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
     insertSetting.run(k, String(v));
+  }
+
+  migrateProductForeignKeysNullable(db);
+}
+
+function tableNeedsNullableProductFk(db: DatabaseSync, tableName: string): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string; notnull: number }>;
+  const prodCol = cols.find((c) => c.name === 'product_id');
+  if (!prodCol || prodCol.notnull === 1) return true;
+  const fks = db.prepare(`PRAGMA foreign_key_list(${tableName})`).all() as Array<{
+    from: string;
+    on_delete: string;
+  }>;
+  const prodFk = fks.find((fk) => fk.from === 'product_id');
+  return !prodFk || prodFk.on_delete.toUpperCase() !== 'SET NULL';
+}
+
+function migrateProductForeignKeysNullable(db: DatabaseSync): void {
+  const needsPurchase = tableNeedsNullableProductFk(db, 'purchase_items');
+  const needsSale = tableNeedsNullableProductFk(db, 'sale_items');
+  const needsReturn = tableNeedsNullableProductFk(db, 'return_items');
+  if (!needsPurchase && !needsSale && !needsReturn) return;
+
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    runTransaction(db, () => {
+      if (needsPurchase) {
+        db.exec(`
+          CREATE TABLE purchase_items_migrated (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            purchase_invoice_id INTEGER NOT NULL REFERENCES purchase_invoices(id) ON DELETE CASCADE,
+            product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+            product_name_snapshot TEXT NOT NULL,
+            qty REAL NOT NULL CHECK(qty > 0),
+            unit_cost_cents INTEGER NOT NULL CHECK(unit_cost_cents >= 0),
+            line_total_cents INTEGER NOT NULL CHECK(line_total_cents >= 0)
+          );
+          INSERT INTO purchase_items_migrated (id, purchase_invoice_id, product_id, product_name_snapshot, qty, unit_cost_cents, line_total_cents)
+            SELECT id, purchase_invoice_id, product_id, product_name_snapshot, qty, unit_cost_cents, line_total_cents FROM purchase_items;
+          DROP TABLE purchase_items;
+          ALTER TABLE purchase_items_migrated RENAME TO purchase_items;
+          CREATE INDEX IF NOT EXISTS idx_purchase_items_invoice ON purchase_items(purchase_invoice_id);
+        `);
+      }
+
+      if (needsSale) {
+        db.exec(`
+          CREATE TABLE sale_items_migrated (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
+            product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+            product_name_snapshot TEXT NOT NULL,
+            barcode_scanned TEXT,
+            is_pack INTEGER NOT NULL DEFAULT 0,
+            units_per_pack_snapshot INTEGER NOT NULL DEFAULT 1,
+            qty REAL NOT NULL CHECK(qty > 0),
+            base_units_deducted REAL NOT NULL CHECK(base_units_deducted > 0),
+            unit_price_cents INTEGER NOT NULL CHECK(unit_price_cents >= 0),
+            unit_cost_cents_snapshot INTEGER NOT NULL DEFAULT 0,
+            line_total_cents INTEGER NOT NULL CHECK(line_total_cents >= 0)
+          );
+          INSERT INTO sale_items_migrated (id, sale_id, product_id, product_name_snapshot, barcode_scanned, is_pack, units_per_pack_snapshot, qty, base_units_deducted, unit_price_cents, unit_cost_cents_snapshot, line_total_cents)
+            SELECT id, sale_id, product_id, product_name_snapshot, barcode_scanned, is_pack, units_per_pack_snapshot, qty, base_units_deducted, unit_price_cents, unit_cost_cents_snapshot, line_total_cents FROM sale_items;
+          DROP TABLE sale_items;
+          ALTER TABLE sale_items_migrated RENAME TO sale_items;
+          CREATE INDEX IF NOT EXISTS idx_sale_items_sale ON sale_items(sale_id);
+          CREATE INDEX IF NOT EXISTS idx_sale_items_product ON sale_items(product_id);
+        `);
+      }
+
+      if (needsReturn) {
+        db.exec(`
+          CREATE TABLE return_items_migrated (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            return_invoice_id INTEGER NOT NULL REFERENCES return_invoices(id) ON DELETE CASCADE,
+            product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+            product_name_snapshot TEXT NOT NULL,
+            qty REAL NOT NULL CHECK(qty > 0),
+            unit_price_cents INTEGER NOT NULL CHECK(unit_price_cents >= 0),
+            line_total_cents INTEGER NOT NULL CHECK(line_total_cents >= 0),
+            condition TEXT NOT NULL CHECK(condition IN ('sellable', 'damaged'))
+          );
+          INSERT INTO return_items_migrated (id, return_invoice_id, product_id, product_name_snapshot, qty, unit_price_cents, line_total_cents, condition)
+            SELECT id, return_invoice_id, product_id, product_name_snapshot, qty, unit_price_cents, line_total_cents, condition FROM return_items;
+          DROP TABLE return_items;
+          ALTER TABLE return_items_migrated RENAME TO return_items;
+          CREATE INDEX IF NOT EXISTS idx_return_items_invoice ON return_items(return_invoice_id);
+          CREATE INDEX IF NOT EXISTS idx_return_items_product ON return_items(product_id);
+        `);
+      }
+    });
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
   }
 }
 

@@ -1100,6 +1100,815 @@ test('OmniPOS supports default favorites flag on products', (t) => {
   assert.ok(translations.fr.prod.addToFavorites.length > 0);
 });
 
+test('OmniPOS supports multiple additional barcodes per product', (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-extra-barcodes-'));
+  const dbPath = path.join(tmpDir, 'barcodes.db');
+  const db = createDatabase(dbPath);
 
+  t.after(() => {
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const admin = svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+
+  const item = svc.createProduct(db, admin, {
+    name_fr: 'Huile 1L',
+    name_ar: 'زيت 1 لتر',
+    unit_barcode: '6131001',
+    extra_barcodes: ['6131002', '6131003', '6131002'],
+    purchase_price_cents: 12000,
+    unit_selling_price_cents: 15000,
+  });
+
+  assert.deepEqual(item.extra_barcodes, ['6131002', '6131003']);
+
+  assert.equal(svc.findProductByBarcode(db, '6131001')?.product.id, item.id);
+  assert.equal(svc.findProductByBarcode(db, '6131002')?.product.id, item.id);
+  assert.equal(svc.findProductByBarcode(db, '6131003')?.matchedAs, 'unit');
+
+  // Cannot assign an extra barcode already used by another product
+  assert.throws(() => {
+    svc.createProduct(db, admin, {
+      name_fr: 'Autre Produit',
+      name_ar: 'منتج آخر',
+      unit_barcode: '6131002',
+      purchase_price_cents: 1000,
+      unit_selling_price_cents: 2000,
+    });
+  }, /already assigned/);
+
+  assert.throws(() => {
+    svc.createProduct(db, admin, {
+      name_fr: 'Autre Produit 2',
+      name_ar: 'منتج آخر 2',
+      unit_barcode: '6139999',
+      extra_barcodes: ['6131003'],
+      purchase_price_cents: 1000,
+      unit_selling_price_cents: 2000,
+    });
+  }, /already assigned/);
+
+  // Updating extra barcodes removes old ones and adds new ones
+  const updated = svc.updateProduct(
+    db,
+    admin,
+    item.id,
+    { extra_barcodes: ['6131004'] },
+    true
+  );
+  assert.deepEqual(updated.extra_barcodes, ['6131004']);
+  assert.equal(svc.findProductByBarcode(db, '6131002'), null);
+  assert.equal(svc.findProductByBarcode(db, '6131004')?.product.id, item.id);
+
+  assert.ok(translations.ar.prod.additionalBarcodes.length > 0);
+  assert.ok(translations.fr.prod.additionalBarcodes.length > 0);
+});
+
+test('OmniPOS POS waiting queue holds, resumes, and auto-swaps active invoices without losing items', async () => {
+  const {
+    holdCartToQueue,
+    resumeHeldInvoice,
+    summarizeHeldInvoice,
+    updateHeldInvoiceLabel,
+    removeHeldInvoice,
+  } = await import('../src/utils/posQueue.ts');
+
+  const prodA = {
+    id: 101,
+    name_fr: 'Produit A',
+    name_ar: 'منتج أ',
+    category_id: null,
+    description: null,
+    unit_barcode: '111',
+    purchase_price_cents: 5000,
+    unit_selling_price_cents: 8000,
+    has_pack: 0,
+    pack_barcode: null,
+    pack_selling_price_cents: null,
+    units_per_pack: 1,
+    min_stock_qty: 1,
+    stock_qty: 20,
+    damaged_qty: 0,
+    allow_decimal: 0,
+    expiration_date: null,
+    is_active: 1,
+    created_at: '',
+    updated_at: '',
+  };
+
+  const prodB = {
+    ...prodA,
+    id: 102,
+    name_fr: 'Produit B',
+    name_ar: 'منتج ب',
+    unit_barcode: '222',
+    unit_selling_price_cents: 12000,
+  };
+
+  const customerACart = [
+    { key: '101', product: prodA, isPack: false, qty: 2, unitPriceCents: 8000, barcodeScanned: '111' },
+  ];
+  const customerBCart = [
+    { key: '102', product: prodB, isPack: false, qty: 1, unitPriceCents: 12000, barcodeScanned: '222' },
+  ];
+
+  // Hold Customer A's invoice
+  const hold1 = holdCartToQueue([], customerACart, 'Client 1');
+  assert.equal(hold1.queue.length, 1);
+  assert.equal(hold1.held.ticketNumber, 1);
+  assert.equal(summarizeHeldInvoice(hold1.held).totalCents, 16000);
+
+  // Update label
+  const relabeled = updateHeldInvoiceLabel(hold1.queue, hold1.held.id, 'Ahmed');
+  assert.equal(relabeled[0].label, 'Ahmed');
+
+  // Resume Customer A while Customer B already has an item in active cart -> Customer B is auto-held!
+  const resumed = resumeHeldInvoice(relabeled, hold1.held.id, customerBCart, [
+    { ...prodA, stock_qty: 18 },
+    prodB,
+  ]);
+  assert.equal(resumed.cart.length, 1);
+  assert.equal(resumed.cart[0].product.id, 101);
+  assert.equal(resumed.cart[0].qty, 2);
+  assert.equal(resumed.cart[0].product.stock_qty, 18);
+  assert.ok(resumed.autoHeld);
+  assert.equal(resumed.queue.length, 1);
+  assert.equal(resumed.queue[0].items[0].product.id, 102);
+
+  // Remove remaining held invoice
+  const cleared = removeHeldInvoice(resumed.queue, resumed.queue[0].id);
+  assert.equal(cleared.length, 0);
+
+  assert.ok(translations.ar.pos.waitingQueue.length > 0);
+  assert.ok(translations.fr.pos.waitingQueue.length > 0);
+});
+
+test('OmniPOS deleteProduct deletes unused products cleanly and protects invoice-linked products', async (t) => {
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-delete-prod-test-'));
+  const dbPath = path.join(tmpDir, 'delete-prod.db');
+  const db = createDatabase(dbPath);
+  const cache = new PosCache();
+  t.after(async () => {
+    await cache.close();
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const admin = svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin Delete',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+
+  // 1. Product with initial stock (creates stock_movements) and extra barcodes -> should delete cleanly
+  const unusedProd = svc.createProduct(db, admin, {
+    name_fr: 'Produit Supprimable',
+    name_ar: 'منتج قابل للحذف',
+    unit_barcode: '613777001',
+    extra_barcodes: ['613777002'],
+    purchase_price_cents: 1000,
+    unit_selling_price_cents: 1500,
+    initial_stock_qty: 12,
+  });
+
+  // Warm cache before deletion
+  await cache.getProducts(false, () => svc.listProducts(db, true));
+  await cache.getProductByBarcode('613777001', () => svc.findProductByBarcode(db, '613777001'));
+
+  const deletedRes = svc.deleteProduct(db, admin, unusedProd.id);
+  assert.deepEqual(deletedRes, { deleted: true, id: unusedProd.id });
+  await cache.onProductDeleted();
+
+  assert.equal(svc.getProductById(db, unusedProd.id), undefined);
+  assert.equal(svc.findProductByBarcode(db, '613777001'), null);
+  assert.equal(svc.findProductByBarcode(db, '613777002'), null);
+  const cachedList = await cache.getProducts(false, () => svc.listProducts(db, true));
+  assert.equal(cachedList.some((p) => p.id === unusedProd.id), false);
+
+  // Deleting again returns 404
+  assert.throws(
+    () => svc.deleteProduct(db, admin, unusedProd.id),
+    (err: unknown) => err instanceof svc.AppError && err.status === 404
+  );
+
+  // 2. Product referenced by a sale cannot be deleted (409 PRODUCT_IN_USE)
+  const soldProd = svc.createProduct(db, admin, {
+    name_fr: 'Produit Vendu',
+    name_ar: 'منتج مباع',
+    unit_barcode: '613888001',
+    purchase_price_cents: 2000,
+    unit_selling_price_cents: 3000,
+    initial_stock_qty: 10,
+  });
+  svc.openCashSession(db, admin, { opening_cash_cents: 10000 });
+  svc.createSale(db, admin, {
+    items: [{ product_id: soldProd.id, is_pack: false, qty: 1 }],
+    amount_received_cents: 3000,
+  });
+
+  assert.throws(
+    () => svc.deleteProduct(db, admin, soldProd.id),
+    (err: unknown) => err instanceof svc.AppError && err.status === 409 && err.code === 'PRODUCT_IN_USE'
+  );
+  assert.ok(svc.getProductById(db, soldProd.id));
+
+  assert.ok(translations.ar.prod.confirmDeleteProduct.length > 0);
+  assert.ok(translations.fr.prod.confirmDeleteProduct.length > 0);
+});
+
+test('OmniPOS persists active POS cart across exits/restarts until cleared and reconciles product updates', async () => {
+  const {
+    getActiveCartStorageKey,
+    loadActiveCart,
+    saveActiveCart,
+    reconcileCartWithProducts,
+  } = await import('../src/utils/posCart.ts');
+
+  const store = new Map<string, string>();
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    },
+  };
+
+  try {
+    const key = getActiveCartStorageKey(7);
+    assert.equal(key, 'omnipos:pos-active-cart:7');
+    assert.deepEqual(loadActiveCart(key), []);
+
+    const prod1 = {
+      id: 1,
+      name_fr: 'Lait 1L',
+      name_ar: 'حليب 1 لتر',
+      category_id: null,
+      description: null,
+      unit_barcode: '613001',
+      purchase_price_cents: 8000,
+      unit_selling_price_cents: 10000,
+      has_pack: 0,
+      pack_barcode: null,
+      pack_selling_price_cents: null,
+      units_per_pack: 1,
+      min_stock_qty: 1,
+      stock_qty: 20,
+      damaged_qty: 0,
+      allow_decimal: 0,
+      expiration_date: null,
+      is_active: 1,
+      created_at: '',
+      updated_at: '',
+    };
+    const prod2 = {
+      ...prod1,
+      id: 2,
+      name_fr: 'Sucre 1kg',
+      name_ar: 'سكر 1 كغ',
+      unit_barcode: '613002',
+      unit_selling_price_cents: 11500,
+    };
+
+    const initialCart = [
+      { key: '1', product: prod1, isPack: false, qty: 3, unitPriceCents: 10000, barcodeScanned: '613001' },
+      { key: '2', product: prod2, isPack: false, qty: 1, unitPriceCents: 11500, barcodeScanned: '613002' },
+    ];
+
+    saveActiveCart(key, initialCart);
+    const restored = loadActiveCart(key);
+    assert.equal(restored.length, 2);
+    assert.equal(restored[0].qty, 3);
+    assert.equal(restored[1].product.id, 2);
+
+    // Reconcile after returning to POS: prod1 has updated price/stock, prod2 was deleted/deactivated
+    const updatedProd1 = { ...prod1, unit_selling_price_cents: 12000, stock_qty: 15 };
+    const reconciled = reconcileCartWithProducts(restored, [updatedProd1]);
+    assert.equal(reconciled.length, 1);
+    assert.equal(reconciled[0].product.unit_selling_price_cents, 12000);
+    assert.equal(reconciled[0].unitPriceCents, 12000);
+    assert.equal(reconciled[0].product.stock_qty, 15);
+    assert.equal(reconciled[0].qty, 3);
+
+    // Explicitly clearing cart removes storage entry
+    saveActiveCart(key, []);
+    assert.equal(store.has(key), false);
+    assert.deepEqual(loadActiveCart(key), []);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+
+test('OmniPOS listInventoryStock and listStockMovementsPage paginate, summarize, and filter efficiently', async (t) => {
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-inv-page-test-'));
+  const dbPath = path.join(tmpDir, 'inv-page.db');
+  const db = createDatabase(dbPath);
+  const cache = new PosCache();
+  t.after(async () => {
+    await cache.close();
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const admin = svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin Inv',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+
+  const p1 = svc.createProduct(db, admin, {
+    name_fr: 'Cafe Arabica',
+    name_ar: 'قهوة عربية',
+    unit_barcode: '613111001',
+    extra_barcodes: ['613111099'],
+    purchase_price_cents: 10000,
+    unit_selling_price_cents: 15000,
+    min_stock_qty: 5,
+    initial_stock_qty: 10,
+  });
+  svc.createProduct(db, admin, {
+    name_fr: 'The Vert',
+    name_ar: 'شاي أخضر',
+    unit_barcode: '613222001',
+    purchase_price_cents: 5000,
+    unit_selling_price_cents: 8000,
+    min_stock_qty: 10,
+    initial_stock_qty: 3, // low stock
+  });
+  svc.createProduct(db, admin, {
+    name_fr: 'Sucre Roux',
+    name_ar: 'سكر بني',
+    unit_barcode: '613333001',
+    purchase_price_cents: 4000,
+    unit_selling_price_cents: 6000,
+    min_stock_qty: 5,
+    initial_stock_qty: 0, // low stock
+  });
+
+  const page1 = await cache.getInventoryStock(
+    { search: '', alertsOnly: false, page: 1, pageSize: 2 },
+    () => svc.listInventoryStock(db, { page: 1, pageSize: 2 })
+  );
+  assert.equal(page1.total, 3);
+  assert.equal(page1.totalPages, 2);
+  assert.equal(page1.items.length, 2);
+  // Summary valuation: (10*10000 + 3*5000 + 0) = 115000 cost, (10*15000 + 3*8000 + 0) = 174000 retail
+  assert.equal(page1.summary.total_cost_valuation_cents, 115000);
+  assert.equal(page1.summary.total_retail_valuation_cents, 174000);
+  assert.equal(page1.summary.low_stock_count, 2);
+
+  const alertsPage = svc.listInventoryStock(db, { alertsOnly: true, page: 1, pageSize: 50 });
+  assert.equal(alertsPage.total, 2);
+
+  // Search by extra barcode finds p1
+  const barcodeMatch = svc.listInventoryStock(db, { search: '613111099', page: 1, pageSize: 50 });
+  assert.equal(barcodeMatch.total, 1);
+  assert.equal(barcodeMatch.items[0].id, p1.id);
+
+  // Paginated stock movements
+  svc.adjustStock(db, admin, { product_id: p1.id, movement_type: 'addition', quantity: 5, notes: 'Restock' });
+  const movesPage1 = svc.listStockMovementsPage(db, { page: 1, pageSize: 2 });
+  assert.equal(movesPage1.total, 3); // 2 initial movements (>0 qty) + 1 adjustment
+  assert.equal(movesPage1.totalPages, 2);
+  assert.equal(movesPage1.items.length, 2);
+
+  const movesSearch = svc.listStockMovementsPage(db, { search: 'Restock', page: 1, pageSize: 50 });
+  assert.equal(movesSearch.total, 1);
+});
+
+test('OmniPOS POS focus guards prevent barcode auto-refocus and scanner hijack while editing quantity', async () => {
+  const {
+    resolveKeypadBaseValue,
+    shouldAcceptGlobalScannerKey,
+    shouldRefocusBarcodeAfterLookupError,
+  } = await import('../src/utils/posFocus.ts');
+
+  const qtyTarget = { type: 'qty' as const, key: '42' };
+  const barcodeTarget = { type: 'barcode' as const };
+
+  // Global hardware scanner buffer stays active on non-input elements when in barcode mode
+  assert.equal(shouldAcceptGlobalScannerKey('BUTTON', barcodeTarget), true);
+  assert.equal(shouldAcceptGlobalScannerKey('BODY', barcodeTarget), true);
+  assert.equal(shouldAcceptGlobalScannerKey('INPUT', barcodeTarget), false);
+
+  // While editing a quantity, global scanner buffer must NEVER hijack keyboard digits
+  assert.equal(shouldAcceptGlobalScannerKey('BUTTON', qtyTarget), false);
+  assert.equal(shouldAcceptGlobalScannerKey('BODY', qtyTarget), false);
+  assert.equal(shouldAcceptGlobalScannerKey('INPUT', qtyTarget), false);
+
+  // Async barcode lookup errors must NEVER steal focus back if user switched to qty or another input
+  assert.equal(shouldRefocusBarcodeAfterLookupError(qtyTarget, 'INPUT', false), false);
+  assert.equal(shouldRefocusBarcodeAfterLookupError(qtyTarget, 'BUTTON', false), false);
+  assert.equal(shouldRefocusBarcodeAfterLookupError(barcodeTarget, 'INPUT', false), false);
+  assert.equal(shouldRefocusBarcodeAfterLookupError(barcodeTarget, 'INPUT', true), true);
+  assert.equal(shouldRefocusBarcodeAfterLookupError(barcodeTarget, 'BODY', false), true);
+
+  // Calculatrice respects full text selection (replaces initial selected value cleanly)
+  assert.equal(resolveKeypadBaseValue('1', 0, 1, true), '');
+  assert.equal(resolveKeypadBaseValue('12', 2, 2, true), '12');
+  assert.equal(resolveKeypadBaseValue('1', 0, 1, false), '1');
+});
+
+test('OmniPOS form defaults start empty, preserve edit values, validate required fields, and keep bilingual placeholders/validation keys', async () => {
+  const {
+    createEmptyProductForm,
+    createEditProductForm,
+    validateNumericInput,
+    validateProductForm,
+    validateRequiredText,
+  } = await import('../src/utils/formValidation.ts');
+
+  const emptyForm = createEmptyProductForm();
+  assert.equal(emptyForm.name_fr, '');
+  assert.equal(emptyForm.name_ar, '');
+  assert.equal(emptyForm.purchase_price, '');
+  assert.equal(emptyForm.unit_selling_price, '');
+  assert.equal(emptyForm.pack_selling_price, '');
+  assert.equal(emptyForm.units_per_pack, '');
+  assert.equal(emptyForm.min_stock_qty, '');
+  assert.equal(emptyForm.initial_stock_qty, '');
+  assert.equal(emptyForm.category_id, '');
+
+  // Validation rejects blank required fields clearly
+  const missingNameErr = validateProductForm(emptyForm, { isEditing: false, canEditPrice: true }, translations.ar);
+  assert.ok(missingNameErr && missingNameErr.includes(translations.ar.validation.requiredField));
+
+  const missingPriceErr = validateProductForm(
+    { ...emptyForm, name_fr: 'Lait 1L' },
+    { isEditing: false, canEditPrice: true },
+    translations.fr
+  );
+  assert.ok(missingPriceErr && missingPriceErr.includes(translations.fr.validation.requiredField));
+
+  const missingMinStockErr = validateProductForm(
+    { ...emptyForm, name_fr: 'Lait 1L', purchase_price: '80', unit_selling_price: '100' },
+    { isEditing: false, canEditPrice: true },
+    translations.ar
+  );
+  assert.ok(missingMinStockErr && missingMinStockErr.includes(translations.ar.validation.requiredField));
+
+  // Valid minimal product passes (optional initial_stock_qty may remain blank)
+  assert.equal(
+    validateProductForm(
+      { ...emptyForm, name_fr: 'Lait 1L', purchase_price: '80', unit_selling_price: '100', min_stock_qty: '0' },
+      { isEditing: false, canEditPrice: true },
+      translations.ar
+    ),
+    null
+  );
+
+  // Pack mode validates units_per_pack >= 2 and pack_selling_price
+  const packErr = validateProductForm(
+    {
+      ...emptyForm,
+      name_fr: 'Eau Pack',
+      purchase_price: '20',
+      unit_selling_price: '30',
+      min_stock_qty: '5',
+      has_pack: true,
+      units_per_pack: '',
+    },
+    { isEditing: false, canEditPrice: true },
+    translations.fr
+  );
+  assert.ok(packErr && packErr.includes(translations.fr.prod.unitsPerPack));
+
+  // Editing an existing product preserves stored database values without clearing them
+  const editForm = createEditProductForm({
+    id: 7,
+    name_fr: 'Huile 1L',
+    name_ar: 'زيت 1 لتر',
+    category_id: 2,
+    category_name_fr: 'Epicerie',
+    category_name_ar: 'بقالة',
+    description: null,
+    unit_barcode: '6130007',
+    extra_barcodes: [],
+    purchase_price_cents: 15000,
+    unit_selling_price_cents: 18500,
+    has_pack: 1,
+    pack_barcode: '61300079',
+    pack_selling_price_cents: 105000,
+    units_per_pack: 6,
+    stock_qty: 24,
+    damaged_qty: 0,
+    min_stock_qty: 0,
+    allow_decimal: 0,
+    expiration_date: null,
+    is_active: 1,
+    is_favorite: 0,
+    created_at: '',
+    updated_at: '',
+  });
+  assert.equal(editForm.name_fr, 'Huile 1L');
+  assert.equal(editForm.purchase_price, '150');
+  assert.equal(editForm.unit_selling_price, '185');
+  assert.equal(editForm.pack_selling_price, '1050');
+  assert.equal(editForm.units_per_pack, '6');
+  assert.equal(editForm.min_stock_qty, '0');
+  assert.equal(editForm.category_id, '2');
+
+  // Text and numeric helper validation
+  assert.ok(validateRequiredText('   ', translations.ar.fullName, translations.ar));
+  assert.equal(validateRequiredText('Amine', translations.ar.fullName, translations.ar), null);
+  assert.ok(validateNumericInput('', translations.ar.exp.amount, translations.ar, { required: true, strictPositive: true }));
+  assert.ok(validateNumericInput('0', translations.ar.exp.amount, translations.ar, { required: true, strictPositive: true }));
+  assert.equal(validateNumericInput('', translations.ar.sup.openingBalance, translations.ar, { required: false, min: 0 }), null);
+  assert.equal(validateNumericInput('250.5', translations.ar.exp.amount, translations.ar, { required: true, strictPositive: true }), null);
+
+  // Bilingual placeholder & validation dictionary parity
+  const placeholderKeysFr = Object.keys(translations.fr.placeholders).sort();
+  const placeholderKeysAr = Object.keys(translations.ar.placeholders).sort();
+  assert.deepEqual(placeholderKeysAr, placeholderKeysFr);
+  for (const key of placeholderKeysFr) {
+    assert.ok((translations.fr.placeholders as Record<string, string>)[key].trim().length > 0);
+    assert.ok((translations.ar.placeholders as Record<string, string>)[key].trim().length > 0);
+  }
+
+  const validationKeysFr = Object.keys(translations.fr.validation).sort();
+  const validationKeysAr = Object.keys(translations.ar.validation).sort();
+  assert.deepEqual(validationKeysAr, validationKeysFr);
+  for (const key of validationKeysFr) {
+    assert.ok((translations.fr.validation as Record<string, string>)[key].trim().length > 0);
+    assert.ok((translations.ar.validation as Record<string, string>)[key].trim().length > 0);
+  }
+});
+
+test('OmniPOS admin-only data management: reset negative stock, reset all stock, delete all products preserving historical invoices', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-datamanagement-'));
+  const dbPath = path.join(tmpDir, 'dm.db');
+  const db = createDatabase(dbPath);
+  t.after(() => {
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const admin = svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin DM',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  const manager = svc.createUser(db, admin, {
+    username: 'mgr1',
+    full_name: 'Manager One',
+    password: 'ManagerPass123',
+    role: 'manager',
+  });
+  svc.updateSettings(db, admin, { allow_negative_stock: 'true' });
+
+  const pPos = svc.createProduct(db, admin, {
+    name_fr: 'Produit Positif',
+    name_ar: 'منتج موجب',
+    unit_barcode: '6139001',
+    extra_barcodes: ['61390011'],
+    purchase_price_cents: 10000,
+    unit_selling_price_cents: 15000,
+    min_stock_qty: 2,
+    initial_stock_qty: 10,
+  });
+  const pNeg = svc.createProduct(db, admin, {
+    name_fr: 'Produit Negatif',
+    name_ar: 'منتج سالب',
+    unit_barcode: '6139002',
+    purchase_price_cents: 5000,
+    unit_selling_price_cents: 8000,
+    min_stock_qty: 2,
+    initial_stock_qty: 1,
+  });
+  const pZero = svc.createProduct(db, admin, {
+    name_fr: 'Produit Zero',
+    name_ar: 'منتج صفر',
+    unit_barcode: '6139003',
+    purchase_price_cents: 2000,
+    unit_selling_price_cents: 4000,
+    min_stock_qty: 1,
+    initial_stock_qty: 0,
+  });
+
+  // Open cash session and record real sale (which drives pNeg negative), return, and purchase
+  svc.openCashSession(db, admin, { opening_cash_cents: 50000 });
+  const sale = svc.createSale(db, admin, {
+    items: [
+      { product_id: pPos.id, qty: 2, is_pack: false },
+      { product_id: pNeg.id, qty: 5, is_pack: false }, // 1 - 5 = -4
+    ],
+    amount_received_cents: 100000,
+  }) as unknown as { id: number; invoice_number: string };
+
+  const sup = svc.createSupplier(db, admin, { name: 'Fournisseur Test' }) as { id: number };
+  const purchase = svc.createPurchaseInvoice(db, admin, {
+    supplier_id: sup.id,
+    items: [{ product_id: pPos.id, qty: 2, unit_cost_cents: 10000 }],
+    paid_cents: 20000,
+  }) as unknown as { id: number };
+  const ret = svc.createReturn(db, admin, {
+    items: [{ product_id: pPos.id, qty: 1, condition: 'sellable' }],
+  }) as unknown as { id: number };
+
+  assert.equal(svc.getProductById(db, pNeg.id)?.stock_qty, -4);
+  assert.equal(svc.getProductById(db, pPos.id)?.stock_qty, 11); // 10 - 2 + 2 + 1
+
+  // Non-admin must be rejected on all 3 data management operations
+  assert.throws(() => svc.resetNegativeStockToZero(db, manager), /Administrator access required/);
+  assert.throws(() => svc.resetAllStockToZero(db, manager), /Administrator access required/);
+  assert.throws(() => svc.deleteAllProducts(db, manager), /Administrator access required/);
+
+  // 1) Reset ONLY negative stock -> 0
+  const negRes = svc.resetNegativeStockToZero(db, admin);
+  assert.equal(negRes.affectedCount, 1);
+  assert.equal(svc.getProductById(db, pNeg.id)?.stock_qty, 0);
+  assert.equal(svc.getProductById(db, pPos.id)?.stock_qty, 11);
+  assert.equal(svc.getProductById(db, pZero.id)?.stock_qty, 0);
+
+  // 2) Reset ALL stock -> 0
+  const allRes = svc.resetAllStockToZero(db, admin);
+  assert.equal(allRes.affectedCount, 1); // Only pPos was non-zero
+  assert.equal(svc.getProductById(db, pPos.id)?.stock_qty, 0);
+  assert.equal(svc.getProductById(db, pNeg.id)?.stock_qty, 0);
+  assert.equal(svc.getProductById(db, pZero.id)?.stock_qty, 0);
+
+  // 3) Delete ALL products physically while preserving historical invoices
+  const delRes = svc.deleteAllProducts(db, admin);
+  assert.equal(delRes.deletedCount, 3);
+  assert.equal(svc.listProducts(db, true).length, 0);
+  assert.equal((db.prepare('SELECT COUNT(*) as c FROM product_barcodes').get() as { c: number }).c, 0);
+  assert.equal((db.prepare('SELECT COUNT(*) as c FROM stock_movements').get() as { c: number }).c, 0);
+
+  // Previous sale, purchase, and return invoices remain completely intact with snapshot lines
+  const preservedSale = svc.getSaleById(db, sale.id) as {
+    id: number;
+    invoice_number: string;
+    items: Array<{ product_id: number | null; product_name_snapshot: string; qty: number }>;
+  };
+  assert.equal(preservedSale.invoice_number, sale.invoice_number);
+  assert.equal(preservedSale.items.length, 2);
+  assert.equal(preservedSale.items[0].product_id, null);
+  assert.ok(preservedSale.items[0].product_name_snapshot.length > 0);
+
+  const preservedPurchase = svc.getPurchaseById(db, purchase.id) as {
+    items: Array<{ product_id: number | null; product_name_snapshot: string }>;
+  };
+  assert.equal(preservedPurchase.items.length, 1);
+  assert.equal(preservedPurchase.items[0].product_id, null);
+
+  const preservedReturn = svc.getReturnById(db, ret.id) as {
+    items: Array<{ product_id: number | null; product_name_snapshot: string }>;
+  };
+  assert.equal(preservedReturn.items.length, 1);
+  assert.equal(preservedReturn.items[0].product_id, null);
+
+  // Dashboard and reports still execute cleanly with deleted products
+  const dash = svc.getDashboardMetrics(db);
+  assert.ok(dash.bestSelling.length >= 1);
+  const reports = svc.getReports(db, {});
+  assert.ok(reports.salesByProduct.length >= 1);
+
+  // Legacy DB migration check: pre-existing NOT NULL FK on sale_items gets migrated cleanly
+  const legacyPath = path.join(tmpDir, 'legacy.db');
+  const legacyRaw = new DatabaseSync(legacyPath);
+  legacyRaw.exec(`
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, full_name TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name_fr TEXT NOT NULL, name_ar TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE products (id INTEGER PRIMARY KEY AUTOINCREMENT, name_fr TEXT NOT NULL, name_ar TEXT NOT NULL, category_id INTEGER, description TEXT, unit_barcode TEXT, purchase_price_cents INTEGER NOT NULL DEFAULT 0, unit_selling_price_cents INTEGER NOT NULL DEFAULT 0, has_pack INTEGER NOT NULL DEFAULT 0, pack_barcode TEXT, pack_selling_price_cents INTEGER, units_per_pack INTEGER NOT NULL DEFAULT 1, min_stock_qty REAL NOT NULL DEFAULT 5, stock_qty REAL NOT NULL DEFAULT 0, damaged_qty REAL NOT NULL DEFAULT 0, allow_decimal INTEGER NOT NULL DEFAULT 0, expiration_date TEXT, is_active INTEGER NOT NULL DEFAULT 1, is_favorite INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE suppliers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, phone TEXT, address TEXT, email TEXT, notes TEXT, opening_balance_cents INTEGER NOT NULL DEFAULT 0, current_balance_cents INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE cash_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, user_name_snapshot TEXT NOT NULL, opened_at TEXT NOT NULL DEFAULT (datetime('now')), closed_at TEXT, opening_cash_cents INTEGER NOT NULL DEFAULT 0, opening_float_cents INTEGER NOT NULL DEFAULT 0, cash_sales_cents INTEGER NOT NULL DEFAULT 0, cash_returns_cents INTEGER NOT NULL DEFAULT 0, cash_expenses_cents INTEGER NOT NULL DEFAULT 0, supplier_payments_cents INTEGER NOT NULL DEFAULT 0, expected_cash_cents INTEGER NOT NULL DEFAULT 0, actual_cash_cents INTEGER, difference_cents INTEGER, status TEXT NOT NULL DEFAULT 'open', notes TEXT);
+    CREATE TABLE purchase_invoices (id INTEGER PRIMARY KEY AUTOINCREMENT, invoice_number TEXT NOT NULL UNIQUE, supplier_id INTEGER NOT NULL, supplier_ref TEXT, user_id INTEGER NOT NULL, total_cents INTEGER NOT NULL, paid_cents INTEGER NOT NULL DEFAULT 0, remaining_cents INTEGER NOT NULL DEFAULT 0, costing_policy TEXT NOT NULL DEFAULT 'last_cost', status TEXT NOT NULL, invoice_date TEXT NOT NULL, notes TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE purchase_items (id INTEGER PRIMARY KEY AUTOINCREMENT, purchase_invoice_id INTEGER NOT NULL REFERENCES purchase_invoices(id) ON DELETE CASCADE, product_id INTEGER NOT NULL REFERENCES products(id), product_name_snapshot TEXT NOT NULL, qty REAL NOT NULL, unit_cost_cents INTEGER NOT NULL, line_total_cents INTEGER NOT NULL);
+    CREATE TABLE sales (id INTEGER PRIMARY KEY AUTOINCREMENT, invoice_number TEXT NOT NULL UNIQUE, user_id INTEGER NOT NULL, cashier_name_snapshot TEXT NOT NULL, cash_session_id INTEGER, total_cents INTEGER NOT NULL, amount_received_cents INTEGER NOT NULL, change_cents INTEGER NOT NULL, payment_method TEXT NOT NULL DEFAULT 'cash', created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE sale_items (id INTEGER PRIMARY KEY AUTOINCREMENT, sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE, product_id INTEGER NOT NULL REFERENCES products(id), product_name_snapshot TEXT NOT NULL, barcode_scanned TEXT, is_pack INTEGER NOT NULL DEFAULT 0, units_per_pack_snapshot INTEGER NOT NULL DEFAULT 1, qty REAL NOT NULL, base_units_deducted REAL NOT NULL, unit_price_cents INTEGER NOT NULL, unit_cost_cents_snapshot INTEGER NOT NULL DEFAULT 0, line_total_cents INTEGER NOT NULL);
+    CREATE TABLE return_invoices (id INTEGER PRIMARY KEY AUTOINCREMENT, return_number TEXT NOT NULL UNIQUE, user_id INTEGER NOT NULL, user_name_snapshot TEXT NOT NULL, cash_session_id INTEGER, total_cents INTEGER NOT NULL, notes TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+    CREATE TABLE return_items (id INTEGER PRIMARY KEY AUTOINCREMENT, return_invoice_id INTEGER NOT NULL REFERENCES return_invoices(id) ON DELETE CASCADE, product_id INTEGER NOT NULL REFERENCES products(id), product_name_snapshot TEXT NOT NULL, qty REAL NOT NULL, unit_price_cents INTEGER NOT NULL, line_total_cents INTEGER NOT NULL, condition TEXT NOT NULL);
+    INSERT INTO users (username, full_name, password_hash, role) VALUES ('legacyadmin', 'Legacy Admin', 'x:y', 'admin');
+    INSERT INTO products (name_fr, name_ar, purchase_price_cents, unit_selling_price_cents) VALUES ('Legacy Prod', 'منتج قديم', 100, 200);
+    INSERT INTO sales (invoice_number, user_id, cashier_name_snapshot, total_cents, amount_received_cents, change_cents) VALUES ('FAC-OLD', 1, 'Legacy Admin', 200, 200, 0);
+    INSERT INTO sale_items (sale_id, product_id, product_name_snapshot, qty, base_units_deducted, unit_price_cents, line_total_cents) VALUES (1, 1, 'Legacy Prod', 1, 1, 200, 200);
+  `);
+  legacyRaw.close();
+
+  const migratedDb = createDatabase(legacyPath);
+  const legacyAdmin = { ...admin, id: 1 };
+  const migDel = svc.deleteAllProducts(migratedDb, legacyAdmin);
+  assert.equal(migDel.deletedCount, 1);
+  assert.equal(svc.listSales(migratedDb).length, 1);
+  assert.equal((svc.getSaleById(migratedDb, 1) as { items: unknown[] }).items.length, 1);
+  migratedDb.close();
+});
+
+test('OmniPOS Electron userData isolation and clean full-uninstall cleanup preserve updates and license keys unless confirmed', async (t) => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const {
+    cleanupElectronUserData,
+    configureElectronStoragePaths,
+  } = req('../electron/cleanup.cjs') as {
+    cleanupElectronUserData: (
+      dir: string,
+      opts?: { isUpdate?: boolean; deleteLicense?: boolean; extraDirs?: string[] }
+    ) => { wiped: boolean; preservedUpdate: boolean; deletedEntries: string[]; preservedLicenseEntries: string[] };
+    configureElectronStoragePaths: (dir: string, env?: Record<string, string | undefined>) => {
+      userDataDir: string;
+      dbPath: string;
+      backupDir: string;
+    };
+  };
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-electron-cleanup-'));
+  const userDataDir = path.join(tmpRoot, 'OmniPOS');
+  t.after(() => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  // 1) Storage paths resolve cleanly inside userData
+  const envCopy: Record<string, string | undefined> = {};
+  const storageCfg = configureElectronStoragePaths(userDataDir, envCopy);
+  assert.equal(storageCfg.dbPath, path.join(userDataDir, 'data', 'omnipos.db'));
+  assert.equal(storageCfg.backupDir, path.join(userDataDir, 'backups'));
+
+  // Populate realistic DB, WAL, backups, Local Storage, Cache, tour progress, and a license file
+  const db = createDatabase(storageCfg.dbPath);
+  svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Desktop Owner',
+    password: 'DesktopPassword123',
+    seed_catalog: true,
+  });
+  db.close();
+
+  fs.mkdirSync(storageCfg.backupDir, { recursive: true });
+  fs.writeFileSync(path.join(storageCfg.backupDir, 'omnipos-backup.db'), 'backup-data');
+  fs.mkdirSync(path.join(userDataDir, 'Local Storage', 'leveldb'), { recursive: true });
+  fs.writeFileSync(path.join(userDataDir, 'Local Storage', 'leveldb', '000003.log'), 'cart-data');
+  fs.mkdirSync(path.join(userDataDir, 'IndexedDB'), { recursive: true });
+  fs.writeFileSync(path.join(userDataDir, 'omnipos-tour-progress.json'), '{"completedTours":["pos"]}');
+  fs.writeFileSync(path.join(userDataDir, 'Preferences'), '{"theme":"dark"}');
+  const licensePath = path.join(userDataDir, 'license.lic');
+  fs.writeFileSync(licensePath, 'LICENSE-KEY-1234');
+
+  // 2) Update mode MUST NOT delete anything
+  const updateResult = cleanupElectronUserData(userDataDir, { isUpdate: true });
+  assert.equal(updateResult.wiped, false);
+  assert.equal(updateResult.preservedUpdate, true);
+  assert.equal(fs.existsSync(storageCfg.dbPath), true);
+  assert.equal(fs.existsSync(licensePath), true);
+
+  // 3) Full uninstall without deleteLicense wipes DB, backups, storage, settings, and preserves license
+  const uninstallResult = cleanupElectronUserData(userDataDir, { isUpdate: false, deleteLicense: false });
+  assert.equal(uninstallResult.wiped, true);
+  assert.equal(fs.existsSync(storageCfg.dbPath), false);
+  assert.equal(fs.existsSync(storageCfg.backupDir), false);
+  assert.equal(fs.existsSync(path.join(userDataDir, 'Local Storage')), false);
+  assert.equal(fs.existsSync(path.join(userDataDir, 'omnipos-tour-progress.json')), false);
+  assert.equal(fs.existsSync(path.join(userDataDir, 'Preferences')), false);
+  assert.equal(fs.existsSync(licensePath), true);
+
+  // Reinstall starts completely clean with needsSetup === true and zero products/invoices
+  const freshDb = createDatabase(storageCfg.dbPath);
+  assert.equal(svc.getSetupStatus(freshDb).needsSetup, true);
+  assert.equal(svc.listProducts(freshDb, true).length, 0);
+  assert.equal(svc.listSales(freshDb).length, 0);
+  freshDb.close();
+
+  // 4) Full uninstall WITH independent license deletion confirmation wipes everything cleanly
+  const fullWipe = cleanupElectronUserData(userDataDir, { isUpdate: false, deleteLicense: true });
+  assert.equal(fullWipe.wiped, true);
+  assert.equal(fs.existsSync(licensePath), false);
+  assert.equal(fs.existsSync(userDataDir), false);
+});
 
 

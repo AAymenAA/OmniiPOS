@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
+const { cleanupElectronUserData, configureElectronStoragePaths } = require('./cleanup.cjs');
 
 let mainWindow = null;
 
@@ -55,6 +56,18 @@ function waitForServer(url, retries = 30) {
 }
 
 async function createWindow() {
+  // Handle explicit full-uninstall userData cleanup invocation
+  if (process.argv.includes('--omnipos-uninstall-cleanup')) {
+    const isUpdate = process.argv.includes('--is-update');
+    const deleteLicense = process.argv.includes('--delete-license');
+    cleanupElectronUserData(app.getPath('userData'), { isUpdate, deleteLicense });
+    app.exit(0);
+    return;
+  }
+
+  // Always isolate SQLite DB and backups inside Electron userData so full uninstall removes all local data cleanly
+  configureElectronStoragePaths(app.getPath('userData'), process.env);
+
   const port = process.env.PORT || 3000;
   const targetUrl = `http://127.0.0.1:${port}`;
 

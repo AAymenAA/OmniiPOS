@@ -437,7 +437,7 @@ export const NumericKeypadInput: React.FC<NumericKeypadInputProps> = ({
               <span className="text-[11px] font-semibold text-slate-600">{t.keypad.title}</span>
               <div className="flex items-center gap-2">
                 <span className="font-mono text-sm font-bold text-slate-900 tabular-nums max-w-[120px] truncate">
-                  {value || '0'}
+                  {value || '—'}
                 </span>
                 <button
                   type="button"

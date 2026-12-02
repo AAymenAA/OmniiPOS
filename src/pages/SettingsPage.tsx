@@ -1,17 +1,20 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Database, Download, RotateCcw, Save } from 'lucide-react';
+import { Database, Download, RefreshCw, RotateCcw, Save, ShieldAlert, Trash2 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { apiRequest, downloadProtectedFile } from '../services/api';
 import type { ApplicationSettings, BackupEntry } from '../types/omnipos';
 import { formatDateTime } from '../utils/format';
+import { validateNumericInput, validateRequiredText } from '../utils/formValidation';
 
 export const SettingsPage: React.FC = () => {
-  const { lang, t, settings, refreshSettings, hasPerm, notify, confirmAction } = useApp();
+  const { lang, t, user, settings, refreshSettings, hasPerm, notify, confirmAction } = useApp();
   const canManageBackup = hasPerm('backup.manage');
+  const isAdmin = user?.role === 'admin';
 
   const [form, setForm] = useState<ApplicationSettings | null>(settings);
   const [backups, setBackups] = useState<BackupEntry[]>([]);
   const [saving, setSaving] = useState(false);
+  const [dataBusy, setDataBusy] = useState<'delete' | 'resetAll' | 'resetNegative' | null>(null);
 
   const loadAll = useCallback(async () => {
     try {
@@ -33,6 +36,24 @@ export const SettingsPage: React.FC = () => {
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form) return;
+    const storeErr = validateRequiredText(form.store_name, t.storeName, t);
+    if (storeErr) {
+      notify('error', storeErr);
+      return;
+    }
+    const prefixErr = validateRequiredText(form.invoice_prefix, 'Prefix', t);
+    if (prefixErr) {
+      notify('error', prefixErr);
+      return;
+    }
+    const daysErr = validateNumericInput(form.expiry_alert_days, t.set.expiryDays, t, {
+      required: true,
+      min: 1,
+    });
+    if (daysErr) {
+      notify('error', daysErr);
+      return;
+    }
     setSaving(true);
     try {
       await apiRequest('/settings', {
@@ -76,11 +97,77 @@ export const SettingsPage: React.FC = () => {
     });
   };
 
+  const handleDeleteAllProducts = () => {
+    if (!isAdmin) return;
+    confirmAction({
+      title: t.set.deleteAllProducts,
+      message: t.set.deleteAllProductsConfirm,
+      onConfirm: async () => {
+        setDataBusy('delete');
+        try {
+          const res = await apiRequest<{ deletedCount: number }>(
+            '/data-management/delete-all-products',
+            { method: 'POST' }
+          );
+          notify('success', `${t.set.deleteAllProductsSuccess} (${res.deletedCount})`);
+        } catch (err) {
+          notify('error', err instanceof Error ? err.message : 'Operation failed');
+        } finally {
+          setDataBusy(null);
+        }
+      },
+    });
+  };
+
+  const handleResetAllStock = () => {
+    if (!isAdmin) return;
+    confirmAction({
+      title: t.set.resetAllStock,
+      message: t.set.resetAllStockConfirm,
+      onConfirm: async () => {
+        setDataBusy('resetAll');
+        try {
+          const res = await apiRequest<{ affectedCount: number }>(
+            '/data-management/reset-all-stock',
+            { method: 'POST' }
+          );
+          notify('success', `${t.set.resetAllStockSuccess} (${res.affectedCount})`);
+        } catch (err) {
+          notify('error', err instanceof Error ? err.message : 'Operation failed');
+        } finally {
+          setDataBusy(null);
+        }
+      },
+    });
+  };
+
+  const handleResetNegativeStock = () => {
+    if (!isAdmin) return;
+    confirmAction({
+      title: t.set.resetNegativeStock,
+      message: t.set.resetNegativeStockConfirm,
+      onConfirm: async () => {
+        setDataBusy('resetNegative');
+        try {
+          const res = await apiRequest<{ affectedCount: number }>(
+            '/data-management/reset-negative-stock',
+            { method: 'POST' }
+          );
+          notify('success', `${t.set.resetNegativeStockSuccess} (${res.affectedCount})`);
+        } catch (err) {
+          notify('error', err instanceof Error ? err.message : 'Operation failed');
+        } finally {
+          setDataBusy(null);
+        }
+      },
+    });
+  };
+
   if (!form) return <div className="text-sm text-slate-400">{t.loading}</div>;
 
   return (
     <div className="space-y-6">
-      <form onSubmit={handleSave} className="space-y-6">
+      <form noValidate onSubmit={handleSave} className="space-y-6">
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* Store Identity */}
           <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
@@ -93,6 +180,7 @@ export const SettingsPage: React.FC = () => {
                 type="text"
                 value={form.store_name}
                 onChange={(e) => setForm({ ...form, store_name: e.target.value })}
+                placeholder={t.placeholders.storeName}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
               />
             </div>
@@ -104,6 +192,7 @@ export const SettingsPage: React.FC = () => {
                 type="text"
                 value={form.store_address}
                 onChange={(e) => setForm({ ...form, store_address: e.target.value })}
+                placeholder={t.placeholders.storeAddress}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
               />
             </div>
@@ -116,6 +205,7 @@ export const SettingsPage: React.FC = () => {
                   type="text"
                   value={form.store_phone}
                   onChange={(e) => setForm({ ...form, store_phone: e.target.value })}
+                  placeholder={t.placeholders.storePhone}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                 />
               </div>
@@ -164,6 +254,7 @@ export const SettingsPage: React.FC = () => {
                   type="text"
                   value={form.invoice_prefix}
                   onChange={(e) => setForm({ ...form, invoice_prefix: e.target.value })}
+                  placeholder={t.placeholders.invoicePrefix}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                 />
               </div>
@@ -174,6 +265,7 @@ export const SettingsPage: React.FC = () => {
                 type="text"
                 value={form.receipt_footer_fr}
                 onChange={(e) => setForm({ ...form, receipt_footer_fr: e.target.value })}
+                placeholder={t.placeholders.footerFr}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
               />
             </div>
@@ -183,6 +275,7 @@ export const SettingsPage: React.FC = () => {
                 type="text"
                 value={form.receipt_footer_ar}
                 onChange={(e) => setForm({ ...form, receipt_footer_ar: e.target.value })}
+                placeholder={t.placeholders.footerAr}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
               />
             </div>
@@ -222,6 +315,7 @@ export const SettingsPage: React.FC = () => {
                   min="1"
                   value={form.expiry_alert_days}
                   onChange={(e) => setForm({ ...form, expiry_alert_days: e.target.value })}
+                  placeholder={t.placeholders.expiryDays}
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                 />
               </div>
@@ -339,6 +433,72 @@ export const SettingsPage: React.FC = () => {
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+      {/* Admin-Only Data Management Section */}
+      {isAdmin && (
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 text-red-600" />
+              <h2 className="text-sm font-semibold text-slate-900">
+                {t.set.dataManagementSection}
+              </h2>
+            </div>
+            <span className="text-xs text-slate-500">{t.set.dataManagementAdminOnly}</span>
+          </div>
+
+          <div className="divide-y divide-slate-100">
+            <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-semibold text-slate-900">{t.set.deleteAllProducts}</div>
+                <p className="text-xs text-slate-500 mt-0.5">{t.set.deleteAllProductsDesc}</p>
+              </div>
+              <button
+                type="button"
+                disabled={dataBusy !== null}
+                onClick={handleDeleteAllProducts}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50 shrink-0 cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>{t.set.deleteAllProducts}</span>
+              </button>
+            </div>
+
+            <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-semibold text-slate-900">{t.set.resetAllStock}</div>
+                <p className="text-xs text-slate-500 mt-0.5">{t.set.resetAllStockDesc}</p>
+              </div>
+              <button
+                type="button"
+                disabled={dataBusy !== null}
+                onClick={handleResetAllStock}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-4 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100 disabled:opacity-50 shrink-0 cursor-pointer"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>{t.set.resetAllStock}</span>
+              </button>
+            </div>
+
+            <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="text-sm font-semibold text-slate-900">
+                  {t.set.resetNegativeStock}
+                </div>
+                <p className="text-xs text-slate-500 mt-0.5">{t.set.resetNegativeStockDesc}</p>
+              </div>
+              <button
+                type="button"
+                disabled={dataBusy !== null}
+                onClick={handleResetNegativeStock}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 shrink-0 cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{t.set.resetNegativeStock}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

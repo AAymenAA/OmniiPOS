@@ -5,11 +5,11 @@ import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
 import type { CashSession } from '../types/omnipos';
 import {
-  centsToInput,
   formatDateTime,
   formatDZD,
   inputToCents,
 } from '../utils/format';
+import { validateNumericInput } from '../utils/formValidation';
 
 export const CashRegisterPage: React.FC = () => {
   const { lang, t, settings, hasPerm, activeCashSession, refreshActiveSession, notify, confirmAction } = useApp();
@@ -17,8 +17,8 @@ export const CashRegisterPage: React.FC = () => {
   const canViewHistory = hasPerm('cash.history');
 
   const [history, setHistory] = useState<CashSession[]>([]);
-  const [openingCash, setOpeningCash] = useState('0');
-  const [openingFloat, setOpeningFloat] = useState('0');
+  const [openingCash, setOpeningCash] = useState('');
+  const [openingFloat, setOpeningFloat] = useState('');
   const [openNotes, setOpenNotes] = useState('');
 
   const [actualCash, setActualCash] = useState('');
@@ -41,13 +41,27 @@ export const CashRegisterPage: React.FC = () => {
   }, [loadData]);
 
   useEffect(() => {
-    if (activeCashSession) {
-      setActualCash(centsToInput(activeCashSession.expected_cash_cents));
-    }
-  }, [activeCashSession]);
+    setActualCash('');
+  }, [activeCashSession?.id]);
 
   const handleOpenSession = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cashErr = validateNumericInput(openingCash, t.cash.openingCash, t, {
+      required: true,
+      min: 0,
+    });
+    if (cashErr) {
+      notify('error', cashErr);
+      return;
+    }
+    const floatErr = validateNumericInput(openingFloat, t.cash.openingFloat, t, {
+      required: false,
+      min: 0,
+    });
+    if (floatErr) {
+      notify('error', floatErr);
+      return;
+    }
     try {
       await apiRequest('/cash-sessions/open', {
         method: 'POST',
@@ -57,6 +71,8 @@ export const CashRegisterPage: React.FC = () => {
           notes: openNotes,
         }),
       });
+      setOpeningCash('');
+      setOpeningFloat('');
       setOpenNotes('');
       notify('success', t.dash.sessionOpen);
       await loadData();
@@ -68,6 +84,14 @@ export const CashRegisterPage: React.FC = () => {
   const handleCloseSession = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeCashSession) return;
+    const actualErr = validateNumericInput(actualCash, t.cash.actualCash, t, {
+      required: true,
+      min: 0,
+    });
+    if (actualErr) {
+      notify('error', actualErr);
+      return;
+    }
     confirmAction({
       message: `${t.cash.closeSession} (${t.cash.actualCash}: ${actualCash})?`,
       onConfirm: async () => {
@@ -79,6 +103,7 @@ export const CashRegisterPage: React.FC = () => {
               notes: closeNotes,
             }),
           });
+          setActualCash('');
           setCloseNotes('');
           notify('success', t.cash.closeSession);
           await loadData();
@@ -93,6 +118,7 @@ export const CashRegisterPage: React.FC = () => {
     <div className="space-y-6">
       {!activeCashSession ? (
         <form
+          noValidate
           onSubmit={handleOpenSession}
           className="max-w-lg rounded-xl border border-slate-200 bg-white p-6 space-y-4"
         >
@@ -111,6 +137,7 @@ export const CashRegisterPage: React.FC = () => {
                 required
                 value={openingCash}
                 onChangeValue={setOpeningCash}
+                placeholder={t.placeholders.openingCash}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
               />
             </div>
@@ -122,6 +149,7 @@ export const CashRegisterPage: React.FC = () => {
                 allowDecimal={false}
                 value={openingFloat}
                 onChangeValue={setOpeningFloat}
+                placeholder={t.placeholders.openingFloat}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
               />
             </div>
@@ -133,6 +161,7 @@ export const CashRegisterPage: React.FC = () => {
               type="text"
               value={openNotes}
               onChange={(e) => setOpenNotes(e.target.value)}
+              placeholder={t.placeholders.notes}
               className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
             />
           </div>
@@ -206,6 +235,7 @@ export const CashRegisterPage: React.FC = () => {
 
           {/* Close Session Form */}
           <form
+            noValidate
             onSubmit={handleCloseSession}
             className="lg:col-span-5 rounded-xl border border-slate-200 bg-white p-6 space-y-4"
           >
@@ -223,6 +253,7 @@ export const CashRegisterPage: React.FC = () => {
                 required
                 value={actualCash}
                 onChangeValue={setActualCash}
+                placeholder={t.placeholders.actualCash}
                 className="w-full rounded-lg border border-slate-300 px-3 py-2.5 font-mono text-lg font-bold"
               />
             </div>
@@ -254,6 +285,7 @@ export const CashRegisterPage: React.FC = () => {
                 type="text"
                 value={closeNotes}
                 onChange={(e) => setCloseNotes(e.target.value)}
+                placeholder={t.placeholders.notes}
                 className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
               />
             </div>

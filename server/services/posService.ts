@@ -7,7 +7,12 @@ import type {
   CsvImportError,
   CsvImportResult,
   ExpenseCategory,
+  InventoryStockItem,
+  InventoryStockSummary,
+  PaginatedInventoryStock,
+  PaginatedStockMovements,
   Product,
+  StockMovement,
   StockMovementType,
   User,
   UserRole,
@@ -500,16 +505,72 @@ export function deleteCategory(db: DatabaseSync, actor: User, id: number) {
   });
 }
 
+function normalizeExtraBarcodes(input: string[] | string | null | undefined): string[] {
+  if (!input) return [];
+  const rawList = Array.isArray(input) ? input : input.split(/[\r\n,;\s]+/);
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of rawList) {
+    const code = String(raw || '').trim();
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    result.push(code);
+  }
+  return result;
+}
+
+function attachExtraBarcodes(db: DatabaseSync, products: Product[]): Product[] {
+  if (products.length === 0) return products;
+  const rows = db
+    .prepare('SELECT product_id, barcode FROM product_barcodes ORDER BY id ASC')
+    .all() as Array<{ product_id: number; barcode: string }>;
+  const map = new Map<number, string[]>();
+  for (const r of rows) {
+    let list = map.get(r.product_id);
+    if (!list) {
+      list = [];
+      map.set(r.product_id, list);
+    }
+    list.push(r.barcode);
+  }
+  return products.map((p) => ({
+    ...p,
+    extra_barcodes: map.get(p.id) ?? [],
+  }));
+}
+
+function getExtraBarcodesForProduct(db: DatabaseSync, productId: number): string[] {
+  const rows = db
+    .prepare('SELECT barcode FROM product_barcodes WHERE product_id = ? ORDER BY id ASC')
+    .all(productId) as Array<{ barcode: string }>;
+  return rows.map((r) => r.barcode);
+}
+
+function replaceExtraBarcodes(db: DatabaseSync, productId: number, extraBarcodes: string[]): void {
+  db.prepare('DELETE FROM product_barcodes WHERE product_id = ?').run(productId);
+  if (extraBarcodes.length === 0) return;
+  const insertStmt = db.prepare('INSERT INTO product_barcodes (product_id, barcode) VALUES (?, ?)');
+  for (const code of extraBarcodes) {
+    insertStmt.run(productId, code);
+  }
+}
+
 function validateUniqueBarcodes(
   db: DatabaseSync,
   unitBarcode: string | null,
   packBarcode: string | null,
+  extraBarcodes: string[] = [],
   excludeProductId?: number
 ): void {
   if (unitBarcode && packBarcode && unitBarcode === packBarcode) {
     throw new AppError(400, 'Unit barcode and pack barcode must be different', 'DUPLICATE_BARCODE');
   }
-  const codes = [unitBarcode, packBarcode].filter((c): c is string => !!c);
+  for (const extra of extraBarcodes) {
+    if ((unitBarcode && extra === unitBarcode) || (packBarcode && extra === packBarcode)) {
+      throw new AppError(400, `Barcode "${extra}" is already set as primary or pack barcode`, 'DUPLICATE_BARCODE');
+    }
+  }
+  const codes = [unitBarcode, packBarcode, ...extraBarcodes].filter((c): c is string => !!c);
   for (const code of codes) {
     const conflict = db
       .prepare(
@@ -523,12 +584,27 @@ function validateUniqueBarcodes(
     if (conflict) {
       throw new AppError(409, `Barcode "${code}" already assigned to ${conflict.name_fr}`, 'DUPLICATE_BARCODE');
     }
+
+    const extraConflict = db
+      .prepare(
+        `SELECT p.id, p.name_fr
+         FROM product_barcodes pb
+         JOIN products p ON p.id = pb.product_id
+         WHERE pb.barcode = ?
+           AND (? IS NULL OR pb.product_id != ?)`
+      )
+      .get(code, excludeProductId ?? null, excludeProductId ?? null) as
+      | { id: number; name_fr: string }
+      | undefined;
+    if (extraConflict) {
+      throw new AppError(409, `Barcode "${code}" already assigned to ${extraConflict.name_fr}`, 'DUPLICATE_BARCODE');
+    }
   }
 }
 
 export function listProducts(db: DatabaseSync, includeInactive = true): Product[] {
   const where = includeInactive ? '' : 'WHERE p.is_active = 1';
-  return db
+  const rows = db
     .prepare(
       `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
        FROM products p
@@ -537,6 +613,7 @@ export function listProducts(db: DatabaseSync, includeInactive = true): Product[
        ORDER BY p.id DESC`
     )
     .all() as unknown as Product[];
+  return attachExtraBarcodes(db, rows);
 }
 
 export function findProductByBarcode(
@@ -545,7 +622,7 @@ export function findProductByBarcode(
 ): { product: Product; matchedAs: 'unit' | 'pack' } | null {
   const code = barcode.trim();
   if (!code) return null;
-  const row = db
+  let row = db
     .prepare(
       `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
        FROM products p
@@ -554,13 +631,33 @@ export function findProductByBarcode(
        LIMIT 1`
     )
     .get(code, code) as unknown as Product | undefined;
+  let matchedAs: 'unit' | 'pack' = 'unit';
+  if (row) {
+    matchedAs = row.has_pack && row.pack_barcode === code ? 'pack' : 'unit';
+  } else {
+    row = db
+      .prepare(
+        `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
+         FROM product_barcodes pb
+         JOIN products p ON p.id = pb.product_id
+         LEFT JOIN categories c ON c.id = p.category_id
+         WHERE p.is_active = 1 AND pb.barcode = ?
+         LIMIT 1`
+      )
+      .get(code) as unknown as Product | undefined;
+  }
   if (!row) return null;
-  const matchedAs = row.has_pack && row.pack_barcode === code ? 'pack' : 'unit';
-  return { product: row, matchedAs };
+  return {
+    product: {
+      ...row,
+      extra_barcodes: getExtraBarcodesForProduct(db, row.id),
+    },
+    matchedAs,
+  };
 }
 
 export function getProductById(db: DatabaseSync, productId: number): Product | undefined {
-  return db
+  const row = db
     .prepare(
       `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
        FROM products p
@@ -568,6 +665,11 @@ export function getProductById(db: DatabaseSync, productId: number): Product | u
        WHERE p.id = ?`
     )
     .get(productId) as unknown as Product | undefined;
+  if (!row) return undefined;
+  return {
+    ...row,
+    extra_barcodes: getExtraBarcodesForProduct(db, row.id),
+  };
 }
 
 export interface ProductInput {
@@ -576,6 +678,7 @@ export interface ProductInput {
   category_id?: number | null;
   description?: string | null;
   unit_barcode?: string | null;
+  extra_barcodes?: string[] | string | null;
   purchase_price_cents: number;
   unit_selling_price_cents: number;
   has_pack?: boolean | number;
@@ -599,6 +702,7 @@ export function createProduct(db: DatabaseSync, actor: User, input: ProductInput
   }
 
   const unitBarcode = input.unit_barcode?.trim() || null;
+  const extraBarcodes = normalizeExtraBarcodes(input.extra_barcodes);
   const hasPack = input.has_pack ? 1 : 0;
   const packBarcode = hasPack ? input.pack_barcode?.trim() || null : null;
   const unitsPerPack = hasPack ? Math.max(2, Math.floor(Number(input.units_per_pack || 1))) : 1;
@@ -615,7 +719,7 @@ export function createProduct(db: DatabaseSync, actor: User, input: ProductInput
   }
 
   return runTransaction(db, () => {
-    validateUniqueBarcodes(db, unitBarcode, packBarcode);
+    validateUniqueBarcodes(db, unitBarcode, packBarcode, extraBarcodes);
 
     const res = db
       .prepare(
@@ -647,6 +751,8 @@ export function createProduct(db: DatabaseSync, actor: User, input: ProductInput
       );
 
     const productId = Number(res.lastInsertRowid);
+    replaceExtraBarcodes(db, productId, extraBarcodes);
+
     if (initialStock > 0) {
       db.prepare(
         `INSERT INTO stock_movements (
@@ -656,13 +762,13 @@ export function createProduct(db: DatabaseSync, actor: User, input: ProductInput
       ).run(productId, initialStock, initialStock, productId, actor.id, actor.full_name);
     }
 
-    logAudit(db, actor, 'CREATE_PRODUCT', 'product', productId, { nameFr, unitBarcode, initialStock });
-    return db
-      .prepare(
-        `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
-         FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ?`
-      )
-      .get(productId) as unknown as Product;
+    logAudit(db, actor, 'CREATE_PRODUCT', 'product', productId, {
+      nameFr,
+      unitBarcode,
+      extraBarcodes,
+      initialStock,
+    });
+    return getProductById(db, productId)!;
   });
 }
 
@@ -720,7 +826,13 @@ export function updateProduct(
       throw new AppError(400, 'Prices cannot be negative');
     }
 
-    validateUniqueBarcodes(db, unitBarcode, packBarcode, productId);
+    const existingExtraBarcodes = getExtraBarcodesForProduct(db, productId);
+    const extraBarcodes =
+      input.extra_barcodes !== undefined
+        ? normalizeExtraBarcodes(input.extra_barcodes)
+        : existingExtraBarcodes;
+
+    validateUniqueBarcodes(db, unitBarcode, packBarcode, extraBarcodes, productId);
 
     db.prepare(
       `UPDATE products SET
@@ -750,13 +862,46 @@ export function updateProduct(
       productId
     );
 
-    logAudit(db, actor, 'UPDATE_PRODUCT', 'product', productId, { nameFr });
-    return db
-      .prepare(
-        `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
-         FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ?`
-      )
-      .get(productId) as unknown as Product;
+    if (input.extra_barcodes !== undefined) {
+      replaceExtraBarcodes(db, productId, extraBarcodes);
+    }
+
+    logAudit(db, actor, 'UPDATE_PRODUCT', 'product', productId, { nameFr, extraBarcodes });
+    return getProductById(db, productId)!;
+  });
+}
+
+export function deleteProduct(db: DatabaseSync, actor: User, productId: number): { deleted: true; id: number } {
+  return runTransaction(db, () => {
+    const existing = db
+      .prepare('SELECT id, name_fr, name_ar FROM products WHERE id = ?')
+      .get(productId) as { id: number; name_fr: string; name_ar: string } | undefined;
+    if (!existing) {
+      throw new AppError(404, 'Product not found', 'PRODUCT_NOT_FOUND');
+    }
+
+    const hasSales = db.prepare('SELECT 1 FROM sale_items WHERE product_id = ? LIMIT 1').get(productId);
+    const hasPurchases = db.prepare('SELECT 1 FROM purchase_items WHERE product_id = ? LIMIT 1').get(productId);
+    const hasReturns = db.prepare('SELECT 1 FROM return_items WHERE product_id = ? LIMIT 1').get(productId);
+    if (hasSales || hasPurchases || hasReturns) {
+      throw new AppError(
+        409,
+        'Cannot delete product linked to existing sales, purchases, or returns',
+        'PRODUCT_IN_USE'
+      );
+    }
+
+    db.prepare('DELETE FROM stock_movements WHERE product_id = ?').run(productId);
+    const res = db.prepare('DELETE FROM products WHERE id = ?').run(productId);
+    if (res.changes === 0) {
+      throw new AppError(404, 'Product not found', 'PRODUCT_NOT_FOUND');
+    }
+
+    logAudit(db, actor, 'DELETE_PRODUCT', 'product', productId, {
+      name_fr: existing.name_fr,
+      name_ar: existing.name_ar,
+    });
+    return { deleted: true, id: productId };
   });
 }
 
@@ -825,6 +970,7 @@ export function importProductsFromCsv(
 
     const unitBarcodeMap = new Map<string, ExistingProdLite>();
     const packBarcodeMap = new Map<string, ExistingProdLite>();
+    const extraBarcodeSet = new Set<string>();
     const existingProds = db
       .prepare(
         `SELECT id, category_id, description, unit_barcode, pack_barcode,
@@ -835,6 +981,12 @@ export function importProductsFromCsv(
     for (const p of existingProds) {
       if (p.unit_barcode) unitBarcodeMap.set(p.unit_barcode, p);
       if (p.pack_barcode) packBarcodeMap.set(p.pack_barcode, p);
+    }
+    const existingExtraRows = db
+      .prepare('SELECT barcode FROM product_barcodes')
+      .all() as Array<{ barcode: string }>;
+    for (const r of existingExtraRows) {
+      extraBarcodeSet.add(r.barcode);
     }
 
     const insertCategoryStmt = db.prepare('INSERT INTO categories (name_fr, name_ar) VALUES (?, ?)');
@@ -893,12 +1045,12 @@ export function importProductsFromCsv(
         }
       }
 
-      if (row.unit_barcode && packBarcodeMap.has(row.unit_barcode)) {
+      if (row.unit_barcode && (packBarcodeMap.has(row.unit_barcode) || extraBarcodeSet.has(row.unit_barcode))) {
         errors.push({
           rowNumber: row.rowNumber,
           name: row.name_fr,
           barcode: row.unit_barcode,
-          reason: 'Unit barcode conflicts with an existing pack barcode',
+          reason: 'Unit barcode conflicts with an existing pack or additional barcode',
         });
         skipped++;
         continue;
@@ -966,6 +1118,7 @@ export function importProductsFromCsv(
           row.pack_barcode !== row.unit_barcode &&
           !unitBarcodeMap.has(row.pack_barcode) &&
           !packBarcodeMap.has(row.pack_barcode) &&
+          !extraBarcodeSet.has(row.pack_barcode) &&
           row.units_per_pack &&
           row.units_per_pack >= 2
         ) {
@@ -1153,6 +1306,108 @@ export function adjustStock(
   });
 }
 
+export function deleteAllProducts(
+  db: DatabaseSync,
+  actor: User
+): { deletedCount: number } {
+  if (actor.role !== 'admin') {
+    throw new AppError(403, 'Administrator access required', 'FORBIDDEN');
+  }
+
+  return runTransaction(db, () => {
+    const countRow = db.prepare('SELECT COUNT(*) as cnt FROM products').get() as { cnt: number };
+    const deletedCount = Number(countRow?.cnt || 0);
+
+    // Clear inventory movement and barcode records, then delete products while preserving historical invoices via ON DELETE SET NULL
+    db.prepare('DELETE FROM stock_movements').run();
+    db.prepare('DELETE FROM product_barcodes').run();
+    db.prepare('DELETE FROM products').run();
+
+    logAudit(db, actor, 'DELETE_ALL_PRODUCTS', 'product', 'ALL', {
+      deletedCount,
+      invoicesPreserved: true,
+    });
+
+    return { deletedCount };
+  });
+}
+
+export function resetAllStockToZero(
+  db: DatabaseSync,
+  actor: User
+): { affectedCount: number } {
+  if (actor.role !== 'admin') {
+    throw new AppError(403, 'Administrator access required', 'FORBIDDEN');
+  }
+
+  return runTransaction(db, () => {
+    const rows = db
+      .prepare('SELECT id, stock_qty FROM products WHERE stock_qty != 0')
+      .all() as Array<{ id: number; stock_qty: number }>;
+
+    const updateStmt = db.prepare(
+      `UPDATE products SET stock_qty = 0, updated_at = datetime('now') WHERE id = ?`
+    );
+    const insertMoveStmt = db.prepare(
+      `INSERT INTO stock_movements (
+        product_id, movement_type, quantity_delta, previous_stock, new_stock,
+        reference_type, reference_id, user_id, user_name_snapshot, notes
+      ) VALUES (?, 'adjustment', ?, ?, 0, 'system_reset', NULL, ?, ?, 'Reset all stock to 0')`
+    );
+
+    for (const row of rows) {
+      const prevStock = roundQty(row.stock_qty);
+      const delta = roundQty(-prevStock);
+      updateStmt.run(row.id);
+      insertMoveStmt.run(row.id, delta, prevStock, actor.id, actor.full_name);
+    }
+
+    logAudit(db, actor, 'RESET_ALL_STOCK', 'product', 'ALL', {
+      affectedCount: rows.length,
+    });
+
+    return { affectedCount: rows.length };
+  });
+}
+
+export function resetNegativeStockToZero(
+  db: DatabaseSync,
+  actor: User
+): { affectedCount: number } {
+  if (actor.role !== 'admin') {
+    throw new AppError(403, 'Administrator access required', 'FORBIDDEN');
+  }
+
+  return runTransaction(db, () => {
+    const rows = db
+      .prepare('SELECT id, stock_qty FROM products WHERE stock_qty < 0')
+      .all() as Array<{ id: number; stock_qty: number }>;
+
+    const updateStmt = db.prepare(
+      `UPDATE products SET stock_qty = 0, updated_at = datetime('now') WHERE id = ?`
+    );
+    const insertMoveStmt = db.prepare(
+      `INSERT INTO stock_movements (
+        product_id, movement_type, quantity_delta, previous_stock, new_stock,
+        reference_type, reference_id, user_id, user_name_snapshot, notes
+      ) VALUES (?, 'adjustment', ?, ?, 0, 'system_reset', NULL, ?, ?, 'Reset negative stock to 0')`
+    );
+
+    for (const row of rows) {
+      const prevStock = roundQty(row.stock_qty);
+      const delta = roundQty(-prevStock);
+      updateStmt.run(row.id);
+      insertMoveStmt.run(row.id, delta, prevStock, actor.id, actor.full_name);
+    }
+
+    logAudit(db, actor, 'RESET_NEGATIVE_STOCK', 'product', 'NEGATIVE', {
+      affectedCount: rows.length,
+    });
+
+    return { affectedCount: rows.length };
+  });
+}
+
 export function listStockMovements(db: DatabaseSync, productId?: number, limit = 200) {
   if (productId) {
     return db
@@ -1173,6 +1428,139 @@ export function listStockMovements(db: DatabaseSync, productId?: number, limit =
        ORDER BY sm.id DESC LIMIT ?`
     )
     .all(limit);
+}
+
+function escapeLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+export function listInventoryStock(
+  db: DatabaseSync,
+  options: { search?: string; alertsOnly?: boolean; page?: number; pageSize?: number } = {}
+): PaginatedInventoryStock {
+  const pageSize = Math.min(200, Math.max(1, Math.floor(Number(options.pageSize) || 50)));
+  const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
+
+  const summary = db
+    .prepare(
+      `SELECT
+         COALESCE(SUM(CASE WHEN stock_qty > 0 THEN ROUND(stock_qty * purchase_price_cents) ELSE 0 END), 0) AS total_cost_valuation_cents,
+         COALESCE(SUM(CASE WHEN stock_qty > 0 THEN ROUND(stock_qty * unit_selling_price_cents) ELSE 0 END), 0) AS total_retail_valuation_cents,
+         COALESCE(SUM(CASE WHEN stock_qty <= min_stock_qty THEN 1 ELSE 0 END), 0) AS low_stock_count,
+         COUNT(*) AS total_products
+       FROM products`
+    )
+    .get() as unknown as InventoryStockSummary;
+
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (options.alertsOnly) {
+    clauses.push('p.stock_qty <= p.min_stock_qty');
+  }
+
+  const rawSearch = (options.search || '').trim().toLowerCase();
+  if (rawSearch) {
+    const likePattern = `%${escapeLikePattern(rawSearch)}%`;
+    clauses.push(
+      `(LOWER(p.name_fr) LIKE ? ESCAPE '\\' OR LOWER(p.name_ar) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(p.unit_barcode, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(p.pack_barcode, '')) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM product_barcodes pb WHERE pb.product_id = p.id AND LOWER(pb.barcode) LIKE ? ESCAPE '\\'))`
+    );
+    params.push(likePattern, likePattern, likePattern, likePattern, likePattern);
+  }
+
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const countRow = db
+    .prepare(`SELECT COUNT(*) AS total FROM products p ${whereSql}`)
+    .get(...params) as { total: number };
+  const total = Number(countRow?.total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(requestedPage, totalPages);
+  const offset = (page - 1) * pageSize;
+
+  const items = db
+    .prepare(
+      `SELECT p.id, p.name_fr, p.name_ar, p.unit_barcode, p.pack_barcode,
+              p.purchase_price_cents, p.unit_selling_price_cents, p.min_stock_qty,
+              p.stock_qty, p.damaged_qty, p.allow_decimal, p.expiration_date
+       FROM products p
+       ${whereSql}
+       ORDER BY p.id DESC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, pageSize, offset) as unknown as InventoryStockItem[];
+
+  return {
+    summary: {
+      total_cost_valuation_cents: Number(summary?.total_cost_valuation_cents || 0),
+      total_retail_valuation_cents: Number(summary?.total_retail_valuation_cents || 0),
+      low_stock_count: Number(summary?.low_stock_count || 0),
+      total_products: Number(summary?.total_products || 0),
+    },
+    items,
+    total,
+    page,
+    pageSize,
+    totalPages,
+  };
+}
+
+export function listStockMovementsPage(
+  db: DatabaseSync,
+  options: { productId?: number; search?: string; page?: number; pageSize?: number } = {}
+): PaginatedStockMovements {
+  const pageSize = Math.min(200, Math.max(1, Math.floor(Number(options.pageSize) || 50)));
+  const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
+
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (options.productId) {
+    clauses.push('sm.product_id = ?');
+    params.push(options.productId);
+  }
+
+  const rawSearch = (options.search || '').trim().toLowerCase();
+  if (rawSearch) {
+    const likePattern = `%${escapeLikePattern(rawSearch)}%`;
+    clauses.push(
+      `(LOWER(p.name_fr) LIKE ? ESCAPE '\\' OR LOWER(p.name_ar) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(sm.user_name_snapshot, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(sm.notes, '')) LIKE ? ESCAPE '\\')`
+    );
+    params.push(likePattern, likePattern, likePattern, likePattern);
+  }
+
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const countRow = db
+    .prepare(
+      `SELECT COUNT(*) AS total
+       FROM stock_movements sm
+       JOIN products p ON p.id = sm.product_id
+       ${whereSql}`
+    )
+    .get(...params) as { total: number };
+
+  const total = Number(countRow?.total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(requestedPage, totalPages);
+  const offset = (page - 1) * pageSize;
+
+  const items = db
+    .prepare(
+      `SELECT sm.*, p.name_fr as product_name_fr, p.name_ar as product_name_ar
+       FROM stock_movements sm
+       JOIN products p ON p.id = sm.product_id
+       ${whereSql}
+       ORDER BY sm.id DESC
+       LIMIT ? OFFSET ?`
+    )
+    .all(...params, pageSize, offset) as unknown as StockMovement[];
+
+  return {
+    items,
+    total,
+    page,
+    pageSize,
+    totalPages,
+  };
 }
 
 // ============================================================================
@@ -2276,10 +2664,10 @@ export function getDashboardMetrics(db: DatabaseSync, startDate?: string, endDat
 
   const cogsReturns = db
     .prepare(
-      `SELECT COALESCE(SUM(ROUND(ri.qty * p.purchase_price_cents)), 0) as returned_cost_cents
+      `SELECT COALESCE(SUM(ROUND(ri.qty * COALESCE(p.purchase_price_cents, 0))), 0) as returned_cost_cents
        FROM return_items ri
        JOIN return_invoices r ON r.id = ri.return_invoice_id
-       JOIN products p ON p.id = ri.product_id
+       LEFT JOIN products p ON p.id = ri.product_id
        WHERE ri.condition = 'sellable'
          AND datetime(r.created_at) >= datetime(?) AND datetime(r.created_at) <= datetime(?)`
     )
@@ -2344,16 +2732,17 @@ export function getDashboardMetrics(db: DatabaseSync, startDate?: string, endDat
 
   const bestSelling = db
     .prepare(
-      `SELECT si.product_id,
+      `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
               MAX(si.product_name_snapshot) as product_name,
-              p.name_fr, p.name_ar,
+              COALESCE(p.name_fr, MAX(si.product_name_snapshot)) as name_fr,
+              COALESCE(p.name_ar, MAX(si.product_name_snapshot)) as name_ar,
               SUM(si.base_units_deducted) as total_units,
               SUM(si.line_total_cents) as total_revenue_cents
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
        LEFT JOIN products p ON p.id = si.product_id
        WHERE datetime(s.created_at) >= datetime(?) AND datetime(s.created_at) <= datetime(?)
-       GROUP BY si.product_id
+       GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
        ORDER BY total_revenue_cents DESC LIMIT 8`
     )
     .all(startTs, endTs);
@@ -2449,8 +2838,9 @@ export function getReports(
 
   const salesByProduct = db
     .prepare(
-      `SELECT si.product_id,
-              p.name_fr, p.name_ar,
+      `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
+              COALESCE(p.name_fr, MAX(si.product_name_snapshot)) as name_fr,
+              COALESCE(p.name_ar, MAX(si.product_name_snapshot)) as name_ar,
               c.name_fr as category_fr, c.name_ar as category_ar,
               SUM(si.base_units_deducted) as units_sold,
               SUM(si.line_total_cents) as revenue_cents,
@@ -2458,10 +2848,10 @@ export function getReports(
               SUM(si.line_total_cents) - SUM(ROUND(si.base_units_deducted * si.unit_cost_cents_snapshot)) as profit_cents
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
-       JOIN products p ON p.id = si.product_id
+       LEFT JOIN products p ON p.id = si.product_id
        LEFT JOIN categories c ON c.id = p.category_id
        WHERE ${prodClauses.join(' AND ')}
-       GROUP BY si.product_id
+       GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
        ORDER BY revenue_cents DESC`
     )
     .all(...prodParams);
@@ -2475,7 +2865,7 @@ export function getReports(
               SUM(si.line_total_cents) as revenue_cents
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
-       JOIN products p ON p.id = si.product_id
+       LEFT JOIN products p ON p.id = si.product_id
        LEFT JOIN categories c ON c.id = p.category_id
        WHERE ${prodClauses.join(' AND ')}
        GROUP BY COALESCE(c.id, 0)

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   Eye,
   EyeOff,
@@ -13,6 +13,7 @@ import {
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
 import type { ApplicationSettings, PermissionKey, User as UserType } from '../types/omnipos';
+import { validateRequiredText } from '../utils/formValidation';
 
 interface AuthResponse {
   user: UserType;
@@ -35,42 +36,50 @@ export const AuthScreen: React.FC = () => {
 
   const [username, setUsername] = useState('');
   const [fullName, setFullName] = useState('');
-  const [storeName, setStoreName] = useState('OmniPOS Market');
+  const [storeName, setStoreName] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [seedCatalog, setSeedCatalog] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    const root = document.documentElement;
-    const previousDark = root.classList.contains('dark');
-    const previousStoredTheme = localStorage.getItem('omnipos_theme');
-
-    root.classList.remove('dark');
-
-    return () => {
-      root.classList.toggle('dark', previousDark);
-      if (previousStoredTheme === null) {
-        localStorage.removeItem('omnipos_theme');
-      } else {
-        localStorage.setItem('omnipos_theme', previousStoredTheme);
-      }
-    };
-  }, []);
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (needsSetup) {
+      const storeErr = validateRequiredText(storeName, t.storeName, t);
+      if (storeErr) {
+        notify('error', storeErr);
+        return;
+      }
+      const fullErr = validateRequiredText(fullName, t.fullName, t);
+      if (fullErr) {
+        notify('error', fullErr);
+        return;
+      }
+    }
+    const userErr = validateRequiredText(username, t.username, t);
+    if (userErr) {
+      notify('error', userErr);
+      return;
+    }
+    if (!password) {
+      notify('error', `${t.validation.requiredField}: ${t.password}`);
+      return;
+    }
+    if (needsSetup && password.length < 6) {
+      notify('error', `${t.password}: ${t.validation.minLength} (6)`);
+      return;
+    }
     setSubmitting(true);
     try {
       if (needsSetup) {
         const res = await apiRequest<AuthResponse>('/setup/bootstrap', {
           method: 'POST',
           body: JSON.stringify({
-            username,
-            full_name: fullName,
+            username: username.trim(),
+            full_name: fullName.trim(),
             password,
-            store_name: storeName,
+            store_name: storeName.trim(),
             default_language: lang,
             seed_catalog: seedCatalog,
           }),
@@ -79,7 +88,7 @@ export const AuthScreen: React.FC = () => {
       } else {
         const res = await apiRequest<AuthResponse>('/auth/login', {
           method: 'POST',
-          body: JSON.stringify({ username, password }),
+          body: JSON.stringify({ username: username.trim(), password }),
         });
         setSessionData(res);
       }
@@ -149,28 +158,28 @@ export const AuthScreen: React.FC = () => {
       <main className="flex-1 flex items-center justify-center px-4 py-6 z-10 w-full">
         <div
           dir={isRtl ? 'rtl' : 'ltr'}
-          className="w-full max-w-md rounded-2xl border border-[#D8E3F1] bg-white shadow-xl overflow-hidden p-6 sm:p-8 transition-all"
+          className="login-form-card w-full max-w-md rounded-2xl overflow-hidden p-6 sm:p-8 transition-all"
         >
           {/* Card Header: Title & Lock Badge */}
-          <div className="flex items-center justify-between border-b border-slate-100 pb-5 mb-6">
+          <div className="login-form-divider flex items-center justify-between border-b pb-5 mb-6">
             <div className={isRtl ? 'text-right' : 'text-left'}>
-              <h1 className="text-2xl font-black text-[#102D55] tracking-tight">
+              <h1 className="text-2xl font-black tracking-tight">
                 {needsSetup ? t.setupTitle : (isRtl ? 'تسجيل الدخول' : t.welcomeBack)}
               </h1>
-              <p className="mt-1 text-xs text-slate-500 font-medium">
+              <p className="login-form-subtitle mt-1 text-xs font-medium">
                 {needsSetup ? t.setupSubtitle : (isRtl ? 'مرحباً بك في نظام OmniPOS' : t.welcomeSub)}
               </p>
             </div>
-            <div className="h-12 w-12 rounded-2xl bg-[#EAF2FC] border border-blue-100 flex items-center justify-center text-[#102D55] shadow-2xs shrink-0">
-              <Lock className="h-6 w-6 text-[#174A83]" />
+            <div className="login-form-badge h-12 w-12 rounded-2xl border flex items-center justify-center shadow-2xs shrink-0">
+              <Lock className="h-6 w-6" />
             </div>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4">
+          <form noValidate onSubmit={handleSubmit} className="space-y-4">
             {needsSetup && (
               <>
                 <div>
-                  <label className="block text-xs font-bold text-[#102D55] mb-1.5">
+                  <label className="block text-xs font-bold mb-1.5">
                     {t.storeName}
                   </label>
                   <input
@@ -178,12 +187,13 @@ export const AuthScreen: React.FC = () => {
                     required
                     value={storeName}
                     onChange={(e) => setStoreName(e.target.value)}
-                    className="w-full rounded-xl border border-[#D8E3F1] bg-[#EAF2FC]/40 px-3.5 py-2.5 text-xs font-semibold text-[#102D55] focus:border-[#174A83] focus:bg-white focus:outline-none transition-colors"
+                    placeholder={t.placeholders.storeName}
+                    className="w-full rounded-xl border px-3.5 py-2.5 text-xs font-semibold focus:outline-none transition-colors"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-[#102D55] mb-1.5">
+                  <label className="block text-xs font-bold mb-1.5">
                     {t.fullName}
                   </label>
                   <input
@@ -191,8 +201,8 @@ export const AuthScreen: React.FC = () => {
                     required
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
-                    placeholder="Ahmed Benali"
-                    className="w-full rounded-xl border border-[#D8E3F1] bg-[#EAF2FC]/40 px-3.5 py-2.5 text-xs font-semibold text-[#102D55] focus:border-[#174A83] focus:bg-white focus:outline-none transition-colors"
+                    placeholder={t.placeholders.fullName}
+                    className="w-full rounded-xl border px-3.5 py-2.5 text-xs font-semibold focus:outline-none transition-colors"
                   />
                 </div>
               </>
@@ -200,8 +210,8 @@ export const AuthScreen: React.FC = () => {
 
             {/* Username Field */}
             <div>
-              <label className="block text-xs font-bold text-[#102D55] mb-1.5 flex items-center gap-1.5">
-                <User className="h-3.5 w-3.5 text-[#174A83]" />
+              <label className="block text-xs font-bold mb-1.5 flex items-center gap-1.5">
+                <User className="login-form-label-icon h-3.5 w-3.5" />
                 <span>{t.username}</span>
               </label>
               <div className="relative">
@@ -211,17 +221,17 @@ export const AuthScreen: React.FC = () => {
                   autoFocus
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder={isRtl ? 'أدخل اسم المستخدم' : "Entrez votre nom d'utilisateur"}
-                  className="w-full rounded-xl border border-[#D8E3F1] bg-white ps-10 pe-4 py-3 text-xs font-semibold text-[#102D55] placeholder:text-slate-400 focus:border-[#174A83] focus:ring-2 focus:ring-[#174A83]/15 focus:outline-none transition-all shadow-2xs"
+                  placeholder={t.placeholders.username}
+                  className="w-full rounded-xl border ps-10 pe-4 py-3 text-xs font-semibold focus:ring-2 focus:ring-white/30 focus:outline-none transition-all shadow-2xs"
                 />
-                <User className="h-4 w-4 text-slate-400 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <User className="login-form-input-icon h-4 w-4 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               </div>
             </div>
 
             {/* Password Field */}
             <div>
-              <label className="block text-xs font-bold text-[#102D55] mb-1.5 flex items-center gap-1.5">
-                <Lock className="h-3.5 w-3.5 text-[#174A83]" />
+              <label className="block text-xs font-bold mb-1.5 flex items-center gap-1.5">
+                <Lock className="login-form-label-icon h-3.5 w-3.5" />
                 <span>{t.password}</span>
               </label>
               <div className="relative">
@@ -231,14 +241,14 @@ export const AuthScreen: React.FC = () => {
                   minLength={6}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={isRtl ? 'أدخل كلمة المرور' : 'Entrez votre mot de passe'}
-                  className="w-full rounded-xl border border-[#D8E3F1] bg-white ps-10 pe-10 py-3 text-xs font-semibold text-[#102D55] placeholder:text-slate-400 focus:border-[#174A83] focus:ring-2 focus:ring-[#174A83]/15 focus:outline-none transition-all shadow-2xs"
+                  placeholder={t.placeholders.password}
+                  className="w-full rounded-xl border ps-10 pe-10 py-3 text-xs font-semibold focus:ring-2 focus:ring-white/30 focus:outline-none transition-all shadow-2xs"
                 />
-                <Lock className="h-4 w-4 text-slate-400 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Lock className="login-form-input-icon h-4 w-4 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <button
                   type="button"
                   onClick={() => setShowPassword((prev) => !prev)}
-                  className="absolute end-3.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-[#102D55] transition-colors p-1"
+                  className="login-form-input-icon absolute end-3.5 top-1/2 -translate-y-1/2 transition-colors p-1 cursor-pointer"
                   aria-label={showPassword ? 'Hide password' : 'Show password'}
                 >
                   {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -249,12 +259,12 @@ export const AuthScreen: React.FC = () => {
             {/* Remember Me & Forgot Password Options */}
             {!needsSetup && (
               <div className="flex items-center justify-between text-xs pt-1">
-                <label className="flex items-center gap-2 cursor-pointer font-bold text-slate-700 text-xs select-none">
+                <label className="flex items-center gap-2 cursor-pointer font-bold text-xs select-none">
                   <input
                     type="checkbox"
                     checked={rememberMe}
                     onChange={(e) => setRememberMe(e.target.checked)}
-                    className="rounded border-[#D8E3F1] text-[#102D55] focus:ring-[#174A83] h-4 w-4 cursor-pointer"
+                    className="rounded border-white/70 h-4 w-4 cursor-pointer accent-[#0C2340]"
                   />
                   <span>{t.rememberMe}</span>
                 </label>
@@ -269,7 +279,7 @@ export const AuthScreen: React.FC = () => {
                         : "Veuillez contacter l'administrateur pour réinitialiser le mot de passe."
                     )
                   }
-                  className="font-bold text-[#174A83] hover:underline inline-flex items-center gap-1 text-xs cursor-pointer"
+                  className="login-form-link font-bold hover:underline inline-flex items-center gap-1 text-xs cursor-pointer"
                 >
                   <span>{t.forgotPassword}</span>
                   <span className={isRtl ? 'rotate-180' : ''}>›</span>
@@ -278,12 +288,12 @@ export const AuthScreen: React.FC = () => {
             )}
 
             {needsSetup && (
-              <label className="flex items-start gap-2.5 rounded-xl border border-[#D8E3F1] bg-[#EAF2FC]/50 p-3 text-xs font-medium text-[#102D55] cursor-pointer">
+              <label className="login-form-setup-box flex items-start gap-2.5 rounded-xl border p-3 text-xs font-medium cursor-pointer">
                 <input
                   type="checkbox"
                   checked={seedCatalog}
                   onChange={(e) => setSeedCatalog(e.target.checked)}
-                  className="mt-0.5 rounded border-[#D8E3F1] text-[#102D55] focus:ring-[#174A83] h-4 w-4"
+                  className="mt-0.5 rounded border-white/70 h-4 w-4 accent-[#0C2340]"
                 />
                 <span>{t.seedCatalogLabel}</span>
               </label>
@@ -294,7 +304,7 @@ export const AuthScreen: React.FC = () => {
               <button
                 type="submit"
                 disabled={submitting}
-                className="w-full inline-flex items-center justify-center gap-2.5 rounded-xl bg-[#0c2340] hover:bg-[#133b6d] active:scale-[0.99] px-4 py-3 text-sm font-bold text-white disabled:opacity-50 transition-all shadow-md cursor-pointer"
+                className="login-form-submit w-full inline-flex items-center justify-center gap-2.5 rounded-xl active:scale-[0.99] px-4 py-3 text-sm font-bold disabled:opacity-50 transition-all shadow-md cursor-pointer"
               >
                 <span>
                   {submitting
@@ -309,7 +319,7 @@ export const AuthScreen: React.FC = () => {
           </form>
 
           {/* Footer note inside card */}
-          <div className="mt-6 text-center text-xs text-slate-400 font-medium pt-4 border-t border-slate-100">
+          <div className="login-form-divider login-form-footer mt-6 text-center text-xs font-medium pt-4 border-t">
             OmniPOS © 2026 {isRtl ? 'جميع الحقوق محفوظة' : 'Tous droits réservés'}
           </div>
         </div>

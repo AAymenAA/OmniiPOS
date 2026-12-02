@@ -55,6 +55,7 @@ export interface Product {
   category_name_ar?: string;
   description: string | null;
   unit_barcode: string | null;
+  extra_barcodes?: string[];
   purchase_price_cents: number;
   unit_selling_price_cents: number;
   has_pack: number;
@@ -100,6 +101,45 @@ export interface StockMovement {
   user_name_snapshot: string;
   notes: string | null;
   created_at: string;
+}
+
+export interface InventoryStockItem {
+  id: number;
+  name_fr: string;
+  name_ar: string;
+  unit_barcode: string | null;
+  pack_barcode: string | null;
+  purchase_price_cents: number;
+  unit_selling_price_cents: number;
+  min_stock_qty: number;
+  stock_qty: number;
+  damaged_qty: number;
+  allow_decimal: number;
+  expiration_date: string | null;
+}
+
+export interface InventoryStockSummary {
+  total_cost_valuation_cents: number;
+  total_retail_valuation_cents: number;
+  low_stock_count: number;
+  total_products: number;
+}
+
+export interface PaginatedInventoryStock {
+  summary: InventoryStockSummary;
+  items: InventoryStockItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface PaginatedStockMovements {
+  items: StockMovement[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
 }
 
 export interface Supplier {

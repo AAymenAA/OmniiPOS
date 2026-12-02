@@ -8,16 +8,18 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Coffee,
   Cookie,
   Croissant,
   Hash,
   LayoutGrid,
   List,
-  Lock,
   Milk,
   Minus,
   Package,
+  PauseCircle,
+  Play,
   Plus,
   Printer,
   Receipt,
@@ -45,12 +47,32 @@ import {
 } from '../utils/keypad';
 import {
   calculateTieredLinePricing,
+  getActiveCartStorageKey,
   groupProductsByCategory,
+  loadActiveCart,
+  reconcileCartWithProducts,
+  saveActiveCart,
   type PosCartLine,
 } from '../utils/posCart';
+import {
+  getHeldInvoicesStorageKey,
+  holdCartToQueue,
+  loadHeldInvoices,
+  removeHeldInvoice,
+  resumeHeldInvoice,
+  saveHeldInvoices,
+  summarizeHeldInvoice,
+  updateHeldInvoiceLabel,
+  type HeldInvoice,
+} from '../utils/posQueue';
+import {
+  resolveKeypadBaseValue,
+  shouldAcceptGlobalScannerKey,
+  shouldRefocusBarcodeAfterLookupError,
+  type PosKeypadTarget,
+} from '../utils/posFocus';
 
 type CartLine = PosCartLine;
-type PosKeypadTarget = { type: 'barcode' } | { type: 'qty'; key: string };
 type SortMode = 'alpha' | 'price_asc' | 'price_desc' | 'stock_desc';
 
 function getCategoryIcon(name: string): React.ComponentType<{ className?: string }> {
@@ -80,12 +102,26 @@ const CartQtyField: React.FC<{
   value: string;
   allowDecimal: boolean;
   isSelected: boolean;
+  inputRef?: (el: HTMLInputElement | null) => void;
   onSelect: () => void;
   onChangeDraft: (next: string) => void;
   onCommitDraft: () => void;
-}> = ({ value, allowDecimal, isSelected, onSelect, onChangeDraft, onCommitDraft }) => {
+  onConfirmEnter: () => void;
+  onCancelDraft: () => void;
+}> = ({
+  value,
+  allowDecimal,
+  isSelected,
+  inputRef,
+  onSelect,
+  onChangeDraft,
+  onCommitDraft,
+  onConfirmEnter,
+  onCancelDraft,
+}) => {
   return (
     <input
+      ref={inputRef}
       type="text"
       inputMode={allowDecimal ? 'decimal' : 'numeric'}
       value={value}
@@ -97,7 +133,12 @@ const CartQtyField: React.FC<{
       onKeyDown={(e) => {
         if (e.key === 'Enter') {
           e.preventDefault();
-          onCommitDraft();
+          onConfirmEnter();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          onCancelDraft();
           return;
         }
         if (!allowDecimal && (e.key === '.' || e.key === ',')) {
@@ -114,7 +155,7 @@ const CartQtyField: React.FC<{
       onBlur={onCommitDraft}
       className={`w-11 xl:w-12 h-9 rounded-lg border py-0.5 text-center font-mono text-base font-extrabold text-[#102D55] tabular-nums focus:outline-none transition-colors ${
         isSelected
-          ? 'border-[#174A83] bg-white ring-2 ring-[#174A83]/25'
+          ? 'border-[#174A83] bg-white ring-2 ring-[#174A83]/25 dark:border-sky-400 dark:ring-sky-400/30'
           : 'border-[#D8E3F1] bg-white'
       }`}
     />
@@ -122,13 +163,21 @@ const CartQtyField: React.FC<{
 };
 
 export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onNavigate }) => {
-  const { lang, t, settings, activeCashSession, refreshActiveSession, notify } = useApp();
+  const { user, lang, t, settings, activeCashSession, refreshActiveSession, notify, confirmAction } = useApp();
   const currency = settings?.currency || 'DZD';
   const allowNegative = settings?.allow_negative_stock === 'true';
+  const queueStorageKey = useMemo(() => getHeldInvoicesStorageKey(user?.id), [user?.id]);
+  const cartStorageKey = useMemo(() => getActiveCartStorageKey(user?.id), [user?.id]);
 
   const [products, setProducts] = useState<Product[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const [cart, setCart] = useState<CartLine[]>([]);
+  const [cart, setCart] = useState<CartLine[]>(() =>
+    loadActiveCart(getActiveCartStorageKey(user?.id))
+  );
+  const [heldInvoices, setHeldInvoices] = useState<HeldInvoice[]>(() =>
+    loadHeldInvoices(getHeldInvoicesStorageKey(user?.id))
+  );
+  const [showQueueModal, setShowQueueModal] = useState(false);
   const [submittingSale, setSubmittingSale] = useState(false);
   const [completedSale, setCompletedSale] = useState<SaleInvoice | null>(null);
   const [autoPrintReceipt, setAutoPrintReceipt] = useState(false);
@@ -146,11 +195,44 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const [mobileTab, setMobileTab] = useState<'invoice' | 'products' | 'calculator'>('invoice');
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const qtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const categoryDropdownRef = useRef<HTMLDivElement>(null);
   const scanBufferRef = useRef<{ text: string; lastTs: number }>({ text: '', lastTs: 0 });
   const invoiceItemsRef = useRef<HTMLDivElement>(null);
   const previousCartRef = useRef<CartLine[]>(cart);
+  const activeCartKeyRef = useRef<string>(cartStorageKey);
   const invoiceScrollFrameRef = useRef<number | null>(null);
+  const shouldScrollInvoiceRef = useRef(false);
+  const didInitialFocusRef = useRef(false);
+  const pendingReplaceKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (didInitialFocusRef.current) return;
+    didInitialFocusRef.current = true;
+    const input = searchInputRef.current;
+    if (input && input.offsetParent !== null) {
+      input.focus();
+    }
+  }, []);
+
+  useEffect(() => {
+    setHeldInvoices(loadHeldInvoices(queueStorageKey));
+  }, [queueStorageKey]);
+
+  useEffect(() => {
+    saveHeldInvoices(queueStorageKey, heldInvoices);
+  }, [heldInvoices, queueStorageKey]);
+
+  useEffect(() => {
+    if (activeCartKeyRef.current === cartStorageKey) return;
+    activeCartKeyRef.current = cartStorageKey;
+    setCart(loadActiveCart(cartStorageKey));
+  }, [cartStorageKey]);
+
+  useEffect(() => {
+    if (activeCartKeyRef.current !== cartStorageKey) return;
+    saveActiveCart(cartStorageKey, cart);
+  }, [cart, cartStorageKey]);
 
   useEffect(() => {
     if (!categoryDropdownOpen) return;
@@ -165,10 +247,9 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
 
   useEffect(() => {
     const previousCart = previousCartRef.current;
-    const shouldScroll = cart.some((line) => {
-      const previousLine = previousCart.find((previous) => previous.key === line.key);
-      return !previousLine || line.qty > previousLine.qty;
-    });
+    const hasNewRow = cart.some((line) => !previousCart.some((previous) => previous.key === line.key));
+    const shouldScroll = shouldScrollInvoiceRef.current || hasNewRow;
+    shouldScrollInvoiceRef.current = false;
     previousCartRef.current = cart;
 
     if (!shouldScroll) return;
@@ -196,6 +277,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     try {
       const list = await apiRequest<Product[]>('/products?active=true');
       setProducts(list);
+      setCart((prev) => reconcileCartWithProducts(prev, list));
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load products');
     }
@@ -286,6 +368,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               p.name_ar.toLowerCase().includes(q) ||
               (p.unit_barcode?.toLowerCase().includes(q) ?? false) ||
               (p.pack_barcode?.toLowerCase().includes(q) ?? false) ||
+              (p.extra_barcodes?.some((b) => b.toLowerCase().includes(q)) ?? false) ||
               (p.description && p.description.toLowerCase().includes(q))
           )
         : baseList;
@@ -331,10 +414,12 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const addToCart = useCallback(
     (product: Product, isPackScan: boolean, barcodeScanned: string | null = null) => {
       const unitsToAdd = isPackScan && product.has_pack ? Math.max(1, product.units_per_pack) : 1;
+      shouldScrollInvoiceRef.current = true;
 
       setCart((prev) => {
         const usedBase = getCartBaseUnitsForProduct(product.id, prev);
         if (!allowNegative && usedBase + unitsToAdd > product.stock_qty) {
+          shouldScrollInvoiceRef.current = false;
           notify('error', `${t.pos.stockAvail}: ${formatQty(product.stock_qty)}`);
           return prev;
         }
@@ -364,11 +449,38 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     [allowNegative, getCartBaseUnitsForProduct, notify, t.pos.stockAvail]
   );
 
+  const selectedCartLine = useMemo(() => {
+    if (keypadTarget.type !== 'qty') return null;
+    return cart.find((l) => l.key === keypadTarget.key) || null;
+  }, [cart, keypadTarget]);
+
+  const effectiveKeypadTarget: PosKeypadTarget =
+    keypadTarget.type === 'qty' && selectedCartLine ? keypadTarget : { type: 'barcode' };
+
+  const keypadTargetRef = useRef<PosKeypadTarget>(effectiveKeypadTarget);
+  keypadTargetRef.current = effectiveKeypadTarget;
+
+  const focusQtyInput = useCallback((key: string, selectAll = false) => {
+    const input = qtyInputRefs.current[key];
+    if (!input || input.offsetParent === null) return;
+    if (document.activeElement !== input) {
+      input.focus();
+    }
+    if (selectAll) {
+      pendingReplaceKeyRef.current = key;
+      input.select();
+    } else {
+      pendingReplaceKeyRef.current = null;
+    }
+  }, []);
+
   const handleBarcodeLookup = useCallback(
     async (rawCode: string) => {
       const code = rawCode.trim();
       if (!code) return;
-      const localUnit = products.find((p) => p.unit_barcode === code);
+      const localUnit = products.find(
+        (p) => p.unit_barcode === code || (p.extra_barcodes?.includes(code) ?? false)
+      );
       if (localUnit) {
         addToCart(localUnit, false, code);
         setSearchQuery('');
@@ -390,25 +502,35 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       } catch {
         notify('error', `${t.pos.barcodeNotFound} (${code})`);
         setSearchQuery('');
-        searchInputRef.current?.focus();
+        const activeEl = document.activeElement;
+        if (
+          shouldRefocusBarcodeAfterLookupError(
+            keypadTargetRef.current,
+            activeEl?.tagName,
+            activeEl === searchInputRef.current
+          ) &&
+          searchInputRef.current?.offsetParent !== null
+        ) {
+          searchInputRef.current?.focus();
+        }
       }
     },
     [addToCart, notify, products, t.pos.barcodeNotFound]
   );
 
-  const selectedCartLine = useMemo(() => {
-    if (keypadTarget.type !== 'qty') return null;
-    return cart.find((l) => l.key === keypadTarget.key) || null;
-  }, [cart, keypadTarget]);
-
-  const effectiveKeypadTarget: PosKeypadTarget =
-    keypadTarget.type === 'qty' && selectedCartLine ? keypadTarget : { type: 'barcode' };
-
-  const updateLineQty = (key: string, nextQtyRaw: number): boolean => {
+  const updateLineQty = (
+    key: string,
+    nextQtyRaw: number,
+    options: { removeOnZero?: boolean } = {}
+  ): boolean => {
+    const { removeOnZero = false } = options;
     if (Number.isNaN(nextQtyRaw) || nextQtyRaw <= 0) {
-      setCart((prev) => prev.filter((l) => l.key !== key));
-      setQtyDraft((prev) => (prev?.key === key ? null : prev));
-      return true;
+      if (removeOnZero) {
+        setCart((prev) => prev.filter((l) => l.key !== key));
+        setQtyDraft((prev) => (prev?.key === key ? null : prev));
+        return true;
+      }
+      return false;
     }
     const line = cart.find((l) => l.key === key);
     if (!line) return false;
@@ -417,9 +539,12 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       ? Math.round(nextQtyRaw * 1000) / 1000
       : Math.floor(nextQtyRaw);
     if (cleanQty <= 0) {
-      setCart((prev) => prev.filter((l) => l.key !== key));
-      setQtyDraft((prev) => (prev?.key === key ? null : prev));
-      return true;
+      if (removeOnZero) {
+        setCart((prev) => prev.filter((l) => l.key !== key));
+        setQtyDraft((prev) => (prev?.key === key ? null : prev));
+        return true;
+      }
+      return false;
     }
 
     const otherBase = cart
@@ -436,12 +561,49 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     return true;
   };
 
+  const commitDraftForLine = (lineKey: string | null | undefined) => {
+    if (!lineKey) {
+      setQtyDraft(null);
+      return;
+    }
+    if (qtyDraft && qtyDraft.key === lineKey) {
+      const parsed = Number.parseFloat(qtyDraft.value);
+      if (!Number.isNaN(parsed) && parsed > 0) {
+        updateLineQty(lineKey, parsed);
+      }
+      setQtyDraft(null);
+    }
+  };
+
+  const commitSelectedQtyDraft = () => {
+    commitDraftForLine(selectedCartLine?.key);
+  };
+
+  const focusBarcodeInput = useCallback(() => {
+    if (keypadTargetRef.current.type === 'qty') {
+      const currentKey = keypadTargetRef.current.key;
+      if (qtyDraft && qtyDraft.key === currentKey) {
+        const parsed = Number.parseFloat(qtyDraft.value);
+        if (!Number.isNaN(parsed) && parsed > 0) {
+          updateLineQty(currentKey, parsed);
+        }
+      }
+    }
+    setQtyDraft(null);
+    setKeypadTarget({ type: 'barcode' });
+    const input = searchInputRef.current;
+    if (input && input.offsetParent !== null) {
+      input.focus();
+    }
+  }, [qtyDraft]);
+
   const handlePosKeypadPress = (key: string) => {
     if (key === 'CLEAR') {
       if (effectiveKeypadTarget.type === 'barcode') {
         setSearchQuery('');
       } else if (selectedCartLine) {
         setQtyDraft({ key: selectedCartLine.key, value: '' });
+        focusQtyInput(selectedCartLine.key, false);
       }
       return;
     }
@@ -457,13 +619,32 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       qtyDraft && qtyDraft.key === selectedCartLine.key
         ? qtyDraft.value
         : String(selectedCartLine.qty);
-    const nextStr = applyKeypadKey(currentStr, key, {
+    const activeQtyInput = qtyInputRefs.current[selectedCartLine.key];
+    const isPendingReplace = pendingReplaceKeyRef.current === selectedCartLine.key;
+    pendingReplaceKeyRef.current = null;
+    const baseStr = isPendingReplace
+      ? ''
+      : resolveKeypadBaseValue(
+          currentStr,
+          activeQtyInput?.selectionStart,
+          activeQtyInput?.selectionEnd,
+          Boolean(activeQtyInput && document.activeElement === activeQtyInput)
+        );
+    const nextStr = applyKeypadKey(baseStr, key, {
       allowDecimal: Boolean(selectedCartLine.product.allow_decimal),
       allowNegative: false,
     });
 
     if (nextStr === '' || nextStr.endsWith('.')) {
       setQtyDraft({ key: selectedCartLine.key, value: nextStr });
+      focusQtyInput(selectedCartLine.key, false);
+      requestAnimationFrame(() => {
+        const el = qtyInputRefs.current[selectedCartLine.key];
+        if (el && document.activeElement === el) {
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+      });
       return;
     }
 
@@ -474,20 +655,14 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     } else {
       setQtyDraft({ key: selectedCartLine.key, value: nextStr });
     }
-  };
-
-  const commitSelectedQtyDraft = () => {
-    if (!selectedCartLine) {
-      setQtyDraft(null);
-      return;
-    }
-    if (qtyDraft && qtyDraft.key === selectedCartLine.key) {
-      const parsed = Number.parseFloat(qtyDraft.value);
-      if (!Number.isNaN(parsed) && parsed > 0) {
-        updateLineQty(selectedCartLine.key, parsed);
+    focusQtyInput(selectedCartLine.key, false);
+    requestAnimationFrame(() => {
+      const el = qtyInputRefs.current[selectedCartLine.key];
+      if (el && document.activeElement === el) {
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
       }
-      setQtyDraft(null);
-    }
+    });
   };
 
   const handlePosKeypadDone = () => {
@@ -499,6 +674,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     }
 
     commitSelectedQtyDraft();
+    focusBarcodeInput();
   };
 
   const cartTotalCents = useMemo(
@@ -507,11 +683,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
         (sum, l) => sum + calculateTieredLinePricing(l.product, l.qty).lineTotalCents,
         0
       ),
-    [cart]
-  );
-
-  const cartUnitsCount = useMemo(
-    () => Math.round(cart.reduce((sum, l) => sum + l.qty, 0) * 1000) / 1000,
     [cart]
   );
 
@@ -597,17 +768,86 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     searchInputRef.current?.focus();
   }, []);
 
+  const handleHoldInvoice = useCallback(() => {
+    if (cart.length === 0 || submittingSale) return;
+    setHeldInvoices((prev) => holdCartToQueue(prev, cart).queue);
+    setCart([]);
+    setQtyDraft(null);
+    setKeypadTarget({ type: 'barcode' });
+    notify('success', t.pos.heldSuccess);
+    searchInputRef.current?.focus();
+  }, [cart, notify, submittingSale, t.pos.heldSuccess]);
+
+  const handleResumeHeldInvoice = useCallback(
+    (heldId: string) => {
+      const result = resumeHeldInvoice(heldInvoices, heldId, cart, products);
+      if (!result.resumed) return;
+      setHeldInvoices(result.queue);
+      setCart(result.cart);
+      setQtyDraft(null);
+      setKeypadTarget({ type: 'barcode' });
+      setShowQueueModal(false);
+      setMobileTab('invoice');
+      notify(
+        'success',
+        result.autoHeld
+          ? `${t.pos.resumedSuccess} · ${t.pos.autoHeldNotice}`
+          : t.pos.resumedSuccess
+      );
+      searchInputRef.current?.focus();
+    },
+    [cart, heldInvoices, notify, products, t.pos.autoHeldNotice, t.pos.resumedSuccess]
+  );
+
+  const handleDeleteHeldInvoice = useCallback(
+    (inv: HeldInvoice) => {
+      confirmAction({
+        message: `${t.deleteBtn}: ${t.pos.invoiceTicket} #${inv.ticketNumber}${inv.label ? ` (${inv.label})` : ''}?`,
+        onConfirm: () => {
+          setHeldInvoices((prev) => removeHeldInvoice(prev, inv.id));
+        },
+      });
+    },
+    [confirmAction, t.deleteBtn, t.pos.invoiceTicket]
+  );
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && showQueueModal) {
+        e.preventDefault();
+        setShowQueueModal(false);
+        if (keypadTargetRef.current.type === 'qty') {
+          focusQtyInput(keypadTargetRef.current.key, false);
+        } else {
+          searchInputRef.current?.focus();
+        }
+        return;
+      }
+      if (e.key === 'F7') {
+        e.preventDefault();
+        if (!completedSale) {
+          setShowQueueModal((open) => !open);
+        }
+        return;
+      }
+      if (showQueueModal) return;
+
       if (e.key === 'F1') {
         e.preventDefault();
-        searchInputRef.current?.focus();
+        focusBarcodeInput();
         return;
       }
       if (e.key === 'F4') {
         e.preventDefault();
         if (cart.length > 0 && !submittingSale) {
           handleClearCart();
+        }
+        return;
+      }
+      if (e.key === 'F6') {
+        e.preventDefault();
+        if (!completedSale) {
+          handleHoldInvoice();
         }
         return;
       }
@@ -639,7 +879,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       }
 
       const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (!shouldAcceptGlobalScannerKey(tag, keypadTargetRef.current)) return;
 
       const now = Date.now();
       if (e.key === 'Enter' && scanBufferRef.current.text.length >= 4) {
@@ -665,8 +905,12 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     cartTotalCents,
     completedSale,
     executeSale,
+    focusBarcodeInput,
+    focusQtyInput,
     handleBarcodeLookup,
     handleClearCart,
+    handleHoldInvoice,
+    showQueueModal,
     submittingSale,
   ]);
 
@@ -688,7 +932,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       )}
 
       {/* Mobile / Tablet Tab Bar (Visible on mobile/tablet viewports < lg) */}
-      <div className="lg:hidden shrink-0 grid grid-cols-3 gap-1.5 rounded-xl border border-[#D8E3F1] bg-white p-1 mb-2 shadow-2xs">
+      <div className="lg:hidden shrink-0 grid grid-cols-3 gap-1.5 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 p-1 mb-2 shadow-sm">
         <button
           type="button"
           onClick={() => setMobileTab('invoice')}
@@ -729,28 +973,33 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       {/* 2-Section POS Layout: [Products Workspace with Long Search Bar & Calculatrice next to Facture] | [Dominant Full-Height Sales Invoice (Facture)] */}
       <div className="flex-1 min-h-0 h-full grid grid-cols-1 lg:grid-cols-[minmax(0,54fr)_minmax(0,46fr)] xl:grid-cols-[minmax(0,54fr)_minmax(0,46fr)] gap-2.5 lg:overflow-hidden items-stretch">
         {/* Section 1: Top Long Search Bar + Underneath Row with Items & Calculatrice (Calculatrice adjacent to Facture) */}
-        <div className={`flex-1 min-h-0 flex-col gap-2 overflow-hidden ${mobileTab === 'invoice' ? 'hidden lg:flex' : 'flex'}`}>
-          {/* Longer Product Search & Barcode Scanner Input Spanning ABOVE both Items & Calculatrice */}
+        <div className={`flex-1 min-h-0 flex-col gap-2.5 overflow-hidden ${mobileTab === 'invoice' ? 'hidden lg:flex' : 'flex'}`}>
+          {/* Framed Search & Barcode Scanner Section */}
           <form
             data-tour="pos-search"
             onSubmit={(e) => {
               e.preventDefault();
               if (searchQuery.trim()) handleBarcodeLookup(searchQuery);
             }}
-            className="shrink-0 flex items-center gap-2"
+            className="shrink-0 flex items-center gap-2 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 p-2 shadow-sm"
           >
             <div className="relative flex-1 min-w-0">
               <Search className="h-4 w-4 text-[#174A83] absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 ref={searchInputRef}
                 type="text"
-                autoFocus
                 value={searchQuery}
                 onFocus={() => {
+                  if (keypadTargetRef.current.type !== 'barcode') {
+                    commitSelectedQtyDraft();
+                  }
                   setKeypadTarget({ type: 'barcode' });
                   setQtyDraft(null);
                 }}
                 onClick={() => {
+                  if (keypadTargetRef.current.type !== 'barcode') {
+                    commitSelectedQtyDraft();
+                  }
                   setKeypadTarget({ type: 'barcode' });
                   setQtyDraft(null);
                 }}
@@ -767,7 +1016,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                   type="button"
                   onClick={() => {
                     setSearchQuery('');
-                    searchInputRef.current?.focus();
+                    focusBarcodeInput();
                   }}
                   className="absolute end-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:bg-[#EAF2FC] hover:text-[#102D55]"
                 >
@@ -788,8 +1037,8 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
 
           {/* Underneath: Row with Section of Items & Calculatrice (Positioned next to Facture) */}
           <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(230px,260px)] xl:grid-cols-[minmax(0,1fr)_minmax(248px,280px)] gap-2.5 overflow-hidden items-stretch">
-            {/* Part A: Section of Items (Categories & Product Cards on the side) */}
-            <div className={`flex-col gap-2 min-h-[420px] lg:min-h-0 lg:h-full overflow-hidden ${mobileTab === 'calculator' ? 'hidden lg:flex' : 'flex'}`}>
+            {/* Part A: Framed Products & Categories Section */}
+            <div className={`min-h-[420px] lg:min-h-0 lg:h-full rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-[#F8FBFF] dark:bg-slate-800/90 p-2 shadow-sm flex-col gap-2 overflow-hidden ${mobileTab === 'calculator' ? 'hidden lg:flex' : 'flex'}`}>
               {/* Searchable Multi-Select Category Filter */}
               <div ref={categoryDropdownRef} className="relative z-20 shrink-0">
                 <button
@@ -797,7 +1046,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                   aria-haspopup="listbox"
                   aria-expanded={categoryDropdownOpen}
                   onClick={() => setCategoryDropdownOpen((open) => !open)}
-                  className="flex h-10 w-full items-center justify-between gap-3 rounded-xl border border-[#D8E3F1] bg-white px-3 text-start text-sm font-semibold text-[#102D55] shadow-xs transition-colors hover:border-[#174A83] focus:outline-none focus:ring-2 focus:ring-[#174A83]/20"
+                  className="flex h-10 w-full items-center justify-between gap-3 rounded-xl border border-[#94B4D8] dark:border-slate-500 bg-white dark:bg-slate-900 px-3 text-start text-sm font-semibold text-[#102D55] shadow-xs transition-colors hover:border-[#174A83] focus:outline-none focus:ring-2 focus:ring-[#174A83]/20"
                 >
                   <span className="min-w-0 truncate">{selectedCategoryLabel}</span>
                   <span className="flex shrink-0 items-center gap-2 text-xs text-[#174A83]">
@@ -903,9 +1152,9 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               {/* Product Cards Grid */}
               <div
                 data-tour="pos-products-card"
-                className="flex-1 min-h-0 rounded-xl border border-[#D8E3F1] bg-white flex flex-col overflow-hidden shadow-xs"
+                className="flex-1 min-h-0 rounded-xl border border-[#94B4D8] dark:border-slate-600 bg-white dark:bg-slate-800 flex flex-col overflow-hidden shadow-2xs"
               >
-                <div className="shrink-0 px-3.5 py-2 border-b border-[#D8E3F1] bg-[#EAF2FC]/45 flex flex-wrap items-center justify-between gap-2">
+                <div className="shrink-0 px-3.5 py-2 border-b border-[#B8CCE4] dark:border-slate-600 bg-[#EAF2FC]/45 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs">
                     <span className="font-semibold text-[#174A83]">{t.pos.sortLabel}:</span>
                     <select
@@ -1005,10 +1254,12 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                               {lang === 'ar'
                                 ? p.category_name_ar || p.category_name_fr || t.pos.uncategorized
                                 : p.category_name_fr || p.category_name_ar || t.pos.uncategorized}
-                              {(p.unit_barcode || p.pack_barcode) && (
+                              {(p.unit_barcode || p.pack_barcode || (p.extra_barcodes && p.extra_barcodes.length > 0)) && (
                                 <span className="font-mono">
                                   {' · '}
-                                  {[p.unit_barcode, p.pack_barcode].filter(Boolean).join(' · ')}
+                                  {[p.unit_barcode, ...(p.extra_barcodes ?? []), p.pack_barcode]
+                                    .filter(Boolean)
+                                    .join(' · ')}
                                 </span>
                               )}
                             </div>
@@ -1043,10 +1294,12 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                               {lang === 'ar'
                                 ? p.category_name_ar || p.category_name_fr || t.pos.uncategorized
                                 : p.category_name_fr || p.category_name_ar || t.pos.uncategorized}
-                              {(p.unit_barcode || p.pack_barcode) && (
+                              {(p.unit_barcode || p.pack_barcode || (p.extra_barcodes && p.extra_barcodes.length > 0)) && (
                                 <span className="font-mono">
                                   {' · '}
-                                  {[p.unit_barcode, p.pack_barcode].filter(Boolean).join(' · ')}
+                                  {[p.unit_barcode, ...(p.extra_barcodes ?? []), p.pack_barcode]
+                                    .filter(Boolean)
+                                    .join(' · ')}
                                 </span>
                               )}
                             </span>
@@ -1062,25 +1315,22 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               </div>
             </div>
 
-            {/* Part B: Calculatrice (Calculator / Numeric Keypad) - Directly NEXT TO Facture */}
+            {/* Part B: Framed Calculatrice (Calculator / Numeric Keypad) Section */}
             <div
               data-tour="pos-keypad"
-              className={`min-h-[380px] lg:min-h-0 rounded-xl border border-[#D8E3F1] bg-white flex flex-col overflow-hidden shadow-xs ${
+              onMouseDown={(e) => e.preventDefault()}
+              className={`min-h-[380px] lg:min-h-0 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 flex flex-col overflow-hidden shadow-sm ${
                 mobileTab === 'products' ? 'hidden lg:flex' : 'flex'
               }`}
             >
               {/* Compact Mode Switcher Header */}
-              <div className="shrink-0 px-2 py-1.5 border-b border-[#D8E3F1] bg-[#EAF2FC]/65 flex items-center gap-1.5">
+              <div className="shrink-0 px-2 py-1.5 border-b border-[#B8CCE4] dark:border-slate-600 bg-[#EAF2FC]/65 flex items-center gap-1.5">
                 <Calculator className="h-4 w-4 text-[#174A83] shrink-0" />
                 <div className="flex-1 grid grid-cols-2 rounded-lg bg-white border border-[#D8E3F1] p-0.5 text-[11px]">
                   <button
                     type="button"
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => {
-                      setQtyDraft(null);
-                      setKeypadTarget({ type: 'barcode' });
-                      searchInputRef.current?.focus();
-                    }}
+                    onClick={focusBarcodeInput}
                     className={`inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1 font-bold transition-colors cursor-pointer ${
                       effectiveKeypadTarget.type === 'barcode'
                         ? 'bg-[#102D55] text-white'
@@ -1097,8 +1347,15 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                     onClick={() => {
                       if (cart.length === 0) return;
                       const fallbackLine = selectedCartLine || cart[cart.length - 1];
+                      if (qtyDraft?.key !== fallbackLine.key) {
+                        commitSelectedQtyDraft();
+                      }
+                      const alreadyFocused =
+                        effectiveKeypadTarget.type === 'qty' &&
+                        effectiveKeypadTarget.key === fallbackLine.key &&
+                        document.activeElement === qtyInputRefs.current[fallbackLine.key];
                       setKeypadTarget({ type: 'qty', key: fallbackLine.key });
-                      setQtyDraft(null);
+                      focusQtyInput(fallbackLine.key, !alreadyFocused);
                     }}
                     className={`inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1 font-bold transition-colors disabled:opacity-40 cursor-pointer ${
                       effectiveKeypadTarget.type === 'qty'
@@ -1164,15 +1421,15 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           </div>
         </div>
 
-        {/* Column 2 (46% in RTL): Dominant Full-Height Sales Invoice (Facture) */}
+        {/* Column 2 (46% in RTL): Framed Full-Height Sales Invoice (Facture) Section */}
         <div
           data-tour="pos-cart"
-          className={`min-h-[520px] lg:min-h-0 lg:h-full rounded-xl border-2 border-[#D8E3F1] bg-white flex-col overflow-hidden shadow-md ${
+          className={`min-h-[520px] lg:min-h-0 lg:h-full rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 flex-col overflow-hidden shadow-md ${
             mobileTab === 'invoice' ? 'flex' : 'hidden lg:flex'
           }`}
         >
           {/* Compact White Invoice Header with Series Prefix & Date */}
-          <div className="shrink-0 px-4 py-2.5 border-b border-[#D8E3F1] bg-white text-[#102D55] flex flex-wrap items-center justify-between gap-2">
+          <div className="shrink-0 px-4 py-2.5 border-b border-[#B8CCE4] dark:border-slate-600 bg-white text-[#102D55] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="h-9 w-9 rounded-lg bg-[#EAF2FC] flex items-center justify-center shrink-0">
                 <Receipt className="h-5 w-5 text-[#174A83]" />
@@ -1193,16 +1450,46 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={cart.length === 0 || submittingSale}
+                onClick={handleHoldInvoice}
+                title={t.pos.holdInvoiceShortcut}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <PauseCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{t.pos.holdInvoiceShortcut}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowQueueModal(true)}
+                title={`${t.pos.waitingQueue} [F7]`}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-bold transition-colors cursor-pointer ${
+                  heldInvoices.length > 0
+                    ? 'border-[#174A83] bg-[#EAF2FC] text-[#102D55] hover:bg-[#D8E7FA]'
+                    : 'border-[#B8CCE4] bg-white text-[#174A83] hover:bg-[#EAF2FC]'
+                }`}
+              >
+                <Clock className="h-3.5 w-3.5 shrink-0" />
+                <span>{t.pos.waitingQueue}</span>
+                <span
+                  className={`rounded-md px-1.5 py-0.2 font-mono text-[11px] font-extrabold tabular-nums ${
+                    heldInvoices.length > 0
+                      ? 'bg-amber-500 text-white'
+                      : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {heldInvoices.length}
+                </span>
+              </button>
+
               {cart.length > 0 && (
-                <span className="rounded-lg bg-[#EAF2FC] px-2.5 py-1 font-mono text-xs font-bold text-[#102D55] tabular-nums">
+                <span className="rounded-lg bg-[#EAF2FC] px-2.5 py-1.5 font-mono text-xs font-bold text-[#102D55] tabular-nums">
                   {cart.length} {t.pos.articlesCount}
                 </span>
               )}
-              <span className="inline-flex items-center gap-1 rounded-lg bg-[#EAF2FC] px-2.5 py-1 text-[11px] font-semibold text-[#174A83]">
-                <Lock className="h-3 w-3" />
-                <span className="hidden xl:inline">{t.pos.cashierPriceLocked}</span>
-              </span>
             </div>
           </div>
 
@@ -1237,12 +1524,15 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                   <div
                     key={line.key}
                     onClick={() => {
+                      if (qtyDraft?.key !== line.key) {
+                        commitSelectedQtyDraft();
+                      }
                       setKeypadTarget({ type: 'qty', key: line.key });
-                      if (qtyDraft?.key !== line.key) setQtyDraft(null);
+                      focusQtyInput(line.key, true);
                     }}
                     className={`min-h-[62px] py-3.5 px-2 grid grid-cols-[minmax(0,2fr)_108px_minmax(66px,0.75fr)_minmax(82px,0.85fr)_34px] xl:grid-cols-[minmax(0,2fr)_124px_minmax(84px,0.8fr)_minmax(100px,0.9fr)_40px] items-center gap-2 xl:gap-2.5 cursor-pointer transition-colors ${
                       isRowSelected
-                        ? 'bg-[#EAF2FC] ring-1 ring-inset ring-[#174A83]/50 rounded-xl'
+                        ? 'bg-[#EAF2FC] ring-1 ring-inset ring-[#174A83]/50 dark:ring-sky-400/70 rounded-xl'
                         : 'hover:bg-[#EAF2FC]/40'
                     }`}
                   >
@@ -1261,14 +1551,18 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                     <div className="flex items-center justify-center gap-1 xl:gap-1.5">
                       <button
                         type="button"
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={(e) => {
                           e.stopPropagation();
+                          const nextQty = line.qty - (line.product.allow_decimal ? 0.5 : 1);
                           setQtyDraft(null);
-                          setKeypadTarget({ type: 'qty', key: line.key });
-                          updateLineQty(
-                            line.key,
-                            line.qty - (line.product.allow_decimal ? 0.5 : 1)
-                          );
+                          if (nextQty > 0) {
+                            setKeypadTarget({ type: 'qty', key: line.key });
+                            updateLineQty(line.key, nextQty, { removeOnZero: true });
+                            focusQtyInput(line.key, false);
+                          } else {
+                            updateLineQty(line.key, nextQty, { removeOnZero: true });
+                          }
                         }}
                         className="h-9 w-7 xl:w-8 rounded-lg border border-[#D8E3F1] bg-white flex items-center justify-center text-[#102D55] hover:bg-[#EAF2FC] shrink-0"
                       >
@@ -1278,11 +1572,22 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                         value={displayQty}
                         allowDecimal={Boolean(line.product.allow_decimal)}
                         isSelected={isRowSelected}
+                        inputRef={(el) => {
+                          if (el) {
+                            qtyInputRefs.current[line.key] = el;
+                          } else {
+                            delete qtyInputRefs.current[line.key];
+                          }
+                        }}
                         onSelect={() => {
+                          pendingReplaceKeyRef.current = null;
+                          if (qtyDraft?.key !== line.key) {
+                            commitSelectedQtyDraft();
+                          }
                           setKeypadTarget({ type: 'qty', key: line.key });
-                          if (qtyDraft?.key !== line.key) setQtyDraft(null);
                         }}
                         onChangeDraft={(next) => {
+                          pendingReplaceKeyRef.current = null;
                           setKeypadTarget({ type: 'qty', key: line.key });
                           if (next === '' || next.endsWith('.')) {
                             setQtyDraft({ key: line.key, value: next });
@@ -1297,17 +1602,21 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                           }
                         }}
                         onCommitDraft={() => {
-                          if (qtyDraft && qtyDraft.key === line.key) {
-                            const parsed = Number.parseFloat(qtyDraft.value);
-                            if (!Number.isNaN(parsed) && parsed > 0) {
-                              updateLineQty(line.key, parsed);
-                            }
-                            setQtyDraft(null);
-                          }
+                          pendingReplaceKeyRef.current = null;
+                          commitDraftForLine(line.key);
+                        }}
+                        onConfirmEnter={() => {
+                          commitDraftForLine(line.key);
+                          focusBarcodeInput();
+                        }}
+                        onCancelDraft={() => {
+                          setQtyDraft((prev) => (prev?.key === line.key ? null : prev));
+                          focusBarcodeInput();
                         }}
                       />
                       <button
                         type="button"
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={(e) => {
                           e.stopPropagation();
                           setQtyDraft(null);
@@ -1316,6 +1625,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                             line.key,
                             line.qty + (line.product.allow_decimal ? 0.5 : 1)
                           );
+                          focusQtyInput(line.key, false);
                         }}
                         className="h-9 w-7 xl:w-8 rounded-lg border border-[#D8E3F1] bg-white flex items-center justify-center text-[#102D55] hover:bg-[#EAF2FC] shrink-0"
                       >
@@ -1354,26 +1664,8 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           {/* Sticky Compact Invoice Footer */}
           <div
             data-tour="pos-checkout-actions"
-            className="shrink-0 border-t-2 border-[#D8E3F1] bg-white px-4 py-2.5 space-y-2"
+            className="shrink-0 bg-white px-4 py-2.5 space-y-2"
           >
-            {/* Compact Subtotal & Payment Summary Strip */}
-            <div className="rounded-xl border border-[#D8E3F1] bg-[#EAF2FC]/65 px-3.5 py-1.5 grid grid-cols-2 gap-2">
-              <div>
-                <div className="text-[11px] font-semibold text-[#174A83] leading-tight">{t.subtotal}</div>
-                <div className="font-mono text-sm xl:text-base font-extrabold text-[#102D55] tabular-nums">
-                  {formatDZD(cartTotalCents, lang, currency)}
-                </div>
-              </div>
-              <div>
-                <div className="text-[11px] font-semibold text-[#174A83] leading-tight">
-                  {t.receipt.paymentMethod}
-                </div>
-                <div className="text-sm xl:text-base font-bold text-[#102D55] truncate">
-                  {t.receipt.cashOnly} · {formatQty(cartUnitsCount)}
-                </div>
-              </div>
-            </div>
-
             {/* Very Large, Prominent Green Grand Total Banner (Alone) */}
             <div className="rounded-xl bg-[#00875A] px-5 py-3.5 flex items-center justify-between gap-3 text-white shadow-sm">
               <span className="text-lg xl:text-xl font-black uppercase tracking-wide text-emerald-50">
@@ -1434,6 +1726,134 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           </div>
         </div>
       </div>
+
+      {/* Waiting Queue Modal */}
+      {showQueueModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
+          <div className="w-full max-w-2xl rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 shadow-xl overflow-hidden my-6">
+            <div className="flex items-center justify-between border-b border-[#B8CCE4] dark:border-slate-600 bg-[#EAF2FC]/60 px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <Clock className="h-5 w-5 text-[#174A83]" />
+                <h3 className="text-base font-extrabold text-[#102D55]">
+                  {t.pos.waitingQueue}
+                </h3>
+                <span className="rounded-md bg-[#102D55] px-2 py-0.5 font-mono text-xs font-bold text-white tabular-nums">
+                  {heldInvoices.length}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowQueueModal(false);
+                  searchInputRef.current?.focus();
+                }}
+                className="rounded-lg p-1 text-slate-500 hover:bg-white hover:text-[#102D55]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 max-h-[75vh] overflow-y-auto">
+              {cart.length > 0 && heldInvoices.length > 0 && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-800">
+                  {t.pos.autoHeldNotice}
+                </div>
+              )}
+
+              {heldInvoices.length === 0 ? (
+                <div className="py-12 flex flex-col items-center justify-center text-center gap-2 text-slate-400">
+                  <Clock className="h-10 w-10 text-slate-300" />
+                  <p className="text-sm font-medium">{t.pos.waitingQueueEmpty}</p>
+                </div>
+              ) : (
+                heldInvoices.map((inv) => {
+                  const summary = summarizeHeldInvoice(inv);
+                  const heldTime = new Intl.DateTimeFormat(lang === 'ar' ? 'ar-DZ' : 'fr-FR', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  }).format(new Date(inv.createdAt));
+
+                  return (
+                    <div
+                      key={inv.id}
+                      className="rounded-xl border border-[#B8CCE4] dark:border-slate-600 bg-slate-50/70 p-4 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded-lg bg-[#102D55] px-2.5 py-1 font-mono text-xs font-extrabold text-white">
+                            {t.pos.invoiceTicket} #{inv.ticketNumber}
+                          </span>
+                          <span className="font-mono text-xs text-slate-500">{heldTime}</span>
+                          <span className="rounded-md bg-[#EAF2FC] px-2 py-0.5 text-xs font-semibold text-[#174A83] tabular-nums">
+                            {summary.linesCount} {t.pos.articlesCount} · {formatQty(summary.unitsCount)} {t.qty}
+                          </span>
+                        </div>
+                        <div className="font-mono text-base font-black text-[#00875A] tabular-nums">
+                          {formatDZD(summary.totalCents, lang, currency)}
+                        </div>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={inv.label}
+                        onChange={(e) =>
+                          setHeldInvoices((prev) =>
+                            updateHeldInvoiceLabel(prev, inv.id, e.target.value)
+                          )
+                        }
+                        placeholder={t.pos.customerNotePlaceholder}
+                        className="w-full rounded-lg bg-white px-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400"
+                      />
+
+                      <div className="rounded-lg border border-slate-200 bg-white divide-y divide-slate-100 max-h-40 overflow-y-auto">
+                        {inv.items.map((line) => {
+                          const pricing = calculateTieredLinePricing(line.product, line.qty);
+                          return (
+                            <div
+                              key={line.key}
+                              className="px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
+                            >
+                              <span className="font-medium text-slate-800 truncate">
+                                {lang === 'ar' ? line.product.name_ar : line.product.name_fr}
+                              </span>
+                              <span className="shrink-0 flex items-center gap-3 font-mono tabular-nums">
+                                <span className="text-slate-500">×{formatQty(line.qty)}</span>
+                                <span className="font-semibold text-[#102D55]">
+                                  {formatDZD(pricing.lineTotalCents, lang, currency)}
+                                </span>
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteHeldInvoice(inv)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-1.5 text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>{t.pos.deleteHeldInvoice}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleResumeHeldInvoice(inv.id)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#00875A] px-4 py-1.5 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          <span>{t.pos.resumeInvoice}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Thermal Receipt Modal */}
       {completedSale && (

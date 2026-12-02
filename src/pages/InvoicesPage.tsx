@@ -53,7 +53,7 @@ export const InvoicesPage: React.FC = () => {
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder={t.searchPlaceholder}
-          className="flex-1 text-sm focus:outline-none"
+          className="flex-1 rounded-lg px-3 py-1.5 text-sm focus:outline-none"
         />
       </div>
 

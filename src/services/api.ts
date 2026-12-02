@@ -15,6 +15,18 @@ export function setApiLanguage(lang: Language) {
   currentLanguage = lang;
 }
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(status: number, message: string, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     'Accept-Language': currentLanguage,
@@ -35,13 +47,15 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
 
   if (!response.ok) {
     let message = `Error ${response.status}`;
+    let code: string | undefined;
     try {
       const data = await response.json();
       if (data?.error) message = data.error;
+      if (typeof data?.code === 'string') code = data.code;
     } catch {
       // ignore json parse failure
     }
-    throw new Error(message);
+    throw new ApiError(response.status, message, code);
   }
 
   return response.json() as Promise<T>;

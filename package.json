@@ -1,8 +1,9 @@
 {
-  "name": "react-example",
+  "name": "omnipos",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
+  "main": "electron/main.cjs",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "tsx server.ts",
@@ -11,6 +12,32 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/omnipos.test.ts"
+  },
+  "build": {
+    "appId": "com.omniflare.omnipos",
+    "productName": "OmniPOS",
+    "directories": {
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "server.ts",
+      "server/**/*",
+      "src/types/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "deleteAppDataOnUninstall": false,
+      "include": "build/uninstaller.nsh"
+    }
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

@@ -108,7 +108,9 @@ export const ReturnsPage: React.FC = () => {
       const code = rawCode.trim();
       if (!code) return;
 
-      const localUnit = products.find((p) => p.unit_barcode === code);
+      const localUnit = products.find(
+        (p) => p.unit_barcode === code || (p.extra_barcodes?.includes(code) ?? false)
+      );
       if (localUnit) {
         addProductToReturn(localUnit, 1, condition);
         setBarcodeInput('');
@@ -411,6 +413,7 @@ export const ReturnsPage: React.FC = () => {
             type="text"
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
+            placeholder={t.placeholders.notes}
             className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm"
           />
         </div>

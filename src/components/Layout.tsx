@@ -6,7 +6,8 @@ import {
   ChevronDown,
   ClipboardList,
   Download,
-  FileText,
+  Eye,
+  EyeOff,
   Globe,
   Info,
   LayoutDashboard,
@@ -76,6 +77,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
   );
   const [isSidebarExpanded, setIsSidebarExpanded] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+  const [showSessionAmount, setShowSessionAmount] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -225,8 +227,42 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
                 </span>
               </div>
               {activeCashSession && (
-                <div className="mt-1 font-mono text-sm font-semibold text-white tabular-nums">
-                  {formatDZD(activeCashSession.expected_cash_cents, lang, currency)}
+                <div className="mt-1 flex items-center justify-between gap-2">
+                  <span dir="ltr" className="font-mono text-sm font-semibold text-white tabular-nums">
+                    {showSessionAmount
+                      ? formatDZD(activeCashSession.expected_cash_cents, lang, currency)
+                      : '••••'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSessionAmount((visible) => !visible)}
+                    title={
+                      showSessionAmount
+                        ? lang === 'ar'
+                          ? 'إخفاء مبلغ الجلسة'
+                          : 'Masquer le montant'
+                        : lang === 'ar'
+                          ? 'إظهار مبلغ الجلسة'
+                          : 'Afficher le montant'
+                    }
+                    aria-label={
+                      showSessionAmount
+                        ? lang === 'ar'
+                          ? 'إخفاء مبلغ الجلسة'
+                          : 'Masquer le montant'
+                        : lang === 'ar'
+                          ? 'إظهار مبلغ الجلسة'
+                          : 'Afficher le montant'
+                    }
+                    aria-pressed={showSessionAmount}
+                    className="inline-flex items-center justify-center rounded p-0.5 text-slate-300 hover:bg-slate-700 hover:text-white transition-colors cursor-pointer"
+                  >
+                    {showSessionAmount ? (
+                      <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                  </button>
                 </div>
               )}
             </div>
@@ -259,23 +295,61 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
             <div className="flex items-center gap-2 min-w-0">
               <span className="hidden sm:block h-5 w-px bg-[#D8E3F1] shrink-0" />
 
-              <button
-                type="button"
-                disabled={!hasPerm('cash.manage')}
-                onClick={() => hasPerm('cash.manage') && onNavigate('cashRegister')}
+              <div
                 className={`hidden sm:inline-flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap transition-colors ${
                   activeCashSession
                     ? 'border-[#00875A]/30 bg-emerald-50 text-[#00875A] hover:bg-emerald-100/70'
                     : 'border-red-200 bg-red-50 text-[#DC2626] hover:bg-red-100/70'
-                } disabled:cursor-default`}
+                }`}
               >
-                <span>{activeCashSession ? t.dash.sessionOpen : t.dash.sessionClosed}</span>
+                <button
+                  type="button"
+                  disabled={!hasPerm('cash.manage')}
+                  onClick={() => hasPerm('cash.manage') && onNavigate('cashRegister')}
+                  className="inline-flex items-center gap-2 disabled:cursor-default cursor-pointer"
+                >
+                  <span>{activeCashSession ? t.dash.sessionOpen : t.dash.sessionClosed}</span>
+                  {activeCashSession && (
+                    <span dir="ltr" className="font-mono font-bold tabular-nums">
+                      {showSessionAmount
+                        ? formatDZD(activeCashSession.expected_cash_cents, lang, currency)
+                        : '••••'}
+                    </span>
+                  )}
+                </button>
                 {activeCashSession && (
-                  <span className="font-mono font-bold tabular-nums">
-                    {formatDZD(activeCashSession.expected_cash_cents, lang, currency)}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowSessionAmount((visible) => !visible)}
+                    title={
+                      showSessionAmount
+                        ? lang === 'ar'
+                          ? 'إخفاء مبلغ الجلسة'
+                          : 'Masquer le montant'
+                        : lang === 'ar'
+                          ? 'إظهار مبلغ الجلسة'
+                          : 'Afficher le montant'
+                    }
+                    aria-label={
+                      showSessionAmount
+                        ? lang === 'ar'
+                          ? 'إخفاء مبلغ الجلسة'
+                          : 'Masquer le montant'
+                        : lang === 'ar'
+                          ? 'إظهار مبلغ الجلسة'
+                          : 'Afficher le montant'
+                    }
+                    aria-pressed={showSessionAmount}
+                    className="inline-flex items-center justify-center rounded p-0.5 text-current opacity-85 hover:opacity-100 hover:bg-emerald-200/50 dark:hover:bg-emerald-900/50 transition-colors cursor-pointer"
+                  >
+                    {showSessionAmount ? (
+                      <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                  </button>
                 )}
-              </button>
+              </div>
 
               <div
                 className={`hidden md:inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap ${
