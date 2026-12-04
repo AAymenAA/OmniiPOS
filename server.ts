@@ -3,7 +3,6 @@ import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer } from 'vite';
 import { PosCache } from './server/cache/posCache.ts';
 import { createDatabase } from './server/db.ts';
 import { createApiRouter, type DbContext } from './server/routes.ts';
@@ -53,6 +52,7 @@ async function startServer() {
   }, 60 * 60 * 1000);
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

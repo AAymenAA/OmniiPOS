@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import type { UpdateCheckResult, User } from '../../src/types/omnipos.ts';
 import { AppError, getSettings, logAudit, updateSettings } from './posService.ts';
@@ -95,16 +96,24 @@ export function isAllowedGitHubDownloadUrl(rawUrl: string): boolean {
 }
 
 export function getCurrentAppVersion(): string {
-  try {
-    const pkgPath = path.resolve(process.cwd(), 'package.json');
-    if (fs.existsSync(pkgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-      if (parsed.version && parsed.version.trim()) {
-        return parsed.version.trim();
+  const envVer = process.env.OMNIPOS_APP_VERSION?.trim();
+  if (envVer) return envVer;
+  const candidates = [
+    path.resolve(process.cwd(), 'package.json'),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json'),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../package.json'),
+  ];
+  for (const pkgPath of candidates) {
+    try {
+      if (fs.existsSync(pkgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+        if (parsed.version && parsed.version.trim()) {
+          return parsed.version.trim();
+        }
       }
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
   return '1.0.0';
 }
@@ -282,16 +291,21 @@ async function resolveGitHubUpdatePayload(
   }
 
   const fallbackZipUrl = `https://api.github.com/repos/${owner}/${repo}/zipball/${encodeURIComponent(branch)}`;
+  const useReleasePackage = hasNewRelease || !hasNewCommit;
   const downloadUrl =
-    preferredAsset?.browser_download_url ||
-    (releaseData?.zipball_url && isAllowedGitHubDownloadUrl(releaseData.zipball_url)
-      ? releaseData.zipball_url
-      : fallbackZipUrl);
+    useReleasePackage && preferredAsset?.browser_download_url
+      ? preferredAsset.browser_download_url
+      : useReleasePackage && releaseData?.zipball_url && isAllowedGitHubDownloadUrl(releaseData.zipball_url)
+        ? releaseData.zipball_url
+        : fallbackZipUrl;
 
   const safeShortSha = commitData?.sha ? commitData.sha.slice(0, 7) : 'latest';
   const downloadFilename =
-    preferredAsset?.name ||
-    (releaseTag ? `${repo}-${releaseTag}.zip` : `${repo}-${branch.replace(/\//g, '-')}-${safeShortSha}.zip`);
+    useReleasePackage && preferredAsset?.name
+      ? preferredAsset.name
+      : useReleasePackage && releaseTag
+        ? `${repo}-${releaseTag}.zip`
+        : `${repo}-${branch.replace(/\//g, '-')}-${safeShortSha}.zip`;
 
   const result: UpdateCheckResult = {
     repo: fullName,

@@ -19,8 +19,20 @@ import { formatDateTime } from '../utils/format';
 import { validateNumericInput, validateRequiredText } from '../utils/formValidation';
 
 export const SettingsPage: React.FC = () => {
-  const { lang, t, user, settings, refreshSettings, refreshActiveSession, hasPerm, notify, confirmAction } =
-    useApp();
+  const {
+    lang,
+    t,
+    user,
+    settings,
+    availableUpdate,
+    setAvailableUpdate,
+    checkForUpdates,
+    refreshSettings,
+    refreshActiveSession,
+    hasPerm,
+    notify,
+    confirmAction,
+  } = useApp();
   const canManageBackup = hasPerm('backup.manage');
   const canManageSettings = hasPerm('settings.manage');
   const isAdmin = user?.role === 'admin';
@@ -31,9 +43,15 @@ export const SettingsPage: React.FC = () => {
   const [importingBackup, setImportingBackup] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
-  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(availableUpdate);
   const [dataBusy, setDataBusy] = useState<'delete' | 'resetAll' | 'resetNegative' | null>(null);
   const backupFileRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (availableUpdate) {
+      setUpdateResult(availableUpdate);
+    }
+  }, [availableUpdate]);
 
   const loadAll = useCallback(async () => {
     try {
@@ -155,14 +173,14 @@ export const SettingsPage: React.FC = () => {
     }
     setCheckingUpdates(true);
     try {
-      const res = await apiRequest<UpdateCheckResult>('/updates/check', {
-        method: 'POST',
-        body: JSON.stringify({
-          repo: form.github_repo,
-          branch: form.github_branch || 'main',
-        }),
+      const res = await checkForUpdates({
+        repo: form.github_repo,
+        branch: form.github_branch || 'main',
+        silent: false,
       });
+      if (!res) return;
       setUpdateResult(res);
+      setAvailableUpdate(res);
       setForm((prev) =>
         prev
           ? {
@@ -222,16 +240,16 @@ export const SettingsPage: React.FC = () => {
             }
           : prev
       );
-      setUpdateResult((prev) =>
-        prev
-          ? {
-              ...prev,
-              installedSha: prev.latestCommit?.sha || prev.installedSha,
-              updateAvailable: prev.reason === 'new_release',
-              reason: prev.reason === 'new_release' ? 'new_release' : 'up_to_date',
-            }
-          : prev
-      );
+      const syncedPayload = updateResult
+        ? {
+            ...updateResult,
+            installedSha: updateResult.latestCommit?.sha || updateResult.installedSha,
+            updateAvailable: updateResult.reason === 'new_release',
+            reason: (updateResult.reason === 'new_release' ? 'new_release' : 'up_to_date') as UpdateCheckResult['reason'],
+          }
+        : null;
+      setUpdateResult(syncedPayload);
+      setAvailableUpdate(syncedPayload);
       notify('success', t.set.syncedSuccess);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to sync');

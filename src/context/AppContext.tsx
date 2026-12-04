@@ -6,6 +6,7 @@ import type {
   CashSession,
   Language,
   PermissionKey,
+  UpdateCheckResult,
   User,
 } from '../types/omnipos';
 
@@ -35,6 +36,9 @@ interface AppContextValue {
   permissions: PermissionKey[];
   settings: ApplicationSettings | null;
   activeCashSession: CashSession | null;
+  availableUpdate: UpdateCheckResult | null;
+  setAvailableUpdate: React.Dispatch<React.SetStateAction<UpdateCheckResult | null>>;
+  checkForUpdates: (opts?: { repo?: string; branch?: string; silent?: boolean }) => Promise<UpdateCheckResult | null>;
   needsSetup: boolean | null;
   authLoading: boolean;
   setSessionData: (data: {
@@ -68,6 +72,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [permissions, setPermissions] = useState<PermissionKey[]>([]);
   const [settings, setSettings] = useState<ApplicationSettings | null>(null);
   const [activeCashSession, setActiveCashSession] = useState<CashSession | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -174,12 +179,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setUser(null);
     setPermissions([]);
     setActiveCashSession(null);
+    setAvailableUpdate(null);
   }, []);
 
   const hasPerm = useCallback(
     (perm: PermissionKey) => permissions.includes(perm),
     [permissions]
   );
+
+  const checkForUpdates = useCallback(
+    async (opts: { repo?: string; branch?: string; silent?: boolean } = {}): Promise<UpdateCheckResult | null> => {
+      if (!hasPerm('settings.manage')) return null;
+      const targetRepo = (opts.repo ?? settings?.github_repo ?? '').trim();
+      if (!targetRepo) return null;
+      try {
+        const res = await apiRequest<UpdateCheckResult>('/updates/check', {
+          method: 'POST',
+          body: JSON.stringify({
+            repo: targetRepo,
+            branch: (opts.branch ?? settings?.github_branch ?? 'main').trim() || 'main',
+          }),
+        });
+        setAvailableUpdate(res);
+        return res;
+      } catch (err) {
+        if (!opts.silent) {
+          throw err;
+        }
+        return null;
+      }
+    },
+    [hasPerm, settings?.github_branch, settings?.github_repo]
+  );
+
+  useEffect(() => {
+    if (!user || !hasPerm('settings.manage') || !settings?.github_repo) return;
+    void checkForUpdates({ silent: true });
+    const timer = window.setInterval(() => {
+      void checkForUpdates({ silent: true });
+    }, 30 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [user, hasPerm, settings?.github_repo, checkForUpdates]);
 
   const confirmAction = useCallback((opts: ConfirmOptions) => {
     setConfirmState(opts);
@@ -217,6 +257,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         permissions,
         settings,
         activeCashSession,
+        availableUpdate,
+        setAvailableUpdate,
+        checkForUpdates,
         needsSetup,
         authLoading,
         setSessionData,

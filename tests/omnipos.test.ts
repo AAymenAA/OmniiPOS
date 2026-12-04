@@ -2552,6 +2552,8 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
   assert.ok(translations.fr.set.checkUpdatesBtn.length > 0);
   assert.ok(translations.ar.set.downloadUpdateBtn.length > 0);
   assert.ok(translations.fr.set.downloadUpdateBtn.length > 0);
+  assert.ok(translations.ar.set.updateBadge.length > 0);
+  assert.ok(translations.fr.set.updateBadge.length > 0);
 });
 
 

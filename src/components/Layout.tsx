@@ -69,6 +69,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
     hasPerm,
     logout,
     activeCashSession,
+    availableUpdate,
     settings,
   } = useApp();
   const { isInstallable, isInstalled, install } = usePWAInstall();
@@ -182,7 +183,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
                 title={!isSidebarExpanded ? item.label : undefined}
                 aria-label={item.label}
                 aria-current={active ? 'page' : undefined}
-                className={`w-full flex items-center rounded-lg py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
+                className={`relative w-full flex items-center rounded-lg py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
                   isSidebarExpanded ? 'gap-3 px-3' : 'justify-center px-2'
                 } ${
                   active
@@ -192,6 +193,13 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
               >
                 <Icon className="h-4 w-4 shrink-0" />
                 {isSidebarExpanded && <span className="truncate">{item.label}</span>}
+                {item.key === 'settings' && hasPerm('settings.manage') && availableUpdate?.updateAvailable && (
+                  <span
+                    className={`h-2 w-2 rounded-full bg-amber-400 shrink-0 ${
+                      isSidebarExpanded ? 'ms-auto' : 'absolute top-2 end-2'
+                    }`}
+                  />
+                )}
               </button>
             );
           })}
@@ -488,6 +496,16 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
             </div>
 
             <div data-tour="topbar-controls" className="flex items-center gap-2.5 text-xs text-slate-600 shrink-0">
+              {hasPerm('settings.manage') && availableUpdate?.updateAvailable && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('settings')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5 text-amber-700" />
+                  <span>{t.set.updateBadge}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={toggleFullscreen}

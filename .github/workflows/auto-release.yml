@@ -1,0 +1,66 @@
+name: Auto Release OmniPOS Windows Installer
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Stamp CI release version
+        run: |
+          node -e "const fs = require('fs'); const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); const parts = String(pkg.version || '1.0.0').split('.'); pkg.version = [parts[0] || '1', parts[1] || '0', process.env.GITHUB_RUN_NUMBER].join('.'); fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');"
+
+      - name: Run typecheck & tests
+        run: |
+          npm run lint
+          npm test
+
+      - name: Build frontend & server bundle
+        run: |
+          npm run build
+          npm run build:server
+
+      - name: Build Windows installer (.exe)
+        run: |
+          npm install --no-save electron@^35.0.0 electron-builder@^25.1.8
+          npx electron-builder --win nsis --publish never -c.directories.output=release
+
+      - name: Read stamped version
+        id: meta
+        shell: bash
+        run: |
+          VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: OmniPOS v${{ steps.meta.outputs.version }}
+          generate_release_notes: true
+          files: |
+            release/*.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

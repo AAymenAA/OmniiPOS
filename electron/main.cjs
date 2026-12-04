@@ -74,7 +74,10 @@ async function createWindow() {
   // Boot embedded Express + SQLite backend in-process when launched from packaged desktop app
   if (!process.env.OMNIPOS_EXTERNAL_SERVER) {
     process.env.NODE_ENV = process.env.NODE_ENV || 'production';
-    await import('../server.ts').catch((err) => {
+    process.env.OMNIPOS_APP_VERSION = app.getVersion();
+    const compiledServer = path.join(__dirname, '../server.js');
+    const serverEntry = fs.existsSync(compiledServer) ? '../server.js' : '../server.ts';
+    await import(serverEntry).catch((err) => {
       console.error('Failed to start embedded OmniPOS server:', err);
     });
   }
