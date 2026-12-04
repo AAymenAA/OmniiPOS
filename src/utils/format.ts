@@ -14,13 +14,14 @@ export function formatDZD(cents: number | null | undefined, lang: Language = 'fr
 
 export function centsToInput(cents: number | null | undefined): string {
   if (cents === null || cents === undefined) return '';
-  return String(Math.round(cents / 100));
+  const value = Number((Number(cents) / 100).toFixed(2));
+  return String(Object.is(value, -0) ? 0 : value);
 }
 
 export function inputToCents(val: string | number): number {
   const num = typeof val === 'number' ? val : Number.parseFloat(String(val).replace(',', '.'));
   if (Number.isNaN(num)) return 0;
-  return Math.round(num) * 100;
+  return Math.round(num * 100);
 }
 
 export function sanitizeIntegerInput(val: string, allowNegative = false): string {

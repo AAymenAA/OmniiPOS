@@ -571,10 +571,18 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requirePermission('dashboard.view'),
     asyncHandler(async (req, res) => {
+      const rawMode = req.query.mode ? String(req.query.mode) : undefined;
+      const mode = rawMode === 'session' ? 'session' : rawMode === 'today' ? 'today' : undefined;
       const startDate = req.query.startDate ? String(req.query.startDate) : undefined;
       const endDate = req.query.endDate ? String(req.query.endDate) : undefined;
+      const effectiveMode = mode || (startDate || endDate ? 'range' : 'today');
       res.json(
-        await cache.getDashboard(startDate, endDate, () => svc.getDashboardMetrics(ctx.db, startDate, endDate))
+        await cache.getDashboard(
+          startDate,
+          endDate,
+          () => svc.getDashboardMetrics(ctx.db, startDate, endDate, effectiveMode),
+          effectiveMode
+        )
       );
     })
   );
@@ -617,6 +625,36 @@ export function createApiRouter(ctx: DbContext) {
       const { filename } = req.body || {};
       if (typeof filename !== 'string') throw new AppError(400, 'Backup filename is required');
       const result = svc.restoreDatabaseFromBackup(ctx, ctx.backupDir, filename, req.currentUser!);
+      await cache.invalidateAll();
+      res.json(result);
+    })
+  );
+
+  router.post(
+    '/backups/import',
+    requireAuth,
+    requirePermission('backup.manage'),
+    express.raw({ type: 'application/octet-stream', limit: '200mb' }),
+    asyncHandler(async (req, res) => {
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        throw new AppError(400, 'Backup .db file is required');
+      }
+      let originalFilename = 'imported_backup.db';
+      const rawHeader = req.headers['x-backup-filename'];
+      if (typeof rawHeader === 'string' && rawHeader.trim()) {
+        try {
+          originalFilename = decodeURIComponent(rawHeader.trim());
+        } catch {
+          originalFilename = rawHeader.trim();
+        }
+      }
+      const result = svc.importDatabaseFromBuffer(
+        ctx,
+        ctx.backupDir,
+        req.body,
+        originalFilename,
+        req.currentUser!
+      );
       await cache.invalidateAll();
       res.json(result);
     })

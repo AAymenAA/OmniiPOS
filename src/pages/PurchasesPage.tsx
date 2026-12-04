@@ -192,7 +192,7 @@ export const PurchasesPage: React.FC = () => {
       notify('error', costErr);
       return;
     }
-    const q = Number.parseFloat(lineQty);
+    const q = Number.parseFloat(lineQty.replace(',', '.'));
     const costCents = inputToCents(lineCost);
     setItems((prev) => [...prev, { product: prod, qty: q, unitCostCents: costCents }]);
     setLineQty('');
@@ -531,7 +531,7 @@ export const PurchasesPage: React.FC = () => {
                       {t.pur.unitCost}
                     </label>
                     <NumericKeypadInput
-                      allowDecimal={false}
+                      allowDecimal={true}
                       value={lineCost}
                       onChangeValue={setLineCost}
                       onEnter={addItemLine}
@@ -586,7 +586,7 @@ export const PurchasesPage: React.FC = () => {
                     {t.pur.paidAmount}
                   </label>
                   <NumericKeypadInput
-                    allowDecimal={false}
+                    allowDecimal={true}
                     value={paidAmount}
                     onChangeValue={setPaidAmount}
                     placeholder={t.placeholders.paidAmount}

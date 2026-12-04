@@ -145,11 +145,11 @@ export const ProductsPage: React.FC = () => {
       return;
     }
     const unitsPerPack = form.has_pack ? Number.parseInt(form.units_per_pack, 10) : 1;
-    const minStock = Number.parseFloat(form.min_stock_qty);
+    const minStock = Number.parseFloat(form.min_stock_qty.replace(',', '.'));
     const initialStock =
       editing || form.initial_stock_qty.trim() === ''
         ? 0
-        : Number.parseFloat(form.initial_stock_qty);
+        : Number.parseFloat(form.initial_stock_qty.replace(',', '.'));
     try {
       const mergedExtraBarcodes = extraBarcodeDraft.trim()
         ? mergeExtraBarcodes(form.extra_barcodes, extraBarcodeDraft)
@@ -871,7 +871,7 @@ export const ProductsPage: React.FC = () => {
                   {t.prod.purchasePrice}
                 </label>
                 <NumericKeypadInput
-                  allowDecimal={false}
+                  allowDecimal={true}
                   required
                   disabled={Boolean(editing && !canEditPrice)}
                   value={form.purchase_price}
@@ -886,7 +886,7 @@ export const ProductsPage: React.FC = () => {
                   {t.prod.sellingPrice}
                 </label>
                 <NumericKeypadInput
-                  allowDecimal={false}
+                  allowDecimal={true}
                   required
                   disabled={Boolean(editing && !canEditPrice)}
                   value={form.unit_selling_price}
@@ -1006,7 +1006,7 @@ export const ProductsPage: React.FC = () => {
                       {t.prod.packSellingPrice}
                     </label>
                     <NumericKeypadInput
-                      allowDecimal={false}
+                      allowDecimal={true}
                       required
                       disabled={Boolean(editing && !canEditPrice)}
                       value={form.pack_selling_price}

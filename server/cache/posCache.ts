@@ -478,9 +478,14 @@ export class PosCache {
     }
   }
 
-  async getDashboard<T>(startDate: string | undefined, endDate: string | undefined, loader: () => T): Promise<T> {
+  async getDashboard<T>(
+    startDate: string | undefined,
+    endDate: string | undefined,
+    loader: () => T,
+    mode: 'today' | 'session' | 'range' = 'today'
+  ): Promise<T> {
     const ver = await this.getVersion('analytics');
-    const key = this.k('dashboard', `v${ver}`, startDate || 'today', endDate || 'today');
+    const key = this.k('dashboard', `v${ver}`, mode, startDate || 'today', endDate || 'today');
     return this.getOrSet(key, TTL.dashboard, loader);
   }
 

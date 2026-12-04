@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, ArrowUpRight, Calculator, Calendar } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, Calculator, Calendar, Clock } from 'lucide-react';
 import { SalesBarChart } from '../components/Charts';
 import type { NavPage } from '../components/Layout';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
 import type { CashSession, SaleInvoice } from '../types/omnipos';
-import { formatDateTime, formatDZD, formatQty, todayDateInput } from '../utils/format';
+import { formatDateTime, formatDZD, formatQty } from '../utils/format';
 
 interface DashboardData {
+  mode?: 'today' | 'session' | 'range';
   range: { start: string; end: string };
   kpis: {
     total_sales_cents: number;
@@ -54,46 +55,33 @@ interface DashboardData {
 }
 
 export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onNavigate }) => {
-  const { lang, t, settings, notify } = useApp();
+  const { lang, t, settings, activeCashSession, notify } = useApp();
   const currency = settings?.currency || 'DZD';
-  const [startDate, setStartDate] = useState(todayDateInput());
-  const [endDate, setEndDate] = useState(todayDateInput());
+  const [mode, setMode] = useState<'today' | 'session'>('today');
   const [chartMode, setChartMode] = useState<'daily' | 'monthly'>('daily');
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const loadDashboard = useCallback(async (start: string, end: string) => {
-    setLoading(true);
-    try {
-      const res = await apiRequest<DashboardData>(
-        `/dashboard?startDate=${encodeURIComponent(start)}&endDate=${encodeURIComponent(end)}`
-      );
-      setData(res);
-    } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'Failed to load dashboard');
-    } finally {
-      setLoading(false);
-    }
-  }, [notify]);
+  const loadDashboard = useCallback(
+    async (selectedMode: 'today' | 'session') => {
+      setLoading(true);
+      try {
+        const res = await apiRequest<DashboardData>(
+          `/dashboard?mode=${encodeURIComponent(selectedMode)}`
+        );
+        setData(res);
+      } catch (err) {
+        notify('error', err instanceof Error ? err.message : 'Failed to load dashboard');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [notify]
+  );
 
   useEffect(() => {
-    loadDashboard(startDate, endDate);
-  }, [loadDashboard, startDate, endDate]);
-
-  const applyPreset = (preset: 'today' | 'week' | 'month') => {
-    const now = new Date();
-    const end = now.toISOString().slice(0, 10);
-    let start = end;
-    if (preset === 'week') {
-      const d = new Date(now);
-      d.setDate(d.getDate() - 6);
-      start = d.toISOString().slice(0, 10);
-    } else if (preset === 'month') {
-      start = `${end.slice(0, 7)}-01`;
-    }
-    setStartDate(start);
-    setEndDate(end);
-  };
+    loadDashboard(mode);
+  }, [loadDashboard, mode, activeCashSession?.id, activeCashSession?.status]);
 
   if (loading && !data) {
     return (
@@ -108,57 +96,60 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
   }
 
   const kpis = data?.kpis;
+  const displayedSession = data?.activeCashSession ?? activeCashSession;
 
   return (
     <div className="space-y-6">
-      {/* Date Range Controls */}
+      {/* Statistics Mode Controls (Today vs Current Session) */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white px-5 py-3.5">
-        <div className="flex items-center gap-1.5 rounded-lg bg-slate-100 p-1 text-xs">
+        <div className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-100 p-1 text-xs">
           <button
             type="button"
-            onClick={() => applyPreset('today')}
-            className="rounded-md px-3 py-1.5 font-medium text-slate-700 hover:bg-white transition-colors"
+            onClick={() => setMode('today')}
+            aria-pressed={mode === 'today'}
+            className={`inline-flex items-center gap-2 rounded-md px-4 py-2 font-semibold transition-colors ${
+              mode === 'today'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-700 hover:bg-white'
+            }`}
           >
-            {t.dash.today}
+            <Calendar className="h-3.5 w-3.5" />
+            <span>{t.dash.todayStats}</span>
           </button>
           <button
             type="button"
-            onClick={() => applyPreset('week')}
-            className="rounded-md px-3 py-1.5 font-medium text-slate-700 hover:bg-white transition-colors"
+            onClick={() => setMode('session')}
+            aria-pressed={mode === 'session'}
+            className={`inline-flex items-center gap-2 rounded-md px-4 py-2 font-semibold transition-colors ${
+              mode === 'session'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-700 hover:bg-white'
+            }`}
           >
-            {t.dash.thisWeek}
-          </button>
-          <button
-            type="button"
-            onClick={() => applyPreset('month')}
-            className="rounded-md px-3 py-1.5 font-medium text-slate-700 hover:bg-white transition-colors"
-          >
-            {t.dash.thisMonth}
+            <Clock className="h-3.5 w-3.5" />
+            <span>{t.dash.sessionStats}</span>
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <Calendar className="h-4 w-4 text-slate-400" />
-          <input
-            type="date"
-            value={startDate}
-            onChange={(e) => setStartDate(e.target.value)}
-            className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-xs"
-          />
-          <span className="text-slate-400">—</span>
-          <input
-            type="date"
-            value={endDate}
-            onChange={(e) => setEndDate(e.target.value)}
-            className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono text-xs"
-          />
-          <button
-            type="button"
-            onClick={() => loadDashboard(startDate, endDate)}
-            className="rounded-lg bg-slate-900 px-3.5 py-1.5 font-medium text-white hover:bg-slate-800"
-          >
-            {t.dash.applyRange}
-          </button>
+        <div className="flex items-center gap-2 text-xs">
+          {mode === 'today' ? (
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-slate-700">
+              <Calendar className="h-3.5 w-3.5 text-slate-500" />
+              <span>{data?.range?.start || new Date().toISOString().slice(0, 10)}</span>
+            </span>
+          ) : displayedSession ? (
+            <span className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-medium text-emerald-800">
+              <span className="h-2 w-2 rounded-full bg-emerald-500" />
+              <span>
+                {t.dash.sessionOpen} · {t.dash.sinceOpening} {formatDateTime(displayedSession.opened_at, lang)}
+              </span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 font-medium text-amber-800">
+              <span className="h-2 w-2 rounded-full bg-amber-500" />
+              <span>{t.dash.sessionResetNotice}</span>
+            </span>
+          )}
         </div>
       </div>
 

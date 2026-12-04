@@ -292,6 +292,15 @@ export interface CashSession {
   notes: string | null;
 }
 
+export interface CashSessionReport extends CashSession {
+  sales_count: number;
+  returns_count: number;
+  expenses_count: number;
+  net_sales_cents: number;
+  cogs_cents: number;
+  gross_profit_cents: number;
+}
+
 export interface ApplicationSettings {
   store_name: string;
   store_address: string;

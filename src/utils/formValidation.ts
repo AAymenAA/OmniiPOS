@@ -100,13 +100,13 @@ export function validateProductForm(
   if (form.min_stock_qty.trim() === '') {
     return `${t.validation.requiredField}: ${t.prod.minStock}`;
   }
-  const minStock = Number.parseFloat(form.min_stock_qty);
+  const minStock = Number.parseFloat(form.min_stock_qty.replace(',', '.'));
   if (Number.isNaN(minStock) || minStock < 0) {
     return `${t.prod.minStock}: ${t.validation.mustBeNonNegative}`;
   }
 
   if (!options.isEditing && form.initial_stock_qty.trim() !== '') {
-    const initialStock = Number.parseFloat(form.initial_stock_qty);
+    const initialStock = Number.parseFloat(form.initial_stock_qty.replace(',', '.'));
     if (Number.isNaN(initialStock) || initialStock < 0) {
       return `${t.prod.initialStock}: ${t.validation.mustBeNonNegative}`;
     }

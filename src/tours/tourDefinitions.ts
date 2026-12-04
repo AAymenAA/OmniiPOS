@@ -581,12 +581,12 @@ export const TOUR_DEFINITIONS: TourDefinition[] = [
         targetSelector: '[data-tour="reports-tabs"]',
         placement: 'bottom',
         title: {
-          ar: 'أقسام التقارير الستة',
-          fr: 'Les 6 catégories de rapports',
+          ar: 'أقسام التقارير السبعة',
+          fr: 'Les 7 catégories de rapports',
         },
         description: {
-          ar: 'تنقّل بين تقارير المبيعات، الأرباح، المخزون، المشتريات، المصاريف وجلسات الصندوق.',
-          fr: 'Basculez entre les rapports Ventes, Bénéfices, Stock, Achats, Dépenses et Sessions de caisse.',
+          ar: 'تنقّل بين تقارير المبيعات، الأرباح، المخزون، المشتريات، المصاريف، الصندوق وتقارير الجلسات.',
+          fr: 'Basculez entre les rapports Ventes, Bénéfices, Stock, Achats, Dépenses, Caisse et Rapports des sessions.',
         },
       },
       {

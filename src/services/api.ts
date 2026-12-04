@@ -78,3 +78,35 @@ export async function downloadProtectedFile(path: string, filename: string): Pro
   a.remove();
   URL.revokeObjectURL(url);
 }
+
+export async function uploadBackupFile(
+  file: File
+): Promise<{ restored: boolean; filename: string }> {
+  const headers: Record<string, string> = {
+    'Accept-Language': currentLanguage,
+    'Content-Type': 'application/octet-stream',
+    'X-Backup-Filename': encodeURIComponent(file.name),
+  };
+  if (authTokenInMemory) {
+    headers['Authorization'] = `Bearer ${authTokenInMemory}`;
+  }
+  const response = await fetch('/api/backups/import', {
+    method: 'POST',
+    headers,
+    body: file,
+  });
+  if (!response.ok) {
+    let message = `Error ${response.status}`;
+    let code: string | undefined;
+    try {
+      const data = await response.json();
+      if (data?.error) message = data.error;
+      if (typeof data?.code === 'string') code = data.code;
+    } catch {
+      // ignore json parse failure
+    }
+    throw new ApiError(response.status, message, code);
+  }
+  return response.json() as Promise<{ restored: boolean; filename: string }>;
+}
+

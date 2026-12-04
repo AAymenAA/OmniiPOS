@@ -2626,77 +2626,214 @@ export function createExpense(
 // DASHBOARD & REPORTS (100% CALCULATED FROM SQLITE)
 // ============================================================================
 
-export function getDashboardMetrics(db: DatabaseSync, startDate?: string, endDate?: string) {
-  const start = startDate || todayISO();
-  const end = endDate || todayISO();
+export type DashboardMode = 'today' | 'session' | 'range';
+
+export function getDashboardMetrics(
+  db: DatabaseSync,
+  startDate?: string,
+  endDate?: string,
+  mode?: DashboardMode
+) {
+  const effectiveMode: DashboardMode = mode || (startDate || endDate ? 'range' : 'today');
+  const start = effectiveMode === 'today' ? todayISO() : startDate || todayISO();
+  const end = effectiveMode === 'today' ? todayISO() : endDate || todayISO();
   const startTs = `${start} 00:00:00`;
   const endTs = `${end} 23:59:59`;
 
   const settings = getSettings(db);
   const expiryDays = Math.max(1, Number.parseInt(settings.expiry_alert_days || '30', 10) || 30);
+  const activeCashSession = getActiveCashSession(db);
 
-  const salesAgg = db
-    .prepare(
-      `SELECT COALESCE(SUM(total_cents), 0) as total_sales_cents,
-              COUNT(*) as sales_count
-       FROM sales
-       WHERE datetime(created_at) >= datetime(?) AND datetime(created_at) <= datetime(?)`
-    )
-    .get(startTs, endTs) as { total_sales_cents: number; sales_count: number };
+  let salesAgg = { total_sales_cents: 0, sales_count: 0 };
+  let returnsAgg = { total_returns_cents: 0, returns_count: 0 };
+  let cogsSales = { cogs_cents: 0 };
+  let cogsReturns = { returned_cost_cents: 0 };
+  let purchasesAgg = { total_purchases_cents: 0 };
+  let supplierPaymentsAgg = { paid_purchases_cents: 0 };
+  let expensesAgg = { total_expenses_cents: 0 };
+  let bestSelling: Array<Record<string, unknown>> = [];
+  let recentSales: Array<Record<string, unknown>> = [];
 
-  const returnsAgg = db
-    .prepare(
-      `SELECT COALESCE(SUM(total_cents), 0) as total_returns_cents,
-              COUNT(*) as returns_count
-       FROM return_invoices
-       WHERE datetime(created_at) >= datetime(?) AND datetime(created_at) <= datetime(?)`
-    )
-    .get(startTs, endTs) as { total_returns_cents: number; returns_count: number };
+  if (effectiveMode === 'session') {
+    if (activeCashSession) {
+      const sid = activeCashSession.id;
+      const openedAt = activeCashSession.opened_at;
 
-  const cogsSales = db
-    .prepare(
-      `SELECT COALESCE(SUM(ROUND(si.base_units_deducted * si.unit_cost_cents_snapshot)), 0) as cogs_cents
-       FROM sale_items si
-       JOIN sales s ON s.id = si.sale_id
-       WHERE datetime(s.created_at) >= datetime(?) AND datetime(s.created_at) <= datetime(?)`
-    )
-    .get(startTs, endTs) as { cogs_cents: number };
+      salesAgg = db
+        .prepare(
+          `SELECT COALESCE(SUM(total_cents), 0) as total_sales_cents,
+                  COUNT(*) as sales_count
+           FROM sales
+           WHERE cash_session_id = ?`
+        )
+        .get(sid) as { total_sales_cents: number; sales_count: number };
 
-  const cogsReturns = db
-    .prepare(
-      `SELECT COALESCE(SUM(ROUND(ri.qty * COALESCE(p.purchase_price_cents, 0))), 0) as returned_cost_cents
-       FROM return_items ri
-       JOIN return_invoices r ON r.id = ri.return_invoice_id
-       LEFT JOIN products p ON p.id = ri.product_id
-       WHERE ri.condition = 'sellable'
-         AND datetime(r.created_at) >= datetime(?) AND datetime(r.created_at) <= datetime(?)`
-    )
-    .get(startTs, endTs) as { returned_cost_cents: number };
+      returnsAgg = db
+        .prepare(
+          `SELECT COALESCE(SUM(total_cents), 0) as total_returns_cents,
+                  COUNT(*) as returns_count
+           FROM return_invoices
+           WHERE cash_session_id = ?`
+        )
+        .get(sid) as { total_returns_cents: number; returns_count: number };
 
-  const purchasesAgg = db
-    .prepare(
-      `SELECT COALESCE(SUM(total_cents), 0) as total_purchases_cents
-       FROM purchase_invoices
-       WHERE invoice_date >= ? AND invoice_date <= ?`
-    )
-    .get(start, end) as { total_purchases_cents: number };
+      cogsSales = db
+        .prepare(
+          `SELECT COALESCE(SUM(ROUND(si.base_units_deducted * si.unit_cost_cents_snapshot)), 0) as cogs_cents
+           FROM sale_items si
+           JOIN sales s ON s.id = si.sale_id
+           WHERE s.cash_session_id = ?`
+        )
+        .get(sid) as { cogs_cents: number };
 
-  const supplierPaymentsAgg = db
-    .prepare(
-      `SELECT COALESCE(SUM(amount_cents), 0) as paid_purchases_cents
-       FROM supplier_payments
-       WHERE payment_date >= ? AND payment_date <= ?`
-    )
-    .get(start, end) as { paid_purchases_cents: number };
+      cogsReturns = db
+        .prepare(
+          `SELECT COALESCE(SUM(ROUND(ri.qty * COALESCE(p.purchase_price_cents, 0))), 0) as returned_cost_cents
+           FROM return_items ri
+           JOIN return_invoices r ON r.id = ri.return_invoice_id
+           LEFT JOIN products p ON p.id = ri.product_id
+           WHERE ri.condition = 'sellable'
+             AND r.cash_session_id = ?`
+        )
+        .get(sid) as { returned_cost_cents: number };
 
-  const expensesAgg = db
-    .prepare(
-      `SELECT COALESCE(SUM(amount_cents), 0) as total_expenses_cents
-       FROM expenses
-       WHERE supplier_payment_id IS NULL
-         AND expense_date >= ? AND expense_date <= ?`
-    )
-    .get(start, end) as { total_expenses_cents: number };
+      purchasesAgg = db
+        .prepare(
+          `SELECT COALESCE(SUM(total_cents), 0) as total_purchases_cents
+           FROM purchase_invoices
+           WHERE datetime(created_at) >= datetime(?)`
+        )
+        .get(openedAt) as { total_purchases_cents: number };
+
+      supplierPaymentsAgg = db
+        .prepare(
+          `SELECT COALESCE(SUM(amount_cents), 0) as paid_purchases_cents
+           FROM supplier_payments
+           WHERE cash_session_id = ?
+              OR (cash_session_id IS NULL AND datetime(created_at) >= datetime(?))`
+        )
+        .get(sid, openedAt) as { paid_purchases_cents: number };
+
+      expensesAgg = db
+        .prepare(
+          `SELECT COALESCE(SUM(amount_cents), 0) as total_expenses_cents
+           FROM expenses
+           WHERE supplier_payment_id IS NULL
+             AND (cash_session_id = ?
+                  OR (cash_session_id IS NULL AND datetime(created_at) >= datetime(?)))`
+        )
+        .get(sid, openedAt) as { total_expenses_cents: number };
+
+      bestSelling = db
+        .prepare(
+          `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
+                  MAX(si.product_name_snapshot) as product_name,
+                  COALESCE(p.name_fr, MAX(si.product_name_snapshot)) as name_fr,
+                  COALESCE(p.name_ar, MAX(si.product_name_snapshot)) as name_ar,
+                  SUM(si.base_units_deducted) as total_units,
+                  SUM(si.line_total_cents) as total_revenue_cents
+           FROM sale_items si
+           JOIN sales s ON s.id = si.sale_id
+           LEFT JOIN products p ON p.id = si.product_id
+           WHERE s.cash_session_id = ?
+           GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
+           ORDER BY total_revenue_cents DESC LIMIT 8`
+        )
+        .all(sid) as Array<Record<string, unknown>>;
+
+      recentSales = db
+        .prepare('SELECT * FROM sales WHERE cash_session_id = ? ORDER BY id DESC LIMIT 10')
+        .all(sid) as Array<Record<string, unknown>>;
+    }
+  } else {
+    salesAgg = db
+      .prepare(
+        `SELECT COALESCE(SUM(total_cents), 0) as total_sales_cents,
+                COUNT(*) as sales_count
+         FROM sales
+         WHERE datetime(created_at) >= datetime(?) AND datetime(created_at) <= datetime(?)`
+      )
+      .get(startTs, endTs) as { total_sales_cents: number; sales_count: number };
+
+    returnsAgg = db
+      .prepare(
+        `SELECT COALESCE(SUM(total_cents), 0) as total_returns_cents,
+                COUNT(*) as returns_count
+         FROM return_invoices
+         WHERE datetime(created_at) >= datetime(?) AND datetime(created_at) <= datetime(?)`
+      )
+      .get(startTs, endTs) as { total_returns_cents: number; returns_count: number };
+
+    cogsSales = db
+      .prepare(
+        `SELECT COALESCE(SUM(ROUND(si.base_units_deducted * si.unit_cost_cents_snapshot)), 0) as cogs_cents
+         FROM sale_items si
+         JOIN sales s ON s.id = si.sale_id
+         WHERE datetime(s.created_at) >= datetime(?) AND datetime(s.created_at) <= datetime(?)`
+      )
+      .get(startTs, endTs) as { cogs_cents: number };
+
+    cogsReturns = db
+      .prepare(
+        `SELECT COALESCE(SUM(ROUND(ri.qty * COALESCE(p.purchase_price_cents, 0))), 0) as returned_cost_cents
+         FROM return_items ri
+         JOIN return_invoices r ON r.id = ri.return_invoice_id
+         LEFT JOIN products p ON p.id = ri.product_id
+         WHERE ri.condition = 'sellable'
+           AND datetime(r.created_at) >= datetime(?) AND datetime(r.created_at) <= datetime(?)`
+      )
+      .get(startTs, endTs) as { returned_cost_cents: number };
+
+    purchasesAgg = db
+      .prepare(
+        `SELECT COALESCE(SUM(total_cents), 0) as total_purchases_cents
+         FROM purchase_invoices
+         WHERE invoice_date >= ? AND invoice_date <= ?`
+      )
+      .get(start, end) as { total_purchases_cents: number };
+
+    supplierPaymentsAgg = db
+      .prepare(
+        `SELECT COALESCE(SUM(amount_cents), 0) as paid_purchases_cents
+         FROM supplier_payments
+         WHERE payment_date >= ? AND payment_date <= ?`
+      )
+      .get(start, end) as { paid_purchases_cents: number };
+
+    expensesAgg = db
+      .prepare(
+        `SELECT COALESCE(SUM(amount_cents), 0) as total_expenses_cents
+         FROM expenses
+         WHERE supplier_payment_id IS NULL
+           AND expense_date >= ? AND expense_date <= ?`
+      )
+      .get(start, end) as { total_expenses_cents: number };
+
+    bestSelling = db
+      .prepare(
+        `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
+                MAX(si.product_name_snapshot) as product_name,
+                COALESCE(p.name_fr, MAX(si.product_name_snapshot)) as name_fr,
+                COALESCE(p.name_ar, MAX(si.product_name_snapshot)) as name_ar,
+                SUM(si.base_units_deducted) as total_units,
+                SUM(si.line_total_cents) as total_revenue_cents
+         FROM sale_items si
+         JOIN sales s ON s.id = si.sale_id
+         LEFT JOIN products p ON p.id = si.product_id
+         WHERE datetime(s.created_at) >= datetime(?) AND datetime(s.created_at) <= datetime(?)
+         GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
+         ORDER BY total_revenue_cents DESC LIMIT 8`
+      )
+      .all(startTs, endTs) as Array<Record<string, unknown>>;
+
+    recentSales = db
+      .prepare(
+        `SELECT * FROM sales
+         WHERE datetime(created_at) >= datetime(?) AND datetime(created_at) <= datetime(?)
+         ORDER BY id DESC LIMIT 10`
+      )
+      .all(startTs, endTs) as Array<Record<string, unknown>>;
+  }
 
   const netSales = salesAgg.total_sales_cents - returnsAgg.total_returns_cents;
   const netCogs = Math.max(0, cogsSales.cogs_cents - cogsReturns.returned_cost_cents);
@@ -2730,27 +2867,6 @@ export function getDashboardMetrics(db: DatabaseSync, startDate?: string, endDat
     )
     .all(expiryDays);
 
-  const bestSelling = db
-    .prepare(
-      `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
-              MAX(si.product_name_snapshot) as product_name,
-              COALESCE(p.name_fr, MAX(si.product_name_snapshot)) as name_fr,
-              COALESCE(p.name_ar, MAX(si.product_name_snapshot)) as name_ar,
-              SUM(si.base_units_deducted) as total_units,
-              SUM(si.line_total_cents) as total_revenue_cents
-       FROM sale_items si
-       JOIN sales s ON s.id = si.sale_id
-       LEFT JOIN products p ON p.id = si.product_id
-       WHERE datetime(s.created_at) >= datetime(?) AND datetime(s.created_at) <= datetime(?)
-       GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
-       ORDER BY total_revenue_cents DESC LIMIT 8`
-    )
-    .all(startTs, endTs);
-
-  const recentSales = db
-    .prepare('SELECT * FROM sales ORDER BY id DESC LIMIT 10')
-    .all();
-
   const dailyChart = db
     .prepare(
       `SELECT substr(created_at, 1, 10) as day,
@@ -2774,9 +2890,8 @@ export function getDashboardMetrics(db: DatabaseSync, startDate?: string, endDat
     )
     .all();
 
-  const activeCashSession = getActiveCashSession(db);
-
   return {
+    mode: effectiveMode,
     range: { start, end },
     kpis: {
       total_sales_cents: salesAgg.total_sales_cents,
@@ -2926,13 +3041,93 @@ export function getReports(
     .prepare('SELECT id, name, phone, opening_balance_cents, current_balance_cents FROM suppliers ORDER BY current_balance_cents DESC')
     .all();
 
-  const cashSessions = db
+  const rawCashSessions = db
     .prepare(
       `SELECT * FROM cash_sessions
-       WHERE datetime(opened_at) >= datetime(?) AND datetime(opened_at) <= datetime(?)
+       WHERE (datetime(opened_at) >= datetime(?) AND datetime(opened_at) <= datetime(?))
+          OR (closed_at IS NOT NULL AND datetime(closed_at) >= datetime(?) AND datetime(closed_at) <= datetime(?))
        ORDER BY id DESC`
     )
-    .all(startTs, endTs);
+    .all(startTs, endTs, startTs, endTs) as unknown as CashSession[];
+
+  const salesCountMap = new Map<number, number>();
+  for (const row of db
+    .prepare(
+      `SELECT cash_session_id, COUNT(*) as cnt
+       FROM sales WHERE cash_session_id IS NOT NULL
+       GROUP BY cash_session_id`
+    )
+    .all() as Array<{ cash_session_id: number; cnt: number }>) {
+    salesCountMap.set(row.cash_session_id, row.cnt);
+  }
+
+  const salesCogsMap = new Map<number, number>();
+  for (const row of db
+    .prepare(
+      `SELECT s.cash_session_id,
+              COALESCE(SUM(ROUND(si.base_units_deducted * si.unit_cost_cents_snapshot)), 0) as cogs_cents
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       WHERE s.cash_session_id IS NOT NULL
+       GROUP BY s.cash_session_id`
+    )
+    .all() as Array<{ cash_session_id: number; cogs_cents: number }>) {
+    salesCogsMap.set(row.cash_session_id, row.cogs_cents);
+  }
+
+  const returnsCountMap = new Map<number, number>();
+  for (const row of db
+    .prepare(
+      `SELECT cash_session_id, COUNT(*) as cnt
+       FROM return_invoices WHERE cash_session_id IS NOT NULL
+       GROUP BY cash_session_id`
+    )
+    .all() as Array<{ cash_session_id: number; cnt: number }>) {
+    returnsCountMap.set(row.cash_session_id, row.cnt);
+  }
+
+  const returnsCogsMap = new Map<number, number>();
+  for (const row of db
+    .prepare(
+      `SELECT r.cash_session_id,
+              COALESCE(SUM(ROUND(ri.qty * COALESCE(p.purchase_price_cents, 0))), 0) as returned_cost_cents
+       FROM return_items ri
+       JOIN return_invoices r ON r.id = ri.return_invoice_id
+       LEFT JOIN products p ON p.id = ri.product_id
+       WHERE ri.condition = 'sellable' AND r.cash_session_id IS NOT NULL
+       GROUP BY r.cash_session_id`
+    )
+    .all() as Array<{ cash_session_id: number; returned_cost_cents: number }>) {
+    returnsCogsMap.set(row.cash_session_id, row.returned_cost_cents);
+  }
+
+  const expensesCountMap = new Map<number, number>();
+  for (const row of db
+    .prepare(
+      `SELECT cash_session_id, COUNT(*) as cnt
+       FROM expenses
+       WHERE cash_session_id IS NOT NULL AND supplier_payment_id IS NULL
+       GROUP BY cash_session_id`
+    )
+    .all() as Array<{ cash_session_id: number; cnt: number }>) {
+    expensesCountMap.set(row.cash_session_id, row.cnt);
+  }
+
+  const cashSessions = rawCashSessions.map((c) => {
+    const expectedCash = c.status === 'open' ? computeExpectedCash(c) : c.expected_cash_cents;
+    const netSales = c.cash_sales_cents - c.cash_returns_cents;
+    const cogs = Math.max(0, (salesCogsMap.get(c.id) || 0) - (returnsCogsMap.get(c.id) || 0));
+    return {
+      ...c,
+      expected_cash_cents: expectedCash,
+      sales_count: salesCountMap.get(c.id) || 0,
+      returns_count: returnsCountMap.get(c.id) || 0,
+      expenses_count: expensesCountMap.get(c.id) || 0,
+      net_sales_cents: netSales,
+      cogs_cents: cogs,
+      gross_profit_cents: netSales - cogs,
+    };
+  });
 
   const expClauses = ['e.supplier_payment_id IS NULL', 'e.expense_date >= ?', 'e.expense_date <= ?'];
   const expParams: Array<string | number> = [start, end];
@@ -3087,3 +3282,100 @@ export function restoreDatabaseFromBackup(
   logAudit(currentDbRef.db, actor, 'RESTORE_BACKUP', 'backup', filename, { restored_from: filename });
   return { restored: true, filename };
 }
+
+const SQLITE_MAGIC_HEADER = 'SQLite format 3\0';
+
+export function importDatabaseFromBuffer(
+  currentDbRef: { db: DatabaseSync; dbPath: string },
+  backupDir: string,
+  fileBuffer: Buffer,
+  originalFilename: string,
+  actor: User
+) {
+  if (!Buffer.isBuffer(fileBuffer) || fileBuffer.length < 100) {
+    throw new AppError(400, 'Backup file is empty or invalid');
+  }
+  if (fileBuffer.subarray(0, 16).toString('utf8') !== SQLITE_MAGIC_HEADER) {
+    throw new AppError(400, 'Invalid SQLite database file');
+  }
+
+  if (!fs.existsSync(backupDir)) {
+    fs.mkdirSync(backupDir, { recursive: true });
+  }
+
+  const ts = new Date().toISOString().replace(/[:.]/g, '-');
+  const stagingName = `omnipos_staging_${ts}_${Math.random().toString(36).slice(2, 8)}.db`;
+  const stagingPath = resolveSafeBackupPath(backupDir, stagingName);
+  const storedName = `omnipos_imported_${ts}.db`;
+  const storedPath = resolveSafeBackupPath(backupDir, storedName);
+
+  const cleanupStaging = () => {
+    for (const candidate of [stagingPath, `${stagingPath}-wal`, `${stagingPath}-shm`]) {
+      try {
+        if (fs.existsSync(candidate)) fs.unlinkSync(candidate);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  };
+
+  try {
+    fs.writeFileSync(stagingPath, fileBuffer);
+
+    const verifyDb = new DatabaseSync(stagingPath);
+    try {
+      if (!verifyDatabaseIntegrity(verifyDb)) {
+        throw new AppError(400, 'Selected backup file failed integrity verification');
+      }
+      const requiredTables = ['users', 'products', 'sales', 'application_settings'];
+      const foundTables = verifyDb
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('users', 'products', 'sales', 'application_settings')"
+        )
+        .all() as Array<{ name: string }>;
+      if (foundTables.length < requiredTables.length) {
+        throw new AppError(400, 'File is not a valid OmniPOS database backup');
+      }
+    } finally {
+      try {
+        verifyDb.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    // Create automatic pre-restore safety backup before swapping the live database
+    createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
+
+    fs.copyFileSync(stagingPath, storedPath);
+    cleanupStaging();
+
+    currentDbRef.db.close();
+    fs.copyFileSync(storedPath, currentDbRef.dbPath);
+    for (const suffix of ['-wal', '-shm']) {
+      if (fs.existsSync(currentDbRef.dbPath + suffix)) {
+        fs.unlinkSync(currentDbRef.dbPath + suffix);
+      }
+    }
+    currentDbRef.db = createDatabase(currentDbRef.dbPath);
+
+    const safeOriginalName = path.basename(String(originalFilename || storedName)).slice(0, 120);
+    const stats = fs.statSync(storedPath);
+    currentDbRef.db
+      .prepare(
+        `INSERT INTO backup_history (filename, file_path, size_bytes, created_by, status)
+         VALUES (?, ?, ?, ?, 'verified')`
+      )
+      .run(storedName, storedPath, stats.size, actor.username);
+
+    logAudit(currentDbRef.db, actor, 'IMPORT_BACKUP', 'backup', storedName, {
+      original_filename: safeOriginalName,
+      size_bytes: stats.size,
+    });
+    return { restored: true, filename: storedName };
+  } catch (err) {
+    cleanupStaging();
+    throw err;
+  }
+}
+

@@ -289,7 +289,7 @@ export const SuppliersPage: React.FC = () => {
                   {t.sup.openingBalance}
                 </label>
                 <NumericKeypadInput
-                  allowDecimal={false}
+                  allowDecimal={true}
                   allowNegative
                   value={supForm.opening_balance}
                   onChangeValue={(val) => setSupForm({ ...supForm, opening_balance: val })}
@@ -339,7 +339,7 @@ export const SuppliersPage: React.FC = () => {
                   {t.sup.paymentAmount}
                 </label>
                 <NumericKeypadInput
-                  allowDecimal={false}
+                  allowDecimal={true}
                   required
                   value={payForm.amount}
                   onChangeValue={(val) => setPayForm({ ...payForm, amount: val })}

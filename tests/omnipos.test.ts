@@ -789,14 +789,17 @@ test('OmniPOS Redis Cache accelerates queries and automatically updates/invalida
   assert.equal(fallbackScan.data.product.stock_qty, 25);
 });
 
-test('OmniPOS price inputs enforce whole-number dinars without decimals or commas', async () => {
+test('OmniPOS price inputs support decimals and commas with exact cent precision', async () => {
   const { centsToInput, inputToCents, sanitizeIntegerInput } = await import('../src/utils/format.ts');
   assert.equal(centsToInput(15000), '150');
+  assert.equal(centsToInput(3150), '31.5');
+  assert.equal(centsToInput(1234), '12.34');
   assert.equal(centsToInput(0), '0');
   assert.equal(centsToInput(null), '');
   assert.equal(inputToCents('250'), 25000);
-  assert.equal(inputToCents('250.75'), 25100);
-  assert.equal(inputToCents('250,4'), 25000);
+  assert.equal(inputToCents('250.75'), 25075);
+  assert.equal(inputToCents('250,4'), 25040);
+  assert.equal(inputToCents('31,50'), 3150);
   assert.equal(sanitizeIntegerInput('1250'), '1250');
   assert.equal(sanitizeIntegerInput('125.75'), '126');
   assert.equal(sanitizeIntegerInput('125,40'), '125');
@@ -1645,6 +1648,49 @@ test('OmniPOS form defaults start empty, preserve edit values, validate required
   assert.ok(validateNumericInput('0', translations.ar.exp.amount, translations.ar, { required: true, strictPositive: true }));
   assert.equal(validateNumericInput('', translations.ar.sup.openingBalance, translations.ar, { required: false, min: 0 }), null);
   assert.equal(validateNumericInput('250.5', translations.ar.exp.amount, translations.ar, { required: true, strictPositive: true }), null);
+  assert.equal(validateNumericInput('250,75', translations.ar.exp.amount, translations.ar, { required: true, strictPositive: true }), null);
+
+  // Decimal prices in existing products are preserved without rounding when editing
+  const decimalEditForm = createEditProductForm({
+    id: 8,
+    name_fr: 'Danette',
+    name_ar: 'دانييت',
+    category_id: 2,
+    description: null,
+    unit_barcode: '6130008',
+    extra_barcodes: [],
+    purchase_price_cents: 3150,
+    unit_selling_price_cents: 3575,
+    has_pack: 1,
+    pack_barcode: null,
+    pack_selling_price_cents: 21450,
+    units_per_pack: 6,
+    stock_qty: 10,
+    damaged_qty: 0,
+    min_stock_qty: 2,
+    allow_decimal: 0,
+    expiration_date: null,
+    is_active: 1,
+    is_favorite: 0,
+    created_at: '',
+    updated_at: '',
+  });
+  assert.equal(decimalEditForm.purchase_price, '31.5');
+  assert.equal(decimalEditForm.unit_selling_price, '35.75');
+  assert.equal(decimalEditForm.pack_selling_price, '214.5');
+  assert.equal(
+    validateProductForm(
+      {
+        ...decimalEditForm,
+        purchase_price: '31,5',
+        unit_selling_price: '35,75',
+        pack_selling_price: '214,50',
+      },
+      { isEditing: true, canEditPrice: true },
+      translations.ar
+    ),
+    null
+  );
 
   // Bilingual placeholder & validation dictionary parity
   const placeholderKeysFr = Object.keys(translations.fr.placeholders).sort();
@@ -1910,5 +1956,390 @@ test('OmniPOS Electron userData isolation and clean full-uninstall cleanup prese
   assert.equal(fs.existsSync(licensePath), false);
   assert.equal(fs.existsSync(userDataDir), false);
 });
+
+test('OmniPOS Dashboard Today/Session modes reset on close & Reports include enriched per-session statistics', async (t) => {
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createAuthToken } = await import('../server/security.ts');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-dash-sessions-'));
+  const dbPath = path.join(tmpDir, 'dash-sessions.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const db = createDatabase(dbPath);
+  const cache = new PosCache();
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache }));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await cache.close();
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const admin = svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin Sessions',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  const token = createAuthToken(admin);
+
+  const apiFetch = async <T = unknown>(method: string, route: string, body?: unknown): Promise<T> => {
+    const res = await fetch(`http://127.0.0.1:${port}/api${route}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const json = (await res.json()) as T & { error?: string };
+    assert.ok(res.ok, `Expected OK on ${method} ${route}, got ${res.status}: ${json?.error}`);
+    return json;
+  };
+
+  const prod = svc.createProduct(db, admin, {
+    name_fr: 'Huile 1L',
+    name_ar: 'زيت 1 لتر',
+    unit_barcode: '613444001',
+    purchase_price_cents: 10000, // 100 DA
+    unit_selling_price_cents: 15000, // 150 DA
+    min_stock_qty: 2,
+    initial_stock_qty: 50,
+  });
+
+  // 1) Before opening any session: mode=session shows all zeros and no active session
+  const dashBefore = await apiFetch<{
+    mode: string;
+    activeCashSession: unknown;
+    kpis: Record<string, number>;
+    bestSelling: unknown[];
+    recentSales: unknown[];
+  }>('GET', '/dashboard?mode=session');
+  assert.equal(dashBefore.mode, 'session');
+  assert.equal(dashBefore.activeCashSession, null);
+  assert.equal(dashBefore.kpis.total_sales_cents, 0);
+  assert.equal(dashBefore.kpis.net_sales_cents, 0);
+  assert.equal(dashBefore.kpis.gross_profit_cents, 0);
+  assert.equal(dashBefore.kpis.sales_count, 0);
+  assert.equal(dashBefore.bestSelling.length, 0);
+  assert.equal(dashBefore.recentSales.length, 0);
+
+  // 2) Open Session #1 (100 DA opening), sell 4 units (600 DA), return 1 sellable unit (-150 DA), expense 50 DA
+  const session1 = await apiFetch<{ id: number }>('POST', '/cash-sessions/open', {
+    opening_cash_cents: 10000,
+    opening_float_cents: 0,
+  });
+  await apiFetch('POST', '/sales', {
+    items: [{ product_id: prod.id, qty: 4, is_pack: false }],
+    amount_received_cents: 60000,
+  });
+  await apiFetch('POST', '/returns', {
+    items: [{ product_id: prod.id, qty: 1, condition: 'sellable' }],
+  });
+  await apiFetch('POST', '/expenses', {
+    category: 'transport',
+    amount_cents: 5000,
+    description: 'Livraison session 1',
+    deduct_from_cash_register: true,
+  });
+
+  const dashS1 = await apiFetch<{
+    mode: string;
+    activeCashSession: { id: number } | null;
+    kpis: Record<string, number>;
+    bestSelling: Array<{ total_units: number }>;
+    recentSales: Array<{ id: number }>;
+  }>('GET', '/dashboard?mode=session');
+  assert.equal(dashS1.mode, 'session');
+  assert.equal(dashS1.activeCashSession?.id, session1.id);
+  assert.equal(dashS1.kpis.total_sales_cents, 60000);
+  assert.equal(dashS1.kpis.total_returns_cents, 15000);
+  assert.equal(dashS1.kpis.net_sales_cents, 45000);
+  assert.equal(dashS1.kpis.cogs_cents, 30000); // 4*100 - 1*100 = 300 DA
+  assert.equal(dashS1.kpis.gross_profit_cents, 15000); // 450 - 300 = 150 DA
+  assert.equal(dashS1.kpis.total_expenses_cents, 5000);
+  assert.equal(dashS1.kpis.sales_count, 1);
+  assert.equal(dashS1.kpis.returns_count, 1);
+  assert.equal(dashS1.bestSelling.length, 1);
+  assert.equal(dashS1.recentSales.length, 1);
+
+  // 3) Close Session #1 -> mode=session MUST reset all metrics to 0, while mode=today preserves today's totals!
+  await apiFetch('POST', `/cash-sessions/${session1.id}/close`, {
+    actual_cash_cents: 50000, // expected = 10000 + 60000 - 15000 - 5000 = 50000
+    notes: 'Clôture session 1',
+  });
+
+  const dashAfterClose = await apiFetch<{
+    mode: string;
+    activeCashSession: unknown;
+    kpis: Record<string, number>;
+    bestSelling: unknown[];
+    recentSales: unknown[];
+  }>('GET', '/dashboard?mode=session');
+  assert.equal(dashAfterClose.activeCashSession, null);
+  assert.equal(dashAfterClose.kpis.total_sales_cents, 0);
+  assert.equal(dashAfterClose.kpis.total_returns_cents, 0);
+  assert.equal(dashAfterClose.kpis.net_sales_cents, 0);
+  assert.equal(dashAfterClose.kpis.gross_profit_cents, 0);
+  assert.equal(dashAfterClose.kpis.total_expenses_cents, 0);
+  assert.equal(dashAfterClose.kpis.sales_count, 0);
+  assert.equal(dashAfterClose.bestSelling.length, 0);
+  assert.equal(dashAfterClose.recentSales.length, 0);
+
+  const dashTodayAfterClose = await apiFetch<{
+    mode: string;
+    kpis: Record<string, number>;
+  }>('GET', '/dashboard?mode=today');
+  assert.equal(dashTodayAfterClose.mode, 'today');
+  assert.equal(dashTodayAfterClose.kpis.total_sales_cents, 60000);
+  assert.equal(dashTodayAfterClose.kpis.net_sales_cents, 45000);
+
+  // 4) Open Session #2 -> isolated session stats (2 units = 300 DA) while Today sums Session 1 + Session 2 (900 DA)
+  const session2 = await apiFetch<{ id: number }>('POST', '/cash-sessions/open', {
+    opening_cash_cents: 20000,
+  });
+  await apiFetch('POST', '/sales', {
+    items: [{ product_id: prod.id, qty: 2, is_pack: false }],
+    amount_received_cents: 30000,
+  });
+
+  const dashS2 = await apiFetch<{
+    activeCashSession: { id: number } | null;
+    kpis: Record<string, number>;
+    recentSales: Array<{ id: number }>;
+  }>('GET', '/dashboard?mode=session');
+  assert.equal(dashS2.activeCashSession?.id, session2.id);
+  assert.equal(dashS2.kpis.total_sales_cents, 30000);
+  assert.equal(dashS2.kpis.net_sales_cents, 30000);
+  assert.equal(dashS2.kpis.gross_profit_cents, 10000);
+  assert.equal(dashS2.kpis.sales_count, 1);
+  assert.equal(dashS2.kpis.total_expenses_cents, 0);
+  assert.equal(dashS2.recentSales.length, 1);
+
+  const dashTodayCombined = await apiFetch<{ kpis: Record<string, number> }>('GET', '/dashboard?mode=today');
+  assert.equal(dashTodayCombined.kpis.total_sales_cents, 90000);
+  assert.equal(dashTodayCombined.kpis.net_sales_cents, 75000);
+  assert.equal(dashTodayCombined.kpis.sales_count, 2);
+
+  // 5) Reports endpoint includes enriched cashSessions with opened_at, closed_at, counts, net sales, COGS, and profit
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const reports = await apiFetch<{
+    cashSessions: Array<{
+      id: number;
+      status: string;
+      opened_at: string;
+      closed_at: string | null;
+      sales_count: number;
+      returns_count: number;
+      expenses_count: number;
+      cash_sales_cents: number;
+      cash_returns_cents: number;
+      net_sales_cents: number;
+      cogs_cents: number;
+      gross_profit_cents: number;
+      expected_cash_cents: number;
+      actual_cash_cents: number | null;
+      difference_cents: number | null;
+    }>;
+  }>('GET', `/reports?startDate=${todayStr}&endDate=${todayStr}`);
+
+  assert.equal(reports.cashSessions.length, 2);
+  const repS2 = reports.cashSessions.find((s) => s.id === session2.id)!;
+  const repS1 = reports.cashSessions.find((s) => s.id === session1.id)!;
+
+  assert.equal(repS2.status, 'open');
+  assert.ok(repS2.opened_at);
+  assert.equal(repS2.closed_at, null);
+  assert.equal(repS2.sales_count, 1);
+  assert.equal(repS2.returns_count, 0);
+  assert.equal(repS2.net_sales_cents, 30000);
+  assert.equal(repS2.cogs_cents, 20000);
+  assert.equal(repS2.gross_profit_cents, 10000);
+  assert.equal(repS2.expected_cash_cents, 50000); // 200 opening + 300 sales
+
+  assert.equal(repS1.status, 'closed');
+  assert.ok(repS1.opened_at);
+  assert.ok(repS1.closed_at);
+  assert.equal(repS1.sales_count, 1);
+  assert.equal(repS1.returns_count, 1);
+  assert.equal(repS1.expenses_count, 1);
+  assert.equal(repS1.net_sales_cents, 45000);
+  assert.equal(repS1.cogs_cents, 30000);
+  assert.equal(repS1.gross_profit_cents, 15000);
+  assert.equal(repS1.expected_cash_cents, 50000);
+  assert.equal(repS1.actual_cash_cents, 50000);
+  assert.equal(repS1.difference_cents, 0);
+
+  // Bilingual translations sanity check
+  assert.ok(translations.ar.dash.todayStats.length > 0);
+  assert.ok(translations.fr.dash.todayStats.length > 0);
+  assert.ok(translations.ar.dash.sessionStats.length > 0);
+  assert.ok(translations.fr.dash.sessionStats.length > 0);
+  assert.ok(translations.ar.rep.sessionsReport.length > 0);
+  assert.ok(translations.fr.rep.sessionsReport.length > 0);
+  assert.ok(translations.ar.rep.closedStatus.length > 0);
+  assert.ok(translations.fr.rep.closedStatus.length > 0);
+});
+
+test('OmniPOS importDatabaseFromBuffer & POST /api/backups/import validate SQLite backups, enforce RBAC, and restore data cleanly', async (t) => {
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { DatabaseSync } = await import('node:sqlite');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createAuthToken } = await import('../server/security.ts');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-import-backup-'));
+  const sourceDbPath = path.join(tmpDir, 'source.db');
+  const sourceBackupDir = path.join(tmpDir, 'source-backups');
+  const targetDbPath = path.join(tmpDir, 'target.db');
+  const targetBackupDir = path.join(tmpDir, 'target-backups');
+
+  // 1) Create a realistic source backup containing products and settings
+  const sourceDb = createDatabase(sourceDbPath);
+  const sourceAdmin = svc.bootstrapAdmin(sourceDb, {
+    username: 'admin',
+    full_name: 'Old Install Admin',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  svc.updateSettings(sourceDb, sourceAdmin, { store_name: 'Magasin Restaure' });
+  svc.createProduct(sourceDb, sourceAdmin, {
+    name_fr: 'Couscous 1kg',
+    name_ar: 'كسكس 1 كغ',
+    unit_barcode: '613999111',
+    purchase_price_cents: 12000,
+    unit_selling_price_cents: 15000,
+    initial_stock_qty: 30,
+  });
+  const sourceBackup = svc.createDatabaseBackup(sourceDb, sourceBackupDir, sourceAdmin, 'manual') as {
+    file_path: string;
+  };
+  const backupBytes = fs.readFileSync(sourceBackup.file_path);
+  sourceDb.close();
+
+  // 2) Boot a fresh "new installation" target DB + HTTP API
+  const ctx = {
+    db: createDatabase(targetDbPath),
+    dbPath: targetDbPath,
+    backupDir: targetBackupDir,
+    cache: new PosCache(),
+  };
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter(ctx));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await ctx.cache.close();
+    try {
+      ctx.db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const targetAdmin = svc.bootstrapAdmin(ctx.db, {
+    username: 'admin',
+    full_name: 'Fresh Admin',
+    password: 'FreshPassword123',
+    seed_catalog: false,
+  });
+  const cashier = svc.createUser(ctx.db, targetAdmin, {
+    username: 'cashier_imp',
+    full_name: 'Cashier',
+    password: 'CashierPassword123',
+    role: 'cashier',
+  });
+  const adminToken = createAuthToken(targetAdmin);
+  const cashierToken = createAuthToken(cashier);
+
+  // Cashier without backup.manage is rejected (403)
+  const forbiddenRes = await fetch(`http://127.0.0.1:${port}/api/backups/import`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cashierToken}`,
+      'Content-Type': 'application/octet-stream',
+      'X-Backup-Filename': 'backup.db',
+    },
+    body: backupBytes,
+  });
+  assert.equal(forbiddenRes.status, 403);
+
+  // Non-SQLite file is rejected (400)
+  const invalidHeaderRes = await fetch(`http://127.0.0.1:${port}/api/backups/import`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${adminToken}`,
+      'Content-Type': 'application/octet-stream',
+      'X-Backup-Filename': 'fake.db',
+    },
+    body: Buffer.from('NOT A SQLITE FILE AT ALL '.repeat(10)),
+  });
+  assert.equal(invalidHeaderRes.status, 400);
+
+  // Random SQLite DB missing OmniPOS schema is rejected (400)
+  const alienPath = path.join(tmpDir, 'alien.db');
+  const alienDb = new DatabaseSync(alienPath);
+  alienDb.exec("CREATE TABLE foo (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO foo VALUES (1, 'x');");
+  alienDb.close();
+  const alienRes = await fetch(`http://127.0.0.1:${port}/api/backups/import`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${adminToken}`,
+      'Content-Type': 'application/octet-stream',
+      'X-Backup-Filename': 'alien.db',
+    },
+    body: fs.readFileSync(alienPath),
+  });
+  assert.equal(alienRes.status, 400);
+
+  // Warm cache on empty fresh DB before import
+  const beforeProducts = await ctx.cache.getProducts(false, () => svc.listProducts(ctx.db, true));
+  assert.equal(beforeProducts.length, 0);
+
+  // Valid OmniPOS .db import succeeds, invalidates cache, and restores products + settings
+  const importRes = await fetch(`http://127.0.0.1:${port}/api/backups/import`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${adminToken}`,
+      'Content-Type': 'application/octet-stream',
+      'X-Backup-Filename': encodeURIComponent('my_old_backup.db'),
+    },
+    body: backupBytes,
+  });
+  assert.equal(importRes.status, 200);
+  const importJson = (await importRes.json()) as { restored: boolean; filename: string };
+  assert.equal(importJson.restored, true);
+  assert.ok(importJson.filename.endsWith('.db'));
+
+  const restoredProducts = await ctx.cache.getProducts(false, () => svc.listProducts(ctx.db, true));
+  assert.equal(restoredProducts.length, 1);
+  assert.equal(restoredProducts[0].name_fr, 'Couscous 1kg');
+  assert.equal(svc.getSettings(ctx.db).store_name, 'Magasin Restaure');
+  assert.ok(svc.listBackups(ctx.db).length >= 1);
+
+  assert.ok(translations.ar.set.importBackup.length > 0);
+  assert.ok(translations.fr.set.importBackup.length > 0);
+});
+
+
 
 

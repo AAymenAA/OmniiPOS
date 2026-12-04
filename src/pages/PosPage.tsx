@@ -830,7 +830,17 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
         }
         return;
       }
-      if (showQueueModal) return;
+      if (e.key === '+') {
+        const activeEl = document.activeElement;
+        const isBarcodeFocused = activeEl === searchInputRef.current || keypadTargetRef.current.type === 'barcode';
+        if (isBarcodeFocused && cart.length > 0) {
+          e.preventDefault();
+          const targetLine = selectedCartLine || cart[cart.length - 1];
+          setKeypadTarget({ type: 'qty', key: targetLine.key });
+          focusQtyInput(targetLine.key, true);
+          return;
+        }
+      }
 
       if (e.key === 'F1') {
         e.preventDefault();
@@ -901,6 +911,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     autoPrintReceipt,
+    cart,
     cart.length,
     cartTotalCents,
     completedSale,
@@ -910,6 +921,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     handleBarcodeLookup,
     handleClearCart,
     handleHoldInvoice,
+    selectedCartLine,
     showQueueModal,
     submittingSale,
   ]);

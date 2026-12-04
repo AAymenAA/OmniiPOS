@@ -256,7 +256,7 @@ export const ExpensesPage: React.FC = () => {
                   {t.exp.amount}
                 </label>
                 <NumericKeypadInput
-                  allowDecimal={false}
+                  allowDecimal={true}
                   required
                   value={form.amount}
                   onChangeValue={(val) => setForm({ ...form, amount: val })}

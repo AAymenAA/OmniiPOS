@@ -18,7 +18,6 @@ export const CashRegisterPage: React.FC = () => {
 
   const [history, setHistory] = useState<CashSession[]>([]);
   const [openingCash, setOpeningCash] = useState('');
-  const [openingFloat, setOpeningFloat] = useState('');
   const [openNotes, setOpenNotes] = useState('');
 
   const [actualCash, setActualCash] = useState('');
@@ -54,25 +53,16 @@ export const CashRegisterPage: React.FC = () => {
       notify('error', cashErr);
       return;
     }
-    const floatErr = validateNumericInput(openingFloat, t.cash.openingFloat, t, {
-      required: false,
-      min: 0,
-    });
-    if (floatErr) {
-      notify('error', floatErr);
-      return;
-    }
     try {
       await apiRequest('/cash-sessions/open', {
         method: 'POST',
         body: JSON.stringify({
           opening_cash_cents: inputToCents(openingCash),
-          opening_float_cents: inputToCents(openingFloat),
+          opening_float_cents: 0,
           notes: openNotes,
         }),
       });
       setOpeningCash('');
-      setOpeningFloat('');
       setOpenNotes('');
       notify('success', t.dash.sessionOpen);
       await loadData();
@@ -127,32 +117,18 @@ export const CashRegisterPage: React.FC = () => {
             <span>{t.cash.openTitle}</span>
           </h2>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                {t.cash.openingCash}
-              </label>
-              <NumericKeypadInput
-                allowDecimal={false}
-                required
-                value={openingCash}
-                onChangeValue={setOpeningCash}
-                placeholder={t.placeholders.openingCash}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                {t.cash.openingFloat}
-              </label>
-              <NumericKeypadInput
-                allowDecimal={false}
-                value={openingFloat}
-                onChangeValue={setOpeningFloat}
-                placeholder={t.placeholders.openingFloat}
-                className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
-              />
-            </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              {t.cash.openingCash}
+            </label>
+            <NumericKeypadInput
+              allowDecimal={true}
+              required
+              value={openingCash}
+              onChangeValue={setOpeningCash}
+              placeholder={t.placeholders.openingCash}
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
+            />
           </div>
 
           <div>
@@ -191,13 +167,11 @@ export const CashRegisterPage: React.FC = () => {
               <div className="py-2.5 flex justify-between">
                 <span className="text-slate-600">{t.cash.openingCash}</span>
                 <span className="font-mono font-medium tabular-nums">
-                  {formatDZD(activeCashSession.opening_cash_cents, lang, currency)}
-                </span>
-              </div>
-              <div className="py-2.5 flex justify-between">
-                <span className="text-slate-600">{t.cash.openingFloat}</span>
-                <span className="font-mono font-medium tabular-nums">
-                  {formatDZD(activeCashSession.opening_float_cents, lang, currency)}
+                  {formatDZD(
+                    activeCashSession.opening_cash_cents + activeCashSession.opening_float_cents,
+                    lang,
+                    currency
+                  )}
                 </span>
               </div>
               <div className="py-2.5 flex justify-between">
@@ -249,7 +223,7 @@ export const CashRegisterPage: React.FC = () => {
                 {t.cash.actualCash}
               </label>
               <NumericKeypadInput
-                allowDecimal={false}
+                allowDecimal={true}
                 required
                 value={actualCash}
                 onChangeValue={setActualCash}

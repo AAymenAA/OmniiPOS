@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { FileSpreadsheet } from 'lucide-react';
+import { Eye, FileSpreadsheet, X } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
-import type { CashSession, Category, ExpenseCategory, Supplier } from '../types/omnipos';
+import type { CashSessionReport, Category, ExpenseCategory, Supplier } from '../types/omnipos';
 import { formatDateTime, formatDZD, formatQty, todayDateInput } from '../utils/format';
 
 interface ReportsPayload {
@@ -78,7 +78,7 @@ interface ReportsPayload {
     phone: string | null;
     current_balance_cents: number;
   }>;
-  cashSessions: CashSession[];
+  cashSessions: CashSessionReport[];
   expensesReport: Array<{
     id: number;
     category: ExpenseCategory;
@@ -94,12 +94,26 @@ interface ReportsPayload {
   }>;
 }
 
+const formatSessionDuration = (openedAt: string, closedAt: string | null): string => {
+  const startMs = Date.parse(openedAt.includes('T') ? openedAt : `${openedAt.replace(' ', 'T')}Z`);
+  const endMs = closedAt
+    ? Date.parse(closedAt.includes('T') ? closedAt : `${closedAt.replace(' ', 'T')}Z`)
+    : Date.now();
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) return '—';
+  const totalMinutes = Math.floor((endMs - startMs) / 60000);
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  return `${hours}h ${String(mins).padStart(2, '0')}m`;
+};
+
 export const ReportsPage: React.FC = () => {
   const { lang, t, settings, hasPerm, notify } = useApp();
   const currency = settings?.currency || 'DZD';
   const canExport = hasPerm('reports.export');
 
-  const [tab, setTab] = useState<'sales' | 'profit' | 'inventory' | 'purchases' | 'expenses' | 'cash'>('sales');
+  const [tab, setTab] = useState<
+    'sales' | 'profit' | 'inventory' | 'purchases' | 'expenses' | 'cash' | 'sessions'
+  >('sales');
   const [startDate, setStartDate] = useState(`${todayDateInput().slice(0, 7)}-01`);
   const [endDate, setEndDate] = useState(todayDateInput());
   const [categoryId, setCategoryId] = useState('');
@@ -108,6 +122,7 @@ export const ReportsPage: React.FC = () => {
   const [categories, setCategories] = useState<Category[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [data, setData] = useState<ReportsPayload | null>(null);
+  const [selectedSession, setSelectedSession] = useState<CashSessionReport | null>(null);
 
   const loadReports = useCallback(async () => {
     try {
@@ -209,9 +224,22 @@ export const ReportsPage: React.FC = () => {
       wb,
       XLSX.utils.json_to_sheet(
         data.cashSessions.map((c) => ({
+          Session_ID: c.id,
+          Status: c.status,
+          Cashier: c.user_name_snapshot,
           Opened: c.opened_at,
           Closed: c.closed_at || 'OPEN',
-          Cashier: c.user_name_snapshot,
+          Sales_Count: c.sales_count,
+          Returns_Count: c.returns_count,
+          Expenses_Count: c.expenses_count,
+          Total_Sales_DZD: c.cash_sales_cents / 100,
+          Returns_DZD: c.cash_returns_cents / 100,
+          Net_Sales_DZD: c.net_sales_cents / 100,
+          COGS_DZD: c.cogs_cents / 100,
+          Gross_Profit_DZD: c.gross_profit_cents / 100,
+          Expenses_DZD: c.cash_expenses_cents / 100,
+          Supplier_Payments_DZD: c.supplier_payments_cents / 100,
+          Opening_DZD: (c.opening_cash_cents + c.opening_float_cents) / 100,
           Expected_DZD: c.expected_cash_cents / 100,
           Actual_DZD: c.actual_cash_cents !== null ? c.actual_cash_cents / 100 : '',
           Diff_DZD: c.difference_cents !== null ? c.difference_cents / 100 : '',
@@ -290,6 +318,7 @@ export const ReportsPage: React.FC = () => {
             ['purchases', t.rep.purchaseReport],
             ['expenses', t.rep.expensesReport],
             ['cash', t.rep.cashReport],
+            ['sessions', t.rep.sessionsReport],
           ] as const
         ).map(([key, label]) => (
           <button
@@ -786,7 +815,387 @@ export const ReportsPage: React.FC = () => {
           </table>
         </div>
       )}
+      {data && tab === 'sessions' && (() => {
+        const sessions = data.cashSessions || [];
+        const openCount = sessions.filter((s) => s.status === 'open').length;
+        const closedCount = sessions.length - openCount;
+        const totalSalesCents = sessions.reduce((sum, s) => sum + s.cash_sales_cents, 0);
+        const totalInvoices = sessions.reduce((sum, s) => sum + s.sales_count, 0);
+        const totalReturnsCount = sessions.reduce((sum, s) => sum + s.returns_count, 0);
+        const totalNetSalesCents = sessions.reduce((sum, s) => sum + s.net_sales_cents, 0);
+        const totalProfitCents = sessions.reduce((sum, s) => sum + s.gross_profit_cents, 0);
+
+        return (
+          <div className="space-y-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <div className="text-xs text-slate-500">{t.rep.sessionsCount}</div>
+                <div className="mt-1 font-mono text-xl font-bold text-slate-900 tabular-nums">
+                  {sessions.length}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
+                  {openCount} {t.dash.sessionOpen} · {closedCount} {t.rep.closedStatus}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <div className="text-xs text-slate-500">{t.dash.totalSales}</div>
+                <div className="mt-1 font-mono text-xl font-bold text-slate-900 tabular-nums">
+                  {formatDZD(totalSalesCents, lang, currency)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
+                  {totalInvoices} {t.rep.invoicesCount}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <div className="text-xs text-slate-500">{t.dash.netSales}</div>
+                <div className="mt-1 font-mono text-xl font-bold text-emerald-700 tabular-nums">
+                  {formatDZD(totalNetSalesCents, lang, currency)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
+                  {totalReturnsCount} {t.rep.returnsCount}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <div className="text-xs text-slate-500">{t.dash.grossProfit}</div>
+                <div
+                  className={`mt-1 font-mono text-xl font-bold tabular-nums ${
+                    totalProfitCents >= 0 ? 'text-emerald-700' : 'text-red-600'
+                  }`}
+                >
+                  {formatDZD(totalProfitCents, lang, currency)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500">
+                  {t.dash.netSales} - {t.rep.cogs}
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-white overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="px-3 py-3 text-start">{t.rep.sessionNumber}</th>
+                    <th className="px-3 py-3 text-start">{t.rep.sessionStatus}</th>
+                    <th className="px-3 py-3 text-start">{t.receipt.cashier}</th>
+                    <th className="px-3 py-3 text-start">{t.cash.openedAt}</th>
+                    <th className="px-3 py-3 text-start">{t.cash.closedAt}</th>
+                    <th className="px-3 py-3 text-end">{t.rep.invoicesCount}</th>
+                    <th className="px-3 py-3 text-end">{t.dash.totalSales}</th>
+                    <th className="px-3 py-3 text-end">{t.dash.netSales}</th>
+                    <th className="px-3 py-3 text-end">{t.dash.grossProfit}</th>
+                    <th className="px-3 py-3 text-end">{t.cash.expectedCash}</th>
+                    <th className="px-3 py-3 text-end">{t.cash.actualCash}</th>
+                    <th className="px-3 py-3 text-end">{t.cash.difference}</th>
+                    <th className="px-3 py-3 text-center" />
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {sessions.map((s) => (
+                    <tr
+                      key={s.id}
+                      onClick={() => setSelectedSession(s)}
+                      className="hover:bg-slate-50 cursor-pointer transition-colors"
+                    >
+                      <td className="px-3 py-2.5 font-mono font-semibold text-slate-900">#{s.id}</td>
+                      <td className="px-3 py-2.5">
+                        <span
+                          className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                            s.status === 'open'
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                              : 'bg-slate-100 text-slate-700 border border-slate-200'
+                          }`}
+                        >
+                          {s.status === 'open' ? t.dash.sessionOpen : t.rep.closedStatus}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2.5 font-medium text-slate-800">{s.user_name_snapshot}</td>
+                      <td className="px-3 py-2.5 font-mono tabular-nums text-slate-600">
+                        {formatDateTime(s.opened_at, lang)}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono tabular-nums text-slate-600">
+                        {s.closed_at ? (
+                          formatDateTime(s.closed_at, lang)
+                        ) : (
+                          <span className="font-sans text-emerald-700 font-medium">{t.rep.stillOpen}</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-end font-mono tabular-nums">
+                        {s.sales_count}
+                        {s.returns_count > 0 && (
+                          <span className="ms-1 text-[11px] text-red-600">(-{s.returns_count})</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-end font-mono font-semibold text-slate-900 tabular-nums">
+                        {formatDZD(s.cash_sales_cents, lang, currency)}
+                      </td>
+                      <td className="px-3 py-2.5 text-end font-mono font-semibold text-emerald-700 tabular-nums">
+                        {formatDZD(s.net_sales_cents, lang, currency)}
+                      </td>
+                      <td
+                        className={`px-3 py-2.5 text-end font-mono font-semibold tabular-nums ${
+                          s.gross_profit_cents >= 0 ? 'text-emerald-700' : 'text-red-600'
+                        }`}
+                      >
+                        {formatDZD(s.gross_profit_cents, lang, currency)}
+                      </td>
+                      <td className="px-3 py-2.5 text-end font-mono font-semibold tabular-nums">
+                        {formatDZD(s.expected_cash_cents, lang, currency)}
+                      </td>
+                      <td className="px-3 py-2.5 text-end font-mono tabular-nums">
+                        {s.actual_cash_cents !== null
+                          ? formatDZD(s.actual_cash_cents, lang, currency)
+                          : '—'}
+                      </td>
+                      <td
+                        className={`px-3 py-2.5 text-end font-mono font-bold tabular-nums ${
+                          s.difference_cents === null
+                            ? 'text-slate-400'
+                            : s.difference_cents === 0
+                              ? 'text-emerald-700'
+                              : s.difference_cents > 0
+                                ? 'text-blue-700'
+                                : 'text-red-600'
+                        }`}
+                      >
+                        {s.difference_cents !== null
+                          ? formatDZD(s.difference_cents, lang, currency)
+                          : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-center">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedSession(s);
+                          }}
+                          title={t.rep.sessionDetails}
+                          className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                        >
+                          <Eye className="h-4 w-4" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {sessions.length === 0 && (
+                    <tr>
+                      <td colSpan={13} className="py-10 text-center text-slate-400">
+                        {t.noData}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
       </div>
+
+      {/* Session Details Modal */}
+      {selectedSession && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          onClick={() => setSelectedSession(null)}
+        >
+          <div
+            className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+              <div className="flex items-center gap-2.5">
+                <h3 className="text-base font-bold text-slate-900">
+                  {t.rep.sessionDetails} #{selectedSession.id}
+                </h3>
+                <span
+                  className={`inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium ${
+                    selectedSession.status === 'open'
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : 'bg-slate-100 text-slate-700 border border-slate-200'
+                  }`}
+                >
+                  {selectedSession.status === 'open' ? t.dash.sessionOpen : t.rep.closedStatus}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedSession(null)}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5 max-h-[80vh] overflow-y-auto text-xs">
+              {/* Session Timing & Operator */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 rounded-xl bg-slate-50 border border-slate-200 p-3.5">
+                <div>
+                  <div className="text-slate-500">{t.receipt.cashier}</div>
+                  <div className="mt-0.5 font-semibold text-slate-900">{selectedSession.user_name_snapshot}</div>
+                </div>
+                <div>
+                  <div className="text-slate-500">{t.cash.openedAt}</div>
+                  <div className="mt-0.5 font-mono text-slate-800 tabular-nums">
+                    {formatDateTime(selectedSession.opened_at, lang)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">{t.cash.closedAt}</div>
+                  <div className="mt-0.5 font-mono text-slate-800 tabular-nums">
+                    {selectedSession.closed_at
+                      ? formatDateTime(selectedSession.closed_at, lang)
+                      : t.rep.stillOpen}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">{t.rep.duration}</div>
+                  <div className="mt-0.5 font-mono font-semibold text-slate-900 tabular-nums">
+                    {formatSessionDuration(selectedSession.opened_at, selectedSession.closed_at)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* Performance */}
+                <div className="rounded-xl border border-slate-200 overflow-hidden">
+                  <div className="bg-slate-50 border-b border-slate-200 px-4 py-2.5 font-semibold text-slate-900">
+                    {t.rep.sessionPerformance}
+                  </div>
+                  <div className="divide-y divide-slate-100 px-4">
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.rep.invoicesCount}</span>
+                      <span className="font-mono font-semibold tabular-nums">{selectedSession.sales_count}</span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.rep.returnsCount}</span>
+                      <span className="font-mono font-semibold tabular-nums">{selectedSession.returns_count}</span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.rep.expensesCountLabel}</span>
+                      <span className="font-mono font-semibold tabular-nums">{selectedSession.expenses_count}</span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.dash.totalSales}</span>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                        {formatDZD(selectedSession.cash_sales_cents, lang, currency)}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.dash.totalReturns}</span>
+                      <span className="font-mono font-semibold text-red-600 tabular-nums">
+                        {formatDZD(selectedSession.cash_returns_cents, lang, currency)}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.dash.netSales}</span>
+                      <span className="font-mono font-bold text-emerald-700 tabular-nums">
+                        {formatDZD(selectedSession.net_sales_cents, lang, currency)}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.rep.cogs}</span>
+                      <span className="font-mono tabular-nums">
+                        {formatDZD(selectedSession.cogs_cents, lang, currency)}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="font-semibold text-slate-900">{t.dash.grossProfit}</span>
+                      <span
+                        className={`font-mono font-bold tabular-nums ${
+                          selectedSession.gross_profit_cents >= 0 ? 'text-emerald-700' : 'text-red-600'
+                        }`}
+                      >
+                        {formatDZD(selectedSession.gross_profit_cents, lang, currency)}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Cash Reconciliation */}
+                <div className="rounded-xl border border-slate-200 overflow-hidden">
+                  <div className="bg-slate-50 border-b border-slate-200 px-4 py-2.5 font-semibold text-slate-900">
+                    {t.rep.cashReconciliation}
+                  </div>
+                  <div className="divide-y divide-slate-100 px-4">
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.cash.openingCash}</span>
+                      <span className="font-mono tabular-nums">
+                        {formatDZD(
+                          selectedSession.opening_cash_cents + selectedSession.opening_float_cents,
+                          lang,
+                          currency
+                        )}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.cash.cashSales}</span>
+                      <span className="font-mono text-emerald-700 tabular-nums">
+                        {formatDZD(selectedSession.cash_sales_cents, lang, currency)}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.cash.cashReturns}</span>
+                      <span className="font-mono text-red-600 tabular-nums">
+                        {formatDZD(selectedSession.cash_returns_cents, lang, currency)}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.cash.cashExpenses}</span>
+                      <span className="font-mono text-red-600 tabular-nums">
+                        {formatDZD(selectedSession.cash_expenses_cents, lang, currency)}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.cash.supplierPayments}</span>
+                      <span className="font-mono text-red-600 tabular-nums">
+                        {formatDZD(selectedSession.supplier_payments_cents, lang, currency)}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="font-semibold text-slate-900">{t.cash.expectedCash}</span>
+                      <span className="font-mono font-bold tabular-nums">
+                        {formatDZD(selectedSession.expected_cash_cents, lang, currency)}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="text-slate-600">{t.cash.actualCash}</span>
+                      <span className="font-mono font-semibold tabular-nums">
+                        {selectedSession.actual_cash_cents !== null
+                          ? formatDZD(selectedSession.actual_cash_cents, lang, currency)
+                          : '—'}
+                      </span>
+                    </div>
+                    <div className="py-2 flex justify-between">
+                      <span className="font-semibold text-slate-900">{t.cash.difference}</span>
+                      <span
+                        className={`font-mono font-bold tabular-nums ${
+                          selectedSession.difference_cents === null
+                            ? 'text-slate-400'
+                            : selectedSession.difference_cents === 0
+                              ? 'text-emerald-700'
+                              : selectedSession.difference_cents > 0
+                                ? 'text-blue-700'
+                                : 'text-red-600'
+                        }`}
+                      >
+                        {selectedSession.difference_cents !== null
+                          ? formatDZD(selectedSession.difference_cents, lang, currency)
+                          : '—'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {selectedSession.notes && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+                  <div className="text-slate-500 font-medium">{t.notes}</div>
+                  <div className="mt-1 text-slate-800">{selectedSession.notes}</div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
