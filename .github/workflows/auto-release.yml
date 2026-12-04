@@ -23,28 +23,32 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Install dependencies
-        run: npm install
+        shell: bash
+        run: npm install --legacy-peer-deps
 
       - name: Stamp CI release version
+        shell: bash
         run: |
           node -e "const fs = require('fs'); const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')); const parts = String(pkg.version || '1.0.0').split('.'); pkg.version = [parts[0] || '1', parts[1] || '0', process.env.GITHUB_RUN_NUMBER].join('.'); fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');"
 
       - name: Run typecheck & tests
+        shell: bash
         run: |
           npm run lint
           npm test
 
       - name: Build frontend & server bundle
+        shell: bash
         run: |
           npm run build
           npm run build:server
 
       - name: Build Windows installer (.exe)
+        shell: bash
         run: |
-          npm install --no-save electron@^35.0.0 electron-builder@^25.1.8
+          npm install --no-save --legacy-peer-deps electron@^35.0.0 electron-builder@^25.1.8
           npx electron-builder --win nsis --publish never -c.directories.output=release
 
       - name: Read stamped version
