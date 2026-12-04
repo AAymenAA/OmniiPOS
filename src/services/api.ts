@@ -62,12 +62,23 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
 }
 
 export async function downloadProtectedFile(path: string, filename: string): Promise<void> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    'Accept-Language': currentLanguage,
+  };
   if (authTokenInMemory) {
     headers['Authorization'] = `Bearer ${authTokenInMemory}`;
   }
   const response = await fetch(`/api${path}`, { headers });
-  if (!response.ok) throw new Error('Download failed');
+  if (!response.ok) {
+    let message = 'Download failed';
+    try {
+      const data = await response.json();
+      if (data?.error) message = data.error;
+    } catch {
+      // ignore json parse failure
+    }
+    throw new Error(message);
+  }
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

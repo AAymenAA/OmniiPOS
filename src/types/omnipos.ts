@@ -319,6 +319,40 @@ export interface ApplicationSettings {
   purchase_prefix: string;
   auto_backup_enabled: string; // 'true' | 'false'
   auto_backup_interval_hours: string;
+  github_repo?: string;
+  github_branch?: string;
+  github_installed_sha?: string;
+  github_last_checked_at?: string;
+}
+
+export interface UpdateCheckResult {
+  repo: string;
+  branch: string;
+  currentVersion: string;
+  installedSha: string | null;
+  updateAvailable: boolean;
+  reason: 'new_release' | 'new_commit' | 'up_to_date';
+  checkedAt: string;
+  release: {
+    tagName: string;
+    version: string;
+    name: string;
+    body: string;
+    publishedAt: string | null;
+    assetName: string | null;
+    assetSize: number | null;
+    htmlUrl: string;
+  } | null;
+  latestCommit: {
+    sha: string;
+    shortSha: string;
+    message: string;
+    authorName: string;
+    date: string | null;
+    htmlUrl: string;
+  } | null;
+  downloadFilename: string;
+  downloadSizeBytes: number | null;
 }
 
 export interface AuditLog {

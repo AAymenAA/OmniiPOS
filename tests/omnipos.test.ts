@@ -2340,6 +2340,221 @@ test('OmniPOS importDatabaseFromBuffer & POST /api/backups/import validate SQLit
   assert.ok(translations.fr.set.importBackup.length > 0);
 });
 
+test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, detects releases & commits, and proxies downloads safely', async (t) => {
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const {
+    compareSemver,
+    isAllowedGitHubDownloadUrl,
+    parseGitHubRepo,
+    validateGitHubBranch,
+  } = await import('../server/services/updateService.ts');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createAuthToken } = await import('../server/security.ts');
+
+  // 1) Validation & SSRF protection checks
+  assert.deepEqual(parseGitHubRepo('aymen/omnipos'), { owner: 'aymen', repo: 'omnipos', fullName: 'aymen/omnipos' });
+  assert.deepEqual(parseGitHubRepo('https://github.com/aymen/omnipos.git'), {
+    owner: 'aymen',
+    repo: 'omnipos',
+    fullName: 'aymen/omnipos',
+  });
+  assert.throws(() => parseGitHubRepo('https://evil.example.com/aymen/omnipos'));
+  assert.throws(() => parseGitHubRepo('../etc/passwd'));
+  assert.equal(validateGitHubBranch('main'), 'main');
+  assert.throws(() => validateGitHubBranch('main/../secret'));
+
+  assert.equal(compareSemver('1.0.1', '1.0.0'), 1);
+  assert.equal(compareSemver('v1.2.0', '1.1.9'), 1);
+  assert.equal(compareSemver('1.0.0', '1.0.0'), 0);
+  assert.equal(compareSemver('1.0.0', '1.0.1'), -1);
+
+  assert.equal(isAllowedGitHubDownloadUrl('https://api.github.com/repos/a/b/releases/latest'), true);
+  assert.equal(isAllowedGitHubDownloadUrl('https://objects.githubusercontent.com/github-production-release-asset/1'), true);
+  assert.equal(isAllowedGitHubDownloadUrl('http://api.github.com/repos/a/b'), false);
+  assert.equal(isAllowedGitHubDownloadUrl('http://127.0.0.1:8080/internal'), false);
+  assert.equal(isAllowedGitHubDownloadUrl('https://169.254.169.254/latest/meta-data'), false);
+
+  // 2) Mocked GitHub API + Express HTTP test
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-updates-'));
+  const dbPath = path.join(tmpDir, 'updates.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const db = createDatabase(dbPath);
+  const cache = new PosCache();
+
+  let scenario: 'release_newer' | 'up_to_date_commit' | 'newer_commit' = 'up_to_date_commit';
+
+  const mockFetch: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+    if (url.endsWith('/releases/latest')) {
+      if (scenario === 'release_newer') {
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.2.0',
+            name: 'OmniPOS v1.2.0',
+            body: 'Ajout mise à jour auto',
+            published_at: '2026-12-04T12:00:00Z',
+            html_url: 'https://github.com/aymen/omnipos/releases/tag/v1.2.0',
+            assets: [
+              {
+                name: 'OmniPOS-Setup-1.2.0.exe',
+                size: 16,
+                browser_download_url: 'https://objects.githubusercontent.com/assets/OmniPOS-Setup-1.2.0.exe',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+    }
+
+    if (url.includes('/commits/')) {
+      const sha = scenario === 'newer_commit' ? 'bbbbbbb2222222' : 'aaaaaaa1111111';
+      return new Response(
+        JSON.stringify({
+          sha,
+          html_url: `https://github.com/aymen/omnipos/commit/${sha}`,
+          commit: {
+            message: scenario === 'newer_commit' ? 'Fix POS thermal alignment' : 'Initial baseline',
+            author: { name: 'Aymen', date: '2026-12-04T13:00:00Z' },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.startsWith('https://objects.githubusercontent.com/assets/OmniPOS-Setup-1.2.0.exe')) {
+      return new Response(Buffer.from('MOCK_EXE_BINARY_'), {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      });
+    }
+
+    if (url.includes('/zipball/')) {
+      return new Response(Buffer.from('MOCK_ZIP_ARCHIVE'), {
+        status: 200,
+        headers: { 'Content-Type': 'application/zip' },
+      });
+    }
+
+    return new Response('Not Found', { status: 404 });
+  };
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache, fetchImpl: mockFetch }));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await cache.close();
+    try {
+      db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const admin = svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin Updates',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  const cashier = svc.createUser(db, admin, {
+    username: 'cashier_upd',
+    full_name: 'Cashier',
+    password: 'CashierPassword123',
+    role: 'cashier',
+  });
+  const adminToken = createAuthToken(admin);
+  const cashierToken = createAuthToken(cashier);
+
+  // Cashier forbidden (403)
+  const forbiddenCheck = await fetch(`http://127.0.0.1:${port}/api/updates/check`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${cashierToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo: 'aymen/omnipos' }),
+  });
+  assert.equal(forbiddenCheck.status, 403);
+
+  // First check initializes baseline commit SHA -> up_to_date
+  scenario = 'up_to_date_commit';
+  const check1Res = await fetch(`http://127.0.0.1:${port}/api/updates/check`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo: 'aymen/omnipos', branch: 'main' }),
+  });
+  assert.equal(check1Res.status, 200);
+  const check1 = (await check1Res.json()) as {
+    updateAvailable: boolean;
+    reason: string;
+    installedSha: string;
+  };
+  assert.equal(check1.updateAvailable, false);
+  assert.equal(check1.reason, 'up_to_date');
+  assert.equal(check1.installedSha, 'aaaaaaa1111111');
+
+  // New commit pushed to GitHub -> detected automatically!
+  scenario = 'newer_commit';
+  const check2Res = await fetch(`http://127.0.0.1:${port}/api/updates/check`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo: 'aymen/omnipos', branch: 'main' }),
+  });
+  assert.equal(check2Res.status, 200);
+  const check2 = (await check2Res.json()) as {
+    updateAvailable: boolean;
+    reason: string;
+    latestCommit: { shortSha: string; message: string };
+    downloadFilename: string;
+  };
+  assert.equal(check2.updateAvailable, true);
+  assert.equal(check2.reason, 'new_commit');
+  assert.equal(check2.latestCommit.shortSha, 'bbbbbbb');
+  assert.ok(check2.downloadFilename.endsWith('.zip'));
+
+  // New GitHub Release -> detected with .exe installer asset and streamed via /updates/download
+  scenario = 'release_newer';
+  const check3Res = await fetch(`http://127.0.0.1:${port}/api/updates/check`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo: 'aymen/omnipos', branch: 'main' }),
+  });
+  assert.equal(check3Res.status, 200);
+  const check3 = (await check3Res.json()) as {
+    updateAvailable: boolean;
+    reason: string;
+    downloadFilename: string;
+  };
+  assert.equal(check3.updateAvailable, true);
+  assert.equal(check3.reason, 'new_release');
+  assert.equal(check3.downloadFilename, 'OmniPOS-Setup-1.2.0.exe');
+
+  const dlRes = await fetch(
+    `http://127.0.0.1:${port}/api/updates/download?repo=aymen%2Fomnipos&branch=main`,
+    {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }
+  );
+  assert.equal(dlRes.status, 200);
+  assert.ok((dlRes.headers.get('content-disposition') || '').includes('OmniPOS-Setup-1.2.0.exe'));
+  const downloadedText = await dlRes.text();
+  assert.equal(downloadedText, 'MOCK_EXE_BINARY_');
+
+  assert.ok(translations.ar.set.checkUpdatesBtn.length > 0);
+  assert.ok(translations.fr.set.checkUpdatesBtn.length > 0);
+  assert.ok(translations.ar.set.downloadUpdateBtn.length > 0);
+  assert.ok(translations.fr.set.downloadUpdateBtn.length > 0);
+});
+
+
 
 
 

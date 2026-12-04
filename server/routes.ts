@@ -1,17 +1,20 @@
 import express from 'express';
 import fs from 'node:fs';
+import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { PermissionKey, User } from '../src/types/omnipos.ts';
 import { PosCache } from './cache/posCache.ts';
 import { createAuthToken, hasPermission, resolveSafeBackupPath, ROLE_PERMISSIONS, verifyAuthToken } from './security.ts';
 import * as svc from './services/posService.ts';
 import { AppError } from './services/posService.ts';
+import { checkGitHubUpdates, downloadGitHubUpdatePackage } from './services/updateService.ts';
 
 export interface DbContext {
   db: DatabaseSync;
   dbPath: string;
   backupDir: string;
   cache?: PosCache;
+  fetchImpl?: typeof fetch;
 }
 
 declare global {
@@ -668,6 +671,43 @@ export function createApiRouter(ctx: DbContext) {
     }
     res.download(safePath);
   });
+
+  // GitHub Updates
+  router.post(
+    '/updates/check',
+    requireAuth,
+    requirePermission('settings.manage'),
+    asyncHandler(async (req, res) => {
+      const { repo, branch } = (req.body || {}) as { repo?: string; branch?: string };
+      const result = await checkGitHubUpdates(ctx.db, req.currentUser!, {
+        repo: typeof repo === 'string' ? repo : undefined,
+        branch: typeof branch === 'string' ? branch : undefined,
+        fetchImpl: ctx.fetchImpl,
+      });
+      await cache.onSettingsUpdated(svc.getSettings(ctx.db));
+      res.json(result);
+    })
+  );
+
+  router.get(
+    '/updates/download',
+    requireAuth,
+    requirePermission('settings.manage'),
+    asyncHandler(async (req, res) => {
+      const repo = req.query.repo ? String(req.query.repo) : undefined;
+      const branch = req.query.branch ? String(req.query.branch) : undefined;
+      const pkg = await downloadGitHubUpdatePackage(ctx.db, req.currentUser!, {
+        repo,
+        branch,
+        fetchImpl: ctx.fetchImpl,
+      });
+      const safeName = path.basename(pkg.filename).replace(/[^a-zA-Z0-9._-]/g, '_') || 'omnipos-update.zip';
+      res.setHeader('Content-Type', pkg.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      res.setHeader('Content-Length', String(pkg.buffer.length));
+      res.send(pkg.buffer);
+    })
+  );
 
   // Centralized error handler
   router.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {

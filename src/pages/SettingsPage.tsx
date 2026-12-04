@@ -1,8 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Database, Download, RefreshCw, RotateCcw, Save, ShieldAlert, Trash2, Upload } from 'lucide-react';
+import {
+  ArrowDownToLine,
+  CheckCircle2,
+  Database,
+  Download,
+  GitBranch,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { apiRequest, downloadProtectedFile, uploadBackupFile } from '../services/api';
-import type { ApplicationSettings, BackupEntry } from '../types/omnipos';
+import type { ApplicationSettings, BackupEntry, UpdateCheckResult } from '../types/omnipos';
 import { formatDateTime } from '../utils/format';
 import { validateNumericInput, validateRequiredText } from '../utils/formValidation';
 
@@ -10,12 +22,16 @@ export const SettingsPage: React.FC = () => {
   const { lang, t, user, settings, refreshSettings, refreshActiveSession, hasPerm, notify, confirmAction } =
     useApp();
   const canManageBackup = hasPerm('backup.manage');
+  const canManageSettings = hasPerm('settings.manage');
   const isAdmin = user?.role === 'admin';
 
   const [form, setForm] = useState<ApplicationSettings | null>(settings);
   const [backups, setBackups] = useState<BackupEntry[]>([]);
   const [saving, setSaving] = useState(false);
   const [importingBackup, setImportingBackup] = useState(false);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [dataBusy, setDataBusy] = useState<'delete' | 'resetAll' | 'resetNegative' | null>(null);
   const backupFileRef = useRef<HTMLInputElement | null>(null);
 
@@ -128,6 +144,98 @@ export const SettingsPage: React.FC = () => {
         }
       },
     });
+  };
+
+  const handleCheckUpdates = async () => {
+    if (!form) return;
+    const repoErr = validateRequiredText(form.github_repo || '', t.set.githubRepo, t);
+    if (repoErr) {
+      notify('error', repoErr);
+      return;
+    }
+    setCheckingUpdates(true);
+    try {
+      const res = await apiRequest<UpdateCheckResult>('/updates/check', {
+        method: 'POST',
+        body: JSON.stringify({
+          repo: form.github_repo,
+          branch: form.github_branch || 'main',
+        }),
+      });
+      setUpdateResult(res);
+      setForm((prev) =>
+        prev
+          ? {
+              ...prev,
+              github_repo: res.repo,
+              github_branch: res.branch,
+              github_installed_sha: res.installedSha || prev.github_installed_sha || '',
+              github_last_checked_at: res.checkedAt,
+            }
+          : prev
+      );
+      if (res.updateAvailable) {
+        notify('info', t.set.updateAvailableTitle);
+      } else {
+        notify('success', t.set.upToDateTitle);
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Update check failed');
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    if (!updateResult) return;
+    setDownloadingUpdate(true);
+    try {
+      const qs = new URLSearchParams({
+        repo: updateResult.repo,
+        branch: updateResult.branch,
+      });
+      await downloadProtectedFile(`/updates/download?${qs.toString()}`, updateResult.downloadFilename);
+      notify('success', t.set.downloadSuccess);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Download failed');
+    } finally {
+      setDownloadingUpdate(false);
+    }
+  };
+
+  const handleMarkSynced = async () => {
+    if (!updateResult?.latestCommit?.sha) return;
+    try {
+      await apiRequest('/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          github_repo: updateResult.repo,
+          github_branch: updateResult.branch,
+          github_installed_sha: updateResult.latestCommit.sha,
+        }),
+      });
+      setForm((prev) =>
+        prev
+          ? {
+              ...prev,
+              github_installed_sha: updateResult.latestCommit!.sha,
+            }
+          : prev
+      );
+      setUpdateResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              installedSha: prev.latestCommit?.sha || prev.installedSha,
+              updateAvailable: prev.reason === 'new_release',
+              reason: prev.reason === 'new_release' ? 'new_release' : 'up_to_date',
+            }
+          : prev
+      );
+      notify('success', t.set.syncedSuccess);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to sync');
+    }
   };
 
   const handleDeleteAllProducts = () => {
@@ -487,6 +595,151 @@ export const SettingsPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* GitHub Updates Section */}
+      {canManageSettings && (
+        <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <GitBranch className="h-4 w-4 text-slate-700" />
+              <h2 className="text-sm font-semibold text-slate-900">{t.set.updatesSection}</h2>
+            </div>
+            <span className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs font-semibold text-slate-700">
+              {t.set.currentVersion}: v{updateResult?.currentVersion || '1.0.0'}
+            </span>
+          </div>
+
+          <div className="p-5 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+              <div className="sm:col-span-6">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t.set.githubRepo}
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={form.github_repo || ''}
+                  onChange={(e) => setForm({ ...form, github_repo: e.target.value })}
+                  placeholder={t.set.githubRepoPlaceholder}
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t.set.githubBranch}
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={form.github_branch || 'main'}
+                  onChange={(e) => setForm({ ...form, github_branch: e.target.value })}
+                  placeholder="main"
+                  className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <button
+                  type="button"
+                  disabled={checkingUpdates}
+                  onClick={handleCheckUpdates}
+                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${checkingUpdates ? 'animate-spin' : ''}`} />
+                  <span>{checkingUpdates ? t.set.checkingUpdates : t.set.checkUpdatesBtn}</span>
+                </button>
+              </div>
+            </div>
+
+            {updateResult && (
+              <div
+                className={`rounded-xl border p-4 space-y-3 ${
+                  updateResult.updateAvailable
+                    ? 'border-amber-300 bg-amber-50/70'
+                    : 'border-emerald-200 bg-emerald-50/60'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2
+                      className={`h-4 w-4 shrink-0 ${
+                        updateResult.updateAvailable ? 'text-amber-700' : 'text-emerald-700'
+                      }`}
+                    />
+                    <span
+                      className={`text-sm font-semibold ${
+                        updateResult.updateAvailable ? 'text-amber-950' : 'text-emerald-900'
+                      }`}
+                    >
+                      {updateResult.updateAvailable ? t.set.updateAvailableTitle : t.set.upToDateTitle}
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-500">
+                    {t.set.lastChecked}: {formatDateTime(updateResult.checkedAt, lang)}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                  {updateResult.release && (
+                    <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-1">
+                      <div className="text-slate-500 font-medium">{t.set.latestRelease}</div>
+                      <div className="font-mono font-bold text-slate-900">
+                        {updateResult.release.tagName}
+                        {updateResult.release.assetName ? ` · ${updateResult.release.assetName}` : ''}
+                      </div>
+                      {updateResult.release.body && (
+                        <p className="text-slate-600 line-clamp-3 whitespace-pre-line">
+                          {updateResult.release.body}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {updateResult.latestCommit && (
+                    <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-1">
+                      <div className="text-slate-500 font-medium">{t.set.latestCommit}</div>
+                      <div className="font-mono font-semibold text-slate-900">
+                        #{updateResult.latestCommit.shortSha} · {updateResult.latestCommit.authorName}
+                      </div>
+                      <p className="text-slate-700 truncate">{updateResult.latestCommit.message}</p>
+                    </div>
+                  )}
+                </div>
+
+                {updateResult.updateAvailable && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <p className="text-xs text-slate-700">{t.set.updateInstallHint}</p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {updateResult.reason === 'new_commit' && updateResult.latestCommit && (
+                        <button
+                          type="button"
+                          onClick={handleMarkSynced}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        >
+                          <span>{t.set.markSyncedBtn}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={downloadingUpdate}
+                        onClick={handleDownloadUpdate}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                      >
+                        <ArrowDownToLine className="h-3.5 w-3.5" />
+                        <span>
+                          {downloadingUpdate
+                            ? t.set.downloadingUpdate
+                            : `${t.set.downloadUpdateBtn} (${updateResult.downloadFilename})`}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Admin-Only Data Management Section */}
       {isAdmin && (
         <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">

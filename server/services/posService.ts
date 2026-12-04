@@ -115,6 +115,10 @@ export function updateSettings(
     'purchase_prefix',
     'auto_backup_enabled',
     'auto_backup_interval_hours',
+    'github_repo',
+    'github_branch',
+    'github_installed_sha',
+    'github_last_checked_at',
   ]);
 
   runTransaction(db, () => {

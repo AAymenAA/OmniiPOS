@@ -21,6 +21,10 @@ export const DEFAULT_SETTINGS: ApplicationSettings = {
   purchase_prefix: 'ACH',
   auto_backup_enabled: 'true',
   auto_backup_interval_hours: '24',
+  github_repo: 'AAymenAA/OmniiPOS',
+  github_branch: 'main',
+  github_installed_sha: '',
+  github_last_checked_at: '',
 };
 
 export function createDatabase(dbFilePath: string): DatabaseSync {
@@ -342,6 +346,9 @@ export function initializeSchema(db: DatabaseSync): void {
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
     insertSetting.run(k, String(v));
   }
+  db.prepare(
+    "UPDATE application_settings SET value = ? WHERE key = 'github_repo' AND TRIM(value) = ''"
+  ).run('AAymenAA/OmniiPOS');
 
   migrateProductForeignKeysNullable(db);
 }
