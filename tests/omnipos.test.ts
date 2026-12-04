@@ -2253,7 +2253,7 @@ test('OmniPOS importDatabaseFromBuffer & POST /api/backups/import validate SQLit
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   const targetAdmin = svc.bootstrapAdmin(ctx.db, {
@@ -2445,7 +2445,7 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
 
   const app = express();
   app.use(express.json());
-  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache, fetchImpl: mockFetch }));
+  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache, fetchImpl: mockFetch, localCommitSha: null }));
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;
@@ -2458,7 +2458,7 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   const admin = svc.bootstrapAdmin(db, {

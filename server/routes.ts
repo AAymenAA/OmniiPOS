@@ -15,6 +15,7 @@ export interface DbContext {
   backupDir: string;
   cache?: PosCache;
   fetchImpl?: typeof fetch;
+  localCommitSha?: string | null;
 }
 
 declare global {
@@ -683,6 +684,7 @@ export function createApiRouter(ctx: DbContext) {
         repo: typeof repo === 'string' ? repo : undefined,
         branch: typeof branch === 'string' ? branch : undefined,
         fetchImpl: ctx.fetchImpl,
+        localCommitSha: ctx.localCommitSha,
       });
       await cache.onSettingsUpdated(svc.getSettings(ctx.db));
       res.json(result);
