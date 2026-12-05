@@ -151,9 +151,13 @@ export const AboutPage: React.FC = () => {
             </p>
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-slate-50 px-5 py-3.5 text-end">
-            <div className="text-base font-bold text-slate-900">{t.appName}</div>
-            <div className="text-xs text-slate-500 mt-0.5">{t.tagline}</div>
+          <div className="flex flex-col items-end gap-1.5 text-end">
+            <img
+              src="/assets/aistudio/OmniPOS_Dynamic_Shopping_Cart_Logo_f6fea460.png"
+              alt="OmniPOS"
+              className="h-20 sm:h-24 w-auto object-contain dark:drop-shadow-[0_0_8px_rgba(255,255,255,0.45)]"
+            />
+            <div className="text-xs text-slate-500">{t.tagline}</div>
           </div>
         </div>
 

@@ -189,12 +189,19 @@ async function createWindow() {
   await waitForServer(`${targetUrl}/api/health`);
   await clearElectronWebCache();
 
+  const candidateIcons = [
+    path.join(__dirname, '..', 'build', 'icon.png'),
+    path.join(bundle.distDir, 'pwa-512x512.png'),
+  ];
+  const windowIconPath = candidateIcons.find((p) => fs.existsSync(p));
+
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1100,
     minHeight: 700,
     title: 'OmniPOS',
+    ...(windowIconPath ? { icon: windowIconPath } : {}),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

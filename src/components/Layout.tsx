@@ -156,11 +156,19 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
             <Menu className="h-5 w-5" />
           </button>
           {isSidebarExpanded && (
-            <div className="min-w-0">
-              <div className="text-sm font-bold tracking-tight text-white truncate">
-                {settings?.store_name || t.appName}
-              </div>
-              <p className="text-[11px] text-slate-400 truncate">{t.tagline}</p>
+            <div className="min-w-0 flex items-center gap-2.5">
+              <img
+                src="/assets/aistudio/OmniPOS_Dynamic_Shopping_Cart_Logo_f6fea460.png"
+                alt="OmniPOS"
+                className="h-12 w-auto object-contain shrink-0 drop-shadow-[0_0_6px_rgba(255,255,255,0.55)]"
+              />
+              {settings?.store_name && settings.store_name.trim() && settings.store_name.trim() !== 'OmniPOS' && (
+                <div className="min-w-0">
+                  <div className="text-xs font-bold tracking-tight text-white truncate">
+                    {settings.store_name}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -298,7 +306,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
       <div className="flex-1 flex flex-col min-w-0 min-h-0 h-full">
         {/* Clean Top Bar */}
         {isPosPage ? (
-          <header className="no-print h-13 shrink-0 bg-white border-b border-[#D8E3F1] px-3 sm:px-4 flex items-center justify-between gap-3">
+          <header className="no-print min-h-14 py-1 shrink-0 bg-white border-b border-[#D8E3F1] px-3 sm:px-4 flex items-center justify-between gap-3">
             {/* Start Zone: Prominent Side-Menu Return + Cash Status + Live Connection */}
             <div className="flex items-center gap-2 min-w-0">
               <span className="hidden sm:block h-5 w-px bg-[#D8E3F1] shrink-0" />
@@ -481,17 +489,31 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
               </div>
 
               {/* OmniPOS Logo Badge */}
-              <div className="flex items-center gap-2 rounded-lg bg-[#102D55] px-2.5 py-1.5 text-white shrink-0">
-                <ShoppingCart className="h-4 w-4 text-white shrink-0" />
-                <span className="text-xs sm:text-sm font-extrabold tracking-tight whitespace-nowrap">
-                  {settings?.store_name || t.appName}
-                </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <img
+                  src="/assets/aistudio/OmniPOS_Dynamic_Shopping_Cart_Logo_f6fea460.png"
+                  alt="OmniPOS"
+                  className="h-11 sm:h-12 w-auto object-contain dark:drop-shadow-[0_0_6px_rgba(255,255,255,0.45)]"
+                />
+                {settings?.store_name && settings.store_name.trim() && settings.store_name.trim() !== 'OmniPOS' && (
+                  <>
+                    <span className="h-5 w-px bg-[#D8E3F1] shrink-0" />
+                    <span className="text-xs font-extrabold tracking-tight text-[#102D55] whitespace-nowrap">
+                      {settings.store_name}
+                    </span>
+                  </>
+                )}
               </div>
             </div>
           </header>
         ) : (
-          <header className="no-print h-14 shrink-0 bg-white border-b border-slate-200 px-6 flex items-center justify-between gap-8">
-            <div className="flex items-center gap-2.5 min-w-0">
+          <header className="no-print min-h-15 py-1 shrink-0 bg-white border-b border-slate-200 px-6 flex items-center justify-between gap-8">
+            <div className="flex items-center gap-3 min-w-0">
+              <img
+                src="/assets/aistudio/OmniPOS_Dynamic_Shopping_Cart_Logo_f6fea460.png"
+                alt="OmniPOS"
+                className="hidden sm:block h-11 w-auto object-contain shrink-0 dark:drop-shadow-[0_0_6px_rgba(255,255,255,0.45)]"
+              />
               <h1 className="text-base font-semibold text-slate-900 truncate">{currentTitle}</h1>
             </div>
 

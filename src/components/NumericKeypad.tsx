@@ -44,16 +44,23 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
   const digitBtnClass = `${btnHeight} rounded-lg border border-slate-200 bg-white font-mono font-semibold text-slate-900 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-[0.98] transition-all tabular-nums flex items-center justify-center select-none`;
 
   if (layout === 'posHorizontal') {
-    const hBtn =
-      'h-10 rounded-lg border font-mono flex items-center justify-center select-none transition-all duration-100 cursor-pointer';
+    const rowBtnHeight = fillHeight ? 'h-10 lg:h-full lg:min-h-[34px]' : 'h-10';
+    const hBtn = `${rowBtnHeight} rounded-lg border font-mono flex items-center justify-center select-none transition-all duration-100 cursor-pointer`;
     const hDigit = `${hBtn} border-[#C6D8ED] bg-white text-base font-black text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83] active:bg-[#D8E7FA] active:scale-[0.96] tabular-nums`;
     const hClear = `${hBtn} border-red-300 bg-red-50 px-3 text-sm font-black text-[#DC2626] hover:bg-red-100 hover:border-red-400 active:scale-[0.96]`;
     const hBackspace = `${hBtn} border-[#0B203D] bg-[#102D55] px-3 text-white hover:bg-[#174A83] active:scale-[0.96]`;
     const hValide = `${hBtn} font-sans border-[#006B47] bg-[#00875A] px-3.5 text-xs font-black tracking-wide text-white hover:bg-[#059669] active:scale-[0.96] whitespace-nowrap`;
 
     return (
-      <div className="space-y-1.5 select-none">
-        <div dir="ltr" className="grid grid-cols-5 sm:grid-cols-10 gap-1.5">
+      <div
+        className={`@container select-none ${
+          fillHeight ? 'space-y-1.5 lg:space-y-0 lg:h-full lg:grid lg:grid-rows-2 lg:gap-1.5' : 'space-y-1.5'
+        }`}
+      >
+        <div
+          dir="ltr"
+          className={`grid grid-cols-5 @[380px]:grid-cols-10 gap-1.5 ${fillHeight ? 'lg:h-full' : ''}`}
+        >
           {['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].map((digit) => (
             <button
               key={digit}
@@ -68,9 +75,13 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
           ))}
         </div>
 
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
-          {modeSwitcher && <div className="flex-1 min-w-[170px]">{modeSwitcher}</div>}
-          <div dir="ltr" className="flex items-center gap-1.5 shrink-0 ms-auto">
+        <div className={`flex flex-wrap @[430px]:flex-nowrap items-stretch gap-1.5 ${fillHeight ? 'lg:h-full' : ''}`}>
+          {modeSwitcher && (
+            <div className={`flex-1 min-w-[160px] ${fillHeight ? 'lg:h-full' : ''}`}>
+              {modeSwitcher}
+            </div>
+          )}
+          <div dir="ltr" className={`flex items-stretch gap-1.5 shrink-0 ms-auto ${fillHeight ? 'lg:h-full' : ''}`}>
             <button
               type="button"
               tabIndex={-1}

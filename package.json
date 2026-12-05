@@ -17,6 +17,7 @@
   "build": {
     "appId": "com.omniflare.omnipos",
     "productName": "OmniPOS",
+    "icon": "build/icon.ico",
     "directories": {
       "buildResources": "build"
     },
@@ -27,9 +28,11 @@
       "server/**/*",
       "src/types/**/*",
       "electron/**/*",
+      "build/icon.*",
       "package.json"
     ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
         "nsis"
       ]
@@ -38,6 +41,9 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "deleteAppDataOnUninstall": false,
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
       "include": "build/uninstaller.nsh"
     }
   },

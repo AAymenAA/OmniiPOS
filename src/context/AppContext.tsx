@@ -39,6 +39,8 @@ interface AppContextValue {
   availableUpdate: UpdateCheckResult | null;
   setAvailableUpdate: React.Dispatch<React.SetStateAction<UpdateCheckResult | null>>;
   checkForUpdates: (opts?: { repo?: string; branch?: string; silent?: boolean }) => Promise<UpdateCheckResult | null>;
+  loginUpdatePromptDismissed: boolean;
+  dismissLoginUpdatePrompt: () => void;
   needsSetup: boolean | null;
   authLoading: boolean;
   setSessionData: (data: {
@@ -73,6 +75,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [settings, setSettings] = useState<ApplicationSettings | null>(null);
   const [activeCashSession, setActiveCashSession] = useState<CashSession | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
+  const [loginUpdatePromptDismissed, setLoginUpdatePromptDismissed] = useState(false);
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -166,6 +169,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setPermissions(data.permissions);
       setSettings(data.settings);
       setNeedsSetup(false);
+      setLoginUpdatePromptDismissed(false);
       if (data.settings?.default_language === 'ar' || data.settings?.default_language === 'fr') {
         setLang(data.settings.default_language);
       }
@@ -174,12 +178,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [refreshActiveSession, setLang]
   );
 
+  const dismissLoginUpdatePrompt = useCallback(() => {
+    setLoginUpdatePromptDismissed(true);
+  }, []);
+
   const logout = useCallback(() => {
     setApiToken(null);
     setUser(null);
     setPermissions([]);
     setActiveCashSession(null);
     setAvailableUpdate(null);
+    setLoginUpdatePromptDismissed(false);
   }, []);
 
   const hasPerm = useCallback(
@@ -260,6 +269,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         availableUpdate,
         setAvailableUpdate,
         checkForUpdates,
+        loginUpdatePromptDismissed,
+        dismissLoginUpdatePrompt,
         needsSetup,
         authLoading,
         setSessionData,

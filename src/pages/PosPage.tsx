@@ -23,6 +23,7 @@ import {
   Plus,
   Printer,
   Receipt,
+  RotateCcw,
   Search,
   ShoppingCart,
   Star,
@@ -75,6 +76,23 @@ import {
   shouldRefocusBarcodeAfterLookupError,
   type PosKeypadTarget,
 } from '../utils/posFocus';
+import {
+  DEFAULT_POS_LAYOUT,
+  MAX_CATALOG_WIDTH_PERCENT,
+  MAX_KEYPAD_HEIGHT_PX,
+  MIN_CATALOG_WIDTH_PERCENT,
+  MIN_KEYPAD_HEIGHT_PX,
+  computeCatalogWidthPercentFromPointer,
+  computeKeypadHeightFromPointer,
+  getCatalogWidthClass,
+  getKeypadHeightClass,
+  getPosLayoutStorageKey,
+  isDefaultPosLayout,
+  loadPosLayoutPrefs,
+  savePosLayoutPrefs,
+  snapKeypadHeightPx,
+  type PosLayoutPrefs,
+} from '../utils/posLayout';
 
 type CartLine = PosCartLine;
 type SortMode = PosSortMode;
@@ -173,6 +191,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const queueStorageKey = useMemo(() => getHeldInvoicesStorageKey(user?.id), [user?.id]);
   const cartStorageKey = useMemo(() => getActiveCartStorageKey(user?.id), [user?.id]);
   const catalogPrefsStorageKey = useMemo(() => getPosCatalogPrefsStorageKey(user?.id), [user?.id]);
+  const layoutStorageKey = useMemo(() => getPosLayoutStorageKey(user?.id), [user?.id]);
 
   const [products, setProducts] = useState<Product[]>([]);
   const [productsLoaded, setProductsLoaded] = useState(false);
@@ -200,6 +219,10 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const [viewMode, setViewMode] = useState<'grid' | 'list'>(
     () => loadPosCatalogPrefs(getPosCatalogPrefsStorageKey(user?.id)).viewMode
   );
+  const [posLayout, setPosLayout] = useState<PosLayoutPrefs>(() =>
+    loadPosLayoutPrefs(getPosLayoutStorageKey(user?.id))
+  );
+  const [draggingAxis, setDraggingAxis] = useState<'columns' | 'keypad' | null>(null);
   const [catalogPage, setCatalogPage] = useState(1);
 
   const [keypadTarget, setKeypadTarget] = useState<PosKeypadTarget>({ type: 'barcode' });
@@ -209,11 +232,14 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const searchInputRef = useRef<HTMLInputElement>(null);
   const qtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const categoryDropdownRef = useRef<HTMLDivElement>(null);
+  const workspaceContainerRef = useRef<HTMLDivElement>(null);
+  const keypadContainerRef = useRef<HTMLDivElement>(null);
   const scanBufferRef = useRef<{ text: string; lastTs: number }>({ text: '', lastTs: 0 });
   const invoiceItemsRef = useRef<HTMLDivElement>(null);
   const previousCartRef = useRef<CartLine[]>(cart);
   const activeCartKeyRef = useRef<string>(cartStorageKey);
   const activeCatalogPrefsKeyRef = useRef<string>(catalogPrefsStorageKey);
+  const activeLayoutKeyRef = useRef<string>(layoutStorageKey);
   const invoiceScrollFrameRef = useRef<number | null>(null);
   const shouldScrollInvoiceRef = useRef(false);
   const didInitialFocusRef = useRef(false);
@@ -264,6 +290,59 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       viewMode,
     });
   }, [catalogPrefsStorageKey, selectedCategories, sortMode, viewMode]);
+
+  useEffect(() => {
+    if (activeLayoutKeyRef.current === layoutStorageKey) return;
+    activeLayoutKeyRef.current = layoutStorageKey;
+    setPosLayout(loadPosLayoutPrefs(layoutStorageKey));
+  }, [layoutStorageKey]);
+
+  useEffect(() => {
+    if (activeLayoutKeyRef.current !== layoutStorageKey) return;
+    savePosLayoutPrefs(layoutStorageKey, posLayout);
+  }, [layoutStorageKey, posLayout]);
+
+  useEffect(() => {
+    if (!draggingAxis) return;
+    const isRtl = lang === 'ar';
+
+    const handlePointerMove = (event: PointerEvent) => {
+      if (draggingAxis === 'columns') {
+        const container = workspaceContainerRef.current;
+        if (!container) return;
+        const nextWidth = computeCatalogWidthPercentFromPointer(
+          container.getBoundingClientRect(),
+          event.clientX,
+          isRtl
+        );
+        setPosLayout((prev) =>
+          prev.catalogWidthPercent === nextWidth
+            ? prev
+            : { ...prev, catalogWidthPercent: nextWidth }
+        );
+      } else {
+        const keypadBox = keypadContainerRef.current;
+        if (!keypadBox) return;
+        const nextHeight = snapKeypadHeightPx(
+          computeKeypadHeightFromPointer(keypadBox.getBoundingClientRect(), event.clientY)
+        );
+        setPosLayout((prev) =>
+          prev.keypadHeightPx === nextHeight ? prev : { ...prev, keypadHeightPx: nextHeight }
+        );
+      }
+    };
+
+    const stopDragging = () => setDraggingAxis(null);
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', stopDragging);
+    window.addEventListener('pointercancel', stopDragging);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', stopDragging);
+      window.removeEventListener('pointercancel', stopDragging);
+    };
+  }, [draggingAxis, lang]);
 
   useEffect(() => {
     if (!categoryDropdownOpen) return;
@@ -1025,10 +1104,19 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
         </button>
       </div>
 
-      {/* 2-Section POS Layout: [Products Workspace with Long Search Bar & Calculatrice next to Facture] | [Dominant Full-Height Sales Invoice (Facture)] */}
-      <div className="flex-1 min-h-0 h-full grid grid-cols-1 lg:grid-cols-[minmax(0,54fr)_minmax(0,46fr)] xl:grid-cols-[minmax(0,54fr)_minmax(0,46fr)] gap-2.5 lg:overflow-hidden items-stretch">
-        {/* Section 1: Top Long Search Bar + Underneath Row with Items & Calculatrice (Calculatrice adjacent to Facture) */}
-        <div className={`flex-1 min-h-0 flex-col gap-2.5 overflow-hidden ${mobileTab === 'invoice' ? 'hidden lg:flex' : 'flex'}`}>
+      {/* 2-Section POS Layout: [Resizable Catalog/Categories Workspace] | [Resizable Sales Invoice (Facture)] */}
+      <div
+        ref={workspaceContainerRef}
+        className={`flex-1 min-h-0 h-full flex flex-col lg:flex-row lg:items-stretch lg:overflow-hidden gap-2.5 lg:gap-0 ${
+          draggingAxis ? 'select-none' : ''
+        }`}
+      >
+        {/* Section 1: Top Long Search Bar + Underneath Resizable Keypad & Categories/Products */}
+        <div
+          className={`w-full min-h-0 flex-1 lg:flex-none lg:shrink-0 flex-col gap-2.5 overflow-hidden ${getCatalogWidthClass(
+            posLayout.catalogWidthPercent
+          )} ${mobileTab === 'invoice' ? 'hidden lg:flex' : 'flex'}`}
+        >
           {/* Framed Search & Barcode Scanner Section */}
           <form
             data-tour="pos-search"
@@ -1090,18 +1178,20 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
             </button>
           </form>
 
-          {/* Underneath: Horizontal Compact Numeric Keypad on top + Categories & Products directly below */}
-          <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
+          {/* Underneath: Resizable Horizontal Numeric Keypad on top + Categories & Products directly below */}
+          <div className="flex-1 min-h-0 flex flex-col gap-2.5 lg:gap-0 overflow-hidden">
             {/* Part A (Top): Compact Horizontal Numeric Keypad (Digits + Barcode/Quantity Switcher, no display box) */}
             <div
+              ref={keypadContainerRef}
               data-tour="pos-keypad"
               onMouseDown={(e) => e.preventDefault()}
-              className={`shrink-0 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 p-2 shadow-sm ${
-                mobileTab === 'products' ? 'hidden lg:block' : 'block'
-              }`}
+              className={`shrink-0 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 p-2 shadow-sm overflow-hidden ${getKeypadHeightClass(
+                posLayout.keypadHeightPx
+              )} ${mobileTab === 'products' ? 'hidden lg:block' : 'block'}`}
             >
               <NumericKeypadPad
                 layout="posHorizontal"
+                fillHeight
                 allowDecimal={
                   effectiveKeypadTarget.type === 'qty'
                     ? Boolean(selectedCartLine?.product.allow_decimal)
@@ -1117,7 +1207,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                 onKeyPress={handlePosKeypadPress}
                 onDone={handlePosKeypadDone}
                 modeSwitcher={
-                  <div className="h-10 grid grid-cols-2 rounded-lg bg-[#EAF2FC]/65 border border-[#D8E3F1] p-0.5 text-xs">
+                  <div className="h-10 lg:h-full lg:min-h-[34px] grid grid-cols-2 rounded-lg bg-[#EAF2FC]/65 border border-[#D8E3F1] p-0.5 text-xs">
                     <button
                       type="button"
                       onMouseDown={(e) => e.preventDefault()}
@@ -1159,6 +1249,54 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                     </button>
                   </div>
                 }
+              />
+            </div>
+
+            {/* Draggable Horizontal Splitter between Numeric Keypad and Categories & Products */}
+            <div
+              role="separator"
+              aria-orientation="horizontal"
+              aria-label={t.pos.resizeKeypadHint}
+              aria-valuemin={MIN_KEYPAD_HEIGHT_PX}
+              aria-valuemax={MAX_KEYPAD_HEIGHT_PX}
+              aria-valuenow={posLayout.keypadHeightPx}
+              title={t.pos.resizeKeypadHint}
+              tabIndex={0}
+              onMouseDown={(e) => e.preventDefault()}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                setDraggingAxis('keypad');
+              }}
+              onDoubleClick={() =>
+                setPosLayout((prev) => ({
+                  ...prev,
+                  keypadHeightPx: DEFAULT_POS_LAYOUT.keypadHeightPx,
+                }))
+              }
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  const delta = e.key === 'ArrowDown' ? 8 : -8;
+                  setPosLayout((prev) => ({
+                    ...prev,
+                    keypadHeightPx: snapKeypadHeightPx(prev.keypadHeightPx + delta),
+                  }));
+                } else if (e.key === 'Home') {
+                  e.preventDefault();
+                  setPosLayout((prev) => ({
+                    ...prev,
+                    keypadHeightPx: DEFAULT_POS_LAYOUT.keypadHeightPx,
+                  }));
+                }
+              }}
+              className="hidden lg:flex h-2.5 shrink-0 items-center justify-center cursor-row-resize group touch-none focus:outline-none"
+            >
+              <span
+                className={`w-14 h-1 rounded-full transition-colors ${
+                  draggingAxis === 'keypad'
+                    ? 'bg-[#102D55]'
+                    : 'bg-[#B8CCE4] group-hover:bg-[#174A83] group-focus-visible:bg-[#174A83]'
+                }`}
               />
             </div>
 
@@ -1346,6 +1484,18 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                         <List className="h-3.5 w-3.5" />
                       </button>
                     </div>
+
+                    {!isDefaultPosLayout(posLayout) && (
+                      <button
+                        type="button"
+                        onClick={() => setPosLayout({ ...DEFAULT_POS_LAYOUT })}
+                        title={t.pos.resetLayout}
+                        aria-label={t.pos.resetLayout}
+                        className="hidden lg:inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[#D8E3F1] bg-white text-[#174A83] hover:bg-[#EAF2FC] hover:text-[#102D55] transition-colors cursor-pointer"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1356,7 +1506,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                       <span className="text-xs text-slate-400">{t.pos.barcodeHint}</span>
                     </div>
                   ) : viewMode === 'grid' ? (
-                    <div className="grid grid-cols-2 md:grid-cols-3 gap-2 content-start">
+                    <div className="grid grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-2 content-start">
                       {pagedCategoryProducts.map((p) => (
                         <button
                           key={p.id}
@@ -1442,10 +1592,62 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           </div>
         </div>
 
-        {/* Column 2 (46% in RTL): Framed Full-Height Sales Invoice (Facture) Section */}
+        {/* Draggable Vertical Splitter between Catalog/Categories and Sales Invoice */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t.pos.resizeColumnsHint}
+          aria-valuemin={MIN_CATALOG_WIDTH_PERCENT}
+          aria-valuemax={MAX_CATALOG_WIDTH_PERCENT}
+          aria-valuenow={posLayout.catalogWidthPercent}
+          title={t.pos.resizeColumnsHint}
+          tabIndex={0}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            setDraggingAxis('columns');
+          }}
+          onDoubleClick={() =>
+            setPosLayout((prev) => ({
+              ...prev,
+              catalogWidthPercent: DEFAULT_POS_LAYOUT.catalogWidthPercent,
+            }))
+          }
+          onKeyDown={(e) => {
+            const isRtl = lang === 'ar';
+            if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+              e.preventDefault();
+              const rawStep = e.key === 'ArrowRight' ? 2 : -2;
+              const delta = isRtl ? -rawStep : rawStep;
+              setPosLayout((prev) => ({
+                ...prev,
+                catalogWidthPercent: Math.min(
+                  MAX_CATALOG_WIDTH_PERCENT,
+                  Math.max(MIN_CATALOG_WIDTH_PERCENT, prev.catalogWidthPercent + delta)
+                ),
+              }));
+            } else if (e.key === 'Home') {
+              e.preventDefault();
+              setPosLayout((prev) => ({
+                ...prev,
+                catalogWidthPercent: DEFAULT_POS_LAYOUT.catalogWidthPercent,
+              }));
+            }
+          }}
+          className="hidden lg:flex w-2.5 shrink-0 items-center justify-center cursor-col-resize group touch-none focus:outline-none"
+        >
+          <span
+            className={`h-14 w-1 rounded-full transition-colors ${
+              draggingAxis === 'columns'
+                ? 'bg-[#102D55]'
+                : 'bg-[#B8CCE4] group-hover:bg-[#174A83] group-focus-visible:bg-[#174A83]'
+            }`}
+          />
+        </div>
+
+        {/* Column 2: Framed Full-Height Sales Invoice (Facture) Section */}
         <div
           data-tour="pos-cart"
-          className={`min-h-[520px] lg:min-h-0 lg:h-full rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 flex-col overflow-hidden shadow-md ${
+          className={`min-h-[520px] lg:min-h-0 lg:flex-1 lg:min-w-0 lg:h-full rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 flex-col overflow-hidden shadow-md ${
             mobileTab === 'invoice' ? 'flex' : 'hidden lg:flex'
           }`}
         >
@@ -1515,7 +1717,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           </div>
 
           {/* Spacious Table Columns Header */}
-          <div className="shrink-0 bg-[#EAF2FC] border-b border-[#D8E3F1] px-3 xl:px-4 py-2.5 grid grid-cols-[minmax(0,2fr)_108px_minmax(66px,0.75fr)_minmax(82px,0.85fr)_34px] xl:grid-cols-[minmax(0,2fr)_124px_minmax(84px,0.8fr)_minmax(100px,0.9fr)_40px] gap-2 xl:gap-2.5 text-xs xl:text-sm font-extrabold text-[#102D55]">
+          <div className="shrink-0 bg-[#EAF2FC] border-b border-[#D8E3F1] px-3 xl:px-4 py-2.5 grid grid-cols-[minmax(0,1.5fr)_96px_minmax(56px,0.7fr)_minmax(68px,0.8fr)_30px] xl:grid-cols-[minmax(0,2fr)_116px_minmax(74px,0.8fr)_minmax(88px,0.9fr)_36px] gap-2 xl:gap-2.5 text-xs xl:text-sm font-extrabold text-[#102D55]">
             <span className="truncate">{t.pos.productCol}</span>
             <span className="text-center">{t.qty}</span>
             <span className="text-end truncate">{t.pos.unitPriceShort}</span>
@@ -1551,7 +1753,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                       setKeypadTarget({ type: 'qty', key: line.key });
                       focusQtyInput(line.key, true);
                     }}
-                    className={`min-h-[62px] py-3.5 px-2 grid grid-cols-[minmax(0,2fr)_108px_minmax(66px,0.75fr)_minmax(82px,0.85fr)_34px] xl:grid-cols-[minmax(0,2fr)_124px_minmax(84px,0.8fr)_minmax(100px,0.9fr)_40px] items-center gap-2 xl:gap-2.5 cursor-pointer transition-colors ${
+                    className={`min-h-[62px] py-3.5 px-2 grid grid-cols-[minmax(0,1.5fr)_96px_minmax(56px,0.7fr)_minmax(68px,0.8fr)_30px] xl:grid-cols-[minmax(0,2fr)_116px_minmax(74px,0.8fr)_minmax(88px,0.9fr)_36px] items-center gap-2 xl:gap-2.5 cursor-pointer transition-colors ${
                       isRowSelected
                         ? 'bg-[#EAF2FC] ring-1 ring-inset ring-[#174A83]/50 dark:ring-sky-400/70 rounded-xl'
                         : 'hover:bg-[#EAF2FC]/40'

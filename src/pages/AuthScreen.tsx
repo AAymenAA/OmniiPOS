@@ -7,7 +7,8 @@ import {
   LogIn,
   Maximize2,
   Minimize2,
-  Store,
+  Moon,
+  Sun,
   User,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -26,6 +27,8 @@ export const AuthScreen: React.FC = () => {
   const {
     lang,
     setLang,
+    theme,
+    toggleTheme,
     isFullscreen,
     toggleFullscreen,
     t,
@@ -110,30 +113,38 @@ export const AuthScreen: React.FC = () => {
       <div className="absolute -top-32 -left-32 w-96 h-96 rounded-full bg-blue-200/50 blur-3xl pointer-events-none" />
       <div className="absolute -bottom-32 -right-32 w-96 h-96 rounded-full bg-indigo-200/50 blur-3xl pointer-events-none" />
 
-      {/* Top Header - Left: OmniPOS Brand & Store Icon, Right: Language & Utility Controls */}
+      {/* Top Header - Left: OmniPOS Brand Logo, Right: Language & Utility Controls */}
       <header
         dir="ltr"
         className="w-full max-w-7xl mx-auto px-4 sm:px-8 pt-4 pb-2 flex items-center justify-between z-20 shrink-0"
       >
-        {/* Left Side: OmniPOS Unified Brand Logo with Green Store Icon */}
-        <div className="flex items-center gap-3 select-none">
-          <div className="h-10 w-10 sm:h-11 sm:w-11 rounded-xl bg-[#102D55] flex items-center justify-center text-white shadow-md ring-1 ring-emerald-500/30 shrink-0 transition-transform hover:scale-105">
-            <Store className="h-5 w-5 sm:h-6 sm:w-6 text-emerald-400" />
-          </div>
-          <div className="flex flex-col">
-            <div className="flex items-center gap-1.5">
-              <span className="text-xl sm:text-2xl font-black tracking-tight text-[#102D55] leading-none">
-                OmniPOS
-              </span>
-            </div>
-            <span className="hidden xs:block text-[10px] sm:text-xs font-semibold text-slate-500 tracking-wide leading-none mt-1">
-              {isRtl ? 'نظام نقاط البيع وإدارة المخزون' : 'Point de Vente & Gestion'}
-            </span>
-          </div>
+        {/* Left Side: Official OmniPOS Transparent Logo */}
+        <div className="flex items-center select-none">
+          <img
+            src="/assets/aistudio/OmniPOS_Dynamic_Shopping_Cart_Logo_f6fea460.png"
+            alt="OmniPOS"
+            className="h-16 sm:h-20 w-auto object-contain shrink-0 dark:drop-shadow-[0_0_8px_rgba(255,255,255,0.45)]"
+          />
         </div>
 
-        {/* Right Side: Language Selector & Controls */}
+        {/* Right Side: Theme, Language & Fullscreen Controls */}
         <div className="flex items-center gap-2 select-none">
+          <button
+            type="button"
+            onClick={toggleTheme}
+            title={theme === 'dark' ? t.lightMode : t.darkMode}
+            aria-label={theme === 'dark' ? t.lightMode : t.darkMode}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-white border border-[#D8E3F1] px-3 py-2 text-xs font-bold text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83]/30 shadow-2xs transition-all cursor-pointer"
+          >
+            {theme === 'dark' ? (
+              <Sun className="h-4 w-4 text-amber-500" />
+            ) : (
+              <Moon className="h-4 w-4 text-[#174A83]" />
+            )}
+            <span className="hidden sm:inline">
+              {theme === 'dark' ? t.lightMode : t.darkMode}
+            </span>
+          </button>
           <button
             type="button"
             onClick={() => setLang(isRtl ? 'fr' : 'ar')}
@@ -166,9 +177,11 @@ export const AuthScreen: React.FC = () => {
               <h1 className="text-2xl font-black tracking-tight">
                 {needsSetup ? t.setupTitle : (isRtl ? 'تسجيل الدخول' : t.welcomeBack)}
               </h1>
-              <p className="login-form-subtitle mt-1 text-xs font-medium">
-                {needsSetup ? t.setupSubtitle : (isRtl ? 'مرحباً بك في نظام OmniPOS' : t.welcomeSub)}
-              </p>
+              {!needsSetup && (
+                <p className="login-form-subtitle mt-1 text-xs font-medium">
+                  {isRtl ? 'مرحباً بك في نظام OmniPOS' : t.welcomeSub}
+                </p>
+              )}
             </div>
             <div className="login-form-badge h-12 w-12 rounded-2xl border flex items-center justify-center shadow-2xs shrink-0">
               <Lock className="h-6 w-6" />

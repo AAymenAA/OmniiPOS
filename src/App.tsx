@@ -17,6 +17,7 @@ import { SuppliersPage } from './pages/SuppliersPage';
 import { UsersPage } from './pages/UsersPage';
 import { TourProvider } from './tours/TourProvider';
 import { GuidedTourOverlay } from './components/GuidedTourOverlay';
+import { LoginUpdateModal } from './components/LoginUpdateModal';
 import { AboutPage } from './pages/AboutPage';
 
 const OmniPOSRouter: React.FC = () => {
@@ -86,6 +87,7 @@ const OmniPOSRouter: React.FC = () => {
         {renderPage()}
       </Layout>
       <GuidedTourOverlay />
+      <LoginUpdateModal />
     </TourProvider>
   );
 };

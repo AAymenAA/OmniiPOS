@@ -2783,3 +2783,183 @@ test('OmniPOS Products barcode lookup retains product filter while clearing inpu
   assert.equal(shouldTreatTextSearchEnterAsBarcode(sampleProducts, '123456'), true);
 });
 
+test('OmniPOS POS layout sizing clamps, respects RTL/LTR pointer drag, snaps height, and persists per user', async () => {
+  const {
+    DEFAULT_POS_LAYOUT,
+    MAX_CATALOG_WIDTH_PERCENT,
+    MAX_KEYPAD_HEIGHT_PX,
+    MIN_CATALOG_WIDTH_PERCENT,
+    MIN_KEYPAD_HEIGHT_PX,
+    clampPosLayout,
+    computeCatalogWidthPercentFromPointer,
+    computeKeypadHeightFromPointer,
+    getCatalogWidthClass,
+    getKeypadHeightClass,
+    getPosLayoutStorageKey,
+    isDefaultPosLayout,
+    loadPosLayoutPrefs,
+    savePosLayoutPrefs,
+    snapKeypadHeightPx,
+  } = await import('../src/utils/posLayout.ts');
+
+  // Clamping boundaries
+  assert.deepEqual(clampPosLayout({ catalogWidthPercent: 10, keypadHeightPx: 40 }), {
+    catalogWidthPercent: MIN_CATALOG_WIDTH_PERCENT,
+    keypadHeightPx: MIN_KEYPAD_HEIGHT_PX,
+  });
+  assert.deepEqual(clampPosLayout({ catalogWidthPercent: 95, keypadHeightPx: 500 }), {
+    catalogWidthPercent: MAX_CATALOG_WIDTH_PERCENT,
+    keypadHeightPx: MAX_KEYPAD_HEIGHT_PX,
+  });
+  assert.deepEqual(clampPosLayout(null), DEFAULT_POS_LAYOUT);
+
+  // LTR vs RTL pointer drag width calculation
+  const rect = { left: 100, right: 1100, width: 1000 };
+  assert.equal(computeCatalogWidthPercentFromPointer(rect, 500, false), 40);
+  assert.equal(computeCatalogWidthPercentFromPointer(rect, 700, true), 40);
+  assert.equal(computeCatalogWidthPercentFromPointer(rect, 200, false), MIN_CATALOG_WIDTH_PERCENT);
+  assert.equal(computeCatalogWidthPercentFromPointer(rect, 200, true), MAX_CATALOG_WIDTH_PERCENT);
+
+  // Keypad pointer height & snapping + static Tailwind classes
+  assert.equal(computeKeypadHeightFromPointer({ top: 120 }, 260), 140);
+  assert.equal(computeKeypadHeightFromPointer({ top: 120 }, 150), MIN_KEYPAD_HEIGHT_PX);
+  assert.equal(snapKeypadHeightPx(140), 138);
+  assert.equal(getCatalogWidthClass(46), 'lg:w-[46%]');
+  assert.equal(getKeypadHeightClass(140), 'lg:h-[138px]');
+  assert.equal(isDefaultPosLayout(DEFAULT_POS_LAYOUT), true);
+  assert.equal(isDefaultPosLayout({ catalogWidthPercent: 48, keypadHeightPx: 106 }), false);
+
+  // Per-user storage persistence
+  const backing = new Map<string, string>();
+  const mockStorage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = {
+    getItem: (key) => backing.get(key) ?? null,
+    setItem: (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: (key) => {
+      backing.delete(key);
+    },
+  };
+
+  const user1Key = getPosLayoutStorageKey(1);
+  const user2Key = getPosLayoutStorageKey(2);
+  assert.notEqual(user1Key, user2Key);
+  assert.deepEqual(loadPosLayoutPrefs(user1Key, mockStorage), DEFAULT_POS_LAYOUT);
+
+  savePosLayoutPrefs(user1Key, { catalogWidthPercent: 45, keypadHeightPx: 138 }, mockStorage);
+  assert.deepEqual(loadPosLayoutPrefs(user1Key, mockStorage), {
+    catalogWidthPercent: 45,
+    keypadHeightPx: 138,
+  });
+  assert.deepEqual(loadPosLayoutPrefs(user2Key, mockStorage), DEFAULT_POS_LAYOUT);
+
+  // Resetting to default removes stored entry cleanly
+  savePosLayoutPrefs(user1Key, DEFAULT_POS_LAYOUT, mockStorage);
+  assert.equal(backing.has(user1Key), false);
+});
+
+test('OmniPOS login update prompt formats version labels, respects permissions/dismissal, and uses existing update state', async () => {
+  const { getUpdateVersionLabel, shouldShowLoginUpdateModal } = await import('../src/utils/updatePrompt.ts');
+
+  const baseUpdate = {
+    repo: 'user/omnipos',
+    branch: 'main',
+    currentVersion: '1.0.20',
+    installedSha: null,
+    updateAvailable: true,
+    reason: 'new_release' as const,
+    checkedAt: '2026-12-05T00:00:00Z',
+    release: {
+      tagName: 'v1.0.21',
+      version: '1.0.21',
+      name: 'OmniPOS v1.0.21',
+      body: '',
+      publishedAt: null,
+      assetName: 'omnipos-patch-1.0.21.tar.gz',
+      assetSize: 1024,
+      htmlUrl: 'https://github.com/user/omnipos/releases/tag/v1.0.21',
+    },
+    latestCommit: null,
+    downloadFilename: 'omnipos-patch-1.0.21.tar.gz',
+    downloadSizeBytes: 1024,
+    hasPatchPackage: true,
+    canApplyInApp: true,
+  };
+
+  assert.equal(getUpdateVersionLabel(baseUpdate), 'v1.0.21');
+  assert.equal(
+    getUpdateVersionLabel({
+      ...baseUpdate,
+      release: null,
+      reason: 'new_commit',
+      latestCommit: {
+        sha: 'abcdef1234567890',
+        shortSha: 'abcdef1',
+        message: 'fix',
+        authorName: 'dev',
+        date: null,
+        htmlUrl: 'https://github.com/user/omnipos/commit/abcdef1',
+      },
+    }),
+    '#abcdef1'
+  );
+
+  // Shows after login when user has update permission, update is available, and not dismissed
+  assert.equal(
+    shouldShowLoginUpdateModal({
+      hasUser: true,
+      canManageUpdates: true,
+      availableUpdate: baseUpdate,
+      dismissed: false,
+    }),
+    true
+  );
+
+  // Hidden before login, without settings.manage permission, when up-to-date, or after clicking Later
+  assert.equal(
+    shouldShowLoginUpdateModal({
+      hasUser: false,
+      canManageUpdates: true,
+      availableUpdate: baseUpdate,
+      dismissed: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowLoginUpdateModal({
+      hasUser: true,
+      canManageUpdates: false,
+      availableUpdate: baseUpdate,
+      dismissed: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowLoginUpdateModal({
+      hasUser: true,
+      canManageUpdates: true,
+      availableUpdate: { ...baseUpdate, updateAvailable: false, reason: 'up_to_date' },
+      dismissed: false,
+    }),
+    false
+  );
+  assert.equal(
+    shouldShowLoginUpdateModal({
+      hasUser: true,
+      canManageUpdates: true,
+      availableUpdate: baseUpdate,
+      dismissed: true,
+    }),
+    false
+  );
+
+  assert.ok(translations.ar.set.loginUpdateTitle.length > 0);
+  assert.ok(translations.fr.set.loginUpdateTitle.length > 0);
+  assert.equal(translations.ar.set.updateNowBtn, 'Update Now');
+  assert.equal(translations.ar.set.laterBtn, 'Later');
+  assert.equal(translations.fr.set.updateNowBtn, 'Update Now');
+  assert.equal(translations.fr.set.laterBtn, 'Later');
+});
+
+
+

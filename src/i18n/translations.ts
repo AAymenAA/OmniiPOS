@@ -18,7 +18,7 @@ export const translations = {
     fullName: 'Nom complet',
     storeName: 'Nom du magasin',
     setupTitle: 'Configuration initiale du magasin',
-    setupSubtitle: 'Créez le compte Administrateur principal pour démarrer votre base de données locale SQLite.',
+    setupSubtitle: '',
     seedCatalogLabel: 'Charger un catalogue de démarrage (produits alimentaires algériens)',
     createAdminBtn: 'Créer le compte & Démarrer',
     signInBtn: 'Se connecter',
@@ -179,6 +179,9 @@ export const translations = {
       deleteHeldInvoice: 'Supprimer',
       customerNotePlaceholder: 'Nom du client ou note (optionnel)...',
       invoiceTicket: 'Facture',
+      resizeColumnsHint: 'Glisser pour ajuster la largeur des sections (double-clic pour réinitialiser)',
+      resizeKeypadHint: 'Glisser pour ajuster la hauteur du pavé numérique (double-clic pour réinitialiser)',
+      resetLayout: 'Réinitialiser les dimensions',
     },
 
     // Numeric Keypad
@@ -500,6 +503,10 @@ export const translations = {
       applyingUpdate: 'Application de la mise à jour...',
       applyUpdateSuccess: 'Mise à jour appliquée. Redémarrage en cours...',
       inAppUpdateHint: 'Appliquez la mise à jour directement sans réinstaller le logiciel.',
+      loginUpdateTitle: 'Nouvelle mise à jour disponible',
+      loginUpdateDesc: 'Une nouvelle version de OmniPOS est prête à être installée tout en conservant vos données.',
+      updateNowBtn: 'Update Now',
+      laterBtn: 'Later',
     },
     about: {
       title: 'À propos de OmniPOS',
@@ -608,7 +615,7 @@ export const translations = {
     fullName: 'الاسم الكامل',
     storeName: 'اسم المتجر',
     setupTitle: 'الإعداد الأولي للمتجر',
-    setupSubtitle: 'أنشئ حساب المدير العام لتشغيل قاعدة البيانات المحلية SQLite.',
+    setupSubtitle: '',
     seedCatalogLabel: 'تحميل قائمة منتجات أولية للتجربة (مواد غذائية)',
     createAdminBtn: 'إنشاء الحساب والبدء',
     signInBtn: 'تسجيل الدخول',
@@ -765,6 +772,9 @@ export const translations = {
       deleteHeldInvoice: 'حذف',
       customerNotePlaceholder: 'اسم الزبون أو ملاحظة (اختياري)...',
       invoiceTicket: 'فاتورة',
+      resizeColumnsHint: 'اسحب لتعديل عرض قسم الفئات والفاتورة (نقر مزدوج لإعادة الضبط)',
+      resizeKeypadHint: 'اسحب لتعديل ارتفاع لوحة الأرقام وقسم الفئات (نقر مزدوج لإعادة الضبط)',
+      resetLayout: 'إعادة ضبط الأبعاد',
     },
 
     keypad: {
@@ -1075,6 +1085,10 @@ export const translations = {
       applyingUpdate: 'جاري تطبيق التحديث...',
       applyUpdateSuccess: 'تم تطبيق التحديث بنجاح. جاري إعادة تشغيل البرنامج...',
       inAppUpdateHint: 'يتم تطبيق التحديث فوراً داخل البرنامج مع حفظ جميع بياناتك دون إعادة التثبيت.',
+      loginUpdateTitle: 'تحديث جديد متوفر',
+      loginUpdateDesc: 'يتوفر إصدار جديد من OmniPOS جاهز للتثبيت مع الحفاظ على جميع بياناتك.',
+      updateNowBtn: 'Update Now',
+      laterBtn: 'Later',
     },
     about: {
       title: 'حول برنامج OmniPOS',
