@@ -1047,10 +1047,80 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
             </button>
           </form>
 
-          {/* Underneath: Row with Section of Items & Calculatrice (Positioned next to Facture) */}
-          <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(230px,260px)] xl:grid-cols-[minmax(0,1fr)_minmax(248px,280px)] gap-2.5 overflow-hidden items-stretch">
-            {/* Part A: Framed Products & Categories Section */}
-            <div className={`min-h-[420px] lg:min-h-0 lg:h-full rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-[#F8FBFF] dark:bg-slate-800/90 p-2 shadow-sm flex-col gap-2 overflow-hidden ${mobileTab === 'calculator' ? 'hidden lg:flex' : 'flex'}`}>
+          {/* Underneath: Horizontal Compact Numeric Keypad on top + Categories & Products directly below */}
+          <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
+            {/* Part A (Top): Compact Horizontal Numeric Keypad (Digits + Barcode/Quantity Switcher, no display box) */}
+            <div
+              data-tour="pos-keypad"
+              onMouseDown={(e) => e.preventDefault()}
+              className={`shrink-0 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 p-2 shadow-sm ${
+                mobileTab === 'products' ? 'hidden lg:block' : 'block'
+              }`}
+            >
+              <NumericKeypadPad
+                layout="posHorizontal"
+                allowDecimal={
+                  effectiveKeypadTarget.type === 'qty'
+                    ? Boolean(selectedCartLine?.product.allow_decimal)
+                    : false
+                }
+                clearLabel={t.keypad.clear}
+                doneLabel={
+                  effectiveKeypadTarget.type === 'barcode'
+                    ? t.pos.keypadScanDone
+                    : t.keypad.done
+                }
+                decimalTitle={t.keypad.decimalDisabled}
+                onKeyPress={handlePosKeypadPress}
+                onDone={handlePosKeypadDone}
+                modeSwitcher={
+                  <div className="h-10 grid grid-cols-2 rounded-lg bg-[#EAF2FC]/65 border border-[#D8E3F1] p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={focusBarcodeInput}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                        effectiveKeypadTarget.type === 'barcode'
+                          ? 'bg-[#102D55] text-white'
+                          : 'text-[#174A83] hover:bg-white'
+                      }`}
+                    >
+                      <Barcode className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{t.pos.keypadTargetBarcode}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={cart.length === 0}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (cart.length === 0) return;
+                        const fallbackLine = selectedCartLine || cart[cart.length - 1];
+                        if (qtyDraft?.key !== fallbackLine.key) {
+                          commitSelectedQtyDraft();
+                        }
+                        const alreadyFocused =
+                          effectiveKeypadTarget.type === 'qty' &&
+                          effectiveKeypadTarget.key === fallbackLine.key &&
+                          document.activeElement === qtyInputRefs.current[fallbackLine.key];
+                        setKeypadTarget({ type: 'qty', key: fallbackLine.key });
+                        focusQtyInput(fallbackLine.key, !alreadyFocused);
+                      }}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 font-bold transition-colors disabled:opacity-40 cursor-pointer whitespace-nowrap ${
+                        effectiveKeypadTarget.type === 'qty'
+                          ? 'bg-[#102D55] text-white'
+                          : 'text-[#174A83] hover:bg-white'
+                      }`}
+                    >
+                      <Hash className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{t.pos.keypadTargetQty}</span>
+                    </button>
+                  </div>
+                }
+              />
+            </div>
+
+            {/* Part B (Underneath): Framed Products & Categories Section */}
+            <div className={`flex-1 min-h-[360px] lg:min-h-0 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-[#F8FBFF] dark:bg-slate-800/90 p-2 shadow-sm flex-col gap-2 overflow-hidden ${mobileTab === 'calculator' ? 'hidden lg:flex' : 'flex'}`}>
               {/* Searchable Multi-Select Category Filter */}
               <div ref={categoryDropdownRef} className="relative z-20 shrink-0">
                 <button
@@ -1243,7 +1313,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                       <span className="text-xs text-slate-400">{t.pos.barcodeHint}</span>
                     </div>
                   ) : viewMode === 'grid' ? (
-                    <div className="grid grid-cols-2 gap-2 content-start">
+                    <div className="grid grid-cols-2 md:grid-cols-3 gap-2 content-start">
                       {pagedCategoryProducts.map((p) => (
                         <button
                           key={p.id}
@@ -1324,110 +1394,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                     </div>
                   )}
                 </div>
-              </div>
-            </div>
-
-            {/* Part B: Framed Calculatrice (Calculator / Numeric Keypad) Section */}
-            <div
-              data-tour="pos-keypad"
-              onMouseDown={(e) => e.preventDefault()}
-              className={`min-h-[380px] lg:min-h-0 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 flex flex-col overflow-hidden shadow-sm ${
-                mobileTab === 'products' ? 'hidden lg:flex' : 'flex'
-              }`}
-            >
-              {/* Compact Mode Switcher Header */}
-              <div className="shrink-0 px-2 py-1.5 border-b border-[#B8CCE4] dark:border-slate-600 bg-[#EAF2FC]/65 flex items-center gap-1.5">
-                <Calculator className="h-4 w-4 text-[#174A83] shrink-0" />
-                <div className="flex-1 grid grid-cols-2 rounded-lg bg-white border border-[#D8E3F1] p-0.5 text-[11px]">
-                  <button
-                    type="button"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={focusBarcodeInput}
-                    className={`inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1 font-bold transition-colors cursor-pointer ${
-                      effectiveKeypadTarget.type === 'barcode'
-                        ? 'bg-[#102D55] text-white'
-                        : 'text-[#174A83] hover:bg-[#EAF2FC]'
-                    }`}
-                  >
-                    <Barcode className="h-3 w-3 shrink-0" />
-                    <span className="truncate">{t.pos.keypadTargetBarcode}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={cart.length === 0}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => {
-                      if (cart.length === 0) return;
-                      const fallbackLine = selectedCartLine || cart[cart.length - 1];
-                      if (qtyDraft?.key !== fallbackLine.key) {
-                        commitSelectedQtyDraft();
-                      }
-                      const alreadyFocused =
-                        effectiveKeypadTarget.type === 'qty' &&
-                        effectiveKeypadTarget.key === fallbackLine.key &&
-                        document.activeElement === qtyInputRefs.current[fallbackLine.key];
-                      setKeypadTarget({ type: 'qty', key: fallbackLine.key });
-                      focusQtyInput(fallbackLine.key, !alreadyFocused);
-                    }}
-                    className={`inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1 font-bold transition-colors disabled:opacity-40 cursor-pointer ${
-                      effectiveKeypadTarget.type === 'qty'
-                        ? 'bg-[#102D55] text-white'
-                        : 'text-[#174A83] hover:bg-[#EAF2FC]'
-                    }`}
-                  >
-                    <Hash className="h-3 w-3 shrink-0" />
-                    <span className="truncate">{t.pos.keypadTargetQty}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Large, High-Contrast Calculator Display */}
-              <div className="flex-[1] mx-2 mt-2 min-h-[96px] xl:min-h-[110px] rounded-xl border-2 border-[#B8CCE4] bg-[#EAF2FC] px-3.5 py-2.5 flex flex-col justify-between shadow-inner">
-                <div className="flex items-center justify-between gap-2 text-xs font-bold text-[#174A83]">
-                  <span className="truncate">
-                    {effectiveKeypadTarget.type === 'barcode'
-                      ? t.pos.keypadTargetBarcode
-                      : selectedCartLine
-                        ? lang === 'ar'
-                          ? selectedCartLine.product.name_ar
-                          : selectedCartLine.product.name_fr
-                        : t.pos.keypadTargetQty}
-                  </span>
-                </div>
-                <div
-                  dir="ltr"
-                  className="font-mono text-4xl xl:text-[44px] font-black text-[#102D55] tabular-nums text-end truncate leading-none tracking-tight"
-                >
-                  {effectiveKeypadTarget.type === 'barcode'
-                    ? searchQuery || '0'
-                    : selectedCartLine
-                      ? (qtyDraft && qtyDraft.key === selectedCartLine.key
-                          ? qtyDraft.value
-                          : String(selectedCartLine.qty)) || '0'
-                      : '0'}
-                </div>
-              </div>
-
-              {/* Spacious Full-Height Numeric Keypad */}
-              <div className="flex-[2] min-h-0 p-2 flex flex-col">
-                <NumericKeypadPad
-                  layout="pos4"
-                  fillHeight
-                  allowDecimal={
-                    effectiveKeypadTarget.type === 'qty'
-                      ? Boolean(selectedCartLine?.product.allow_decimal)
-                      : false
-                  }
-                  clearLabel={t.keypad.clear}
-                  doneLabel={
-                    effectiveKeypadTarget.type === 'barcode'
-                      ? t.pos.keypadScanDone
-                      : t.keypad.done
-                  }
-                  decimalTitle={t.keypad.decimalDisabled}
-                  onKeyPress={handlePosKeypadPress}
-                  onDone={handlePosKeypadDone}
-                />
               </div>
             </div>
           </div>

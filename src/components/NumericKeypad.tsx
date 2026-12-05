@@ -17,8 +17,9 @@ export interface NumericKeypadPadProps {
   doneLabel?: string;
   decimalTitle?: string;
   compact?: boolean;
-  layout?: 'grid3' | 'pos4';
+  layout?: 'grid3' | 'pos4' | 'posHorizontal';
   fillHeight?: boolean;
+  modeSwitcher?: React.ReactNode;
 }
 
 export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
@@ -36,10 +37,101 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
   compact = false,
   layout = 'grid3',
   fillHeight = false,
+  modeSwitcher,
 }) => {
   const btnHeight = compact ? 'h-10 text-sm' : 'h-11 text-base';
 
   const digitBtnClass = `${btnHeight} rounded-lg border border-slate-200 bg-white font-mono font-semibold text-slate-900 hover:bg-slate-100 dark:hover:bg-slate-700 active:scale-[0.98] transition-all tabular-nums flex items-center justify-center select-none`;
+
+  if (layout === 'posHorizontal') {
+    const hBtn =
+      'h-10 rounded-lg border font-mono flex items-center justify-center select-none transition-all duration-100 cursor-pointer';
+    const hDigit = `${hBtn} border-[#C6D8ED] bg-white text-base font-black text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83] active:bg-[#D8E7FA] active:scale-[0.96] tabular-nums`;
+    const hClear = `${hBtn} border-red-300 bg-red-50 px-3 text-sm font-black text-[#DC2626] hover:bg-red-100 hover:border-red-400 active:scale-[0.96]`;
+    const hBackspace = `${hBtn} border-[#0B203D] bg-[#102D55] px-3 text-white hover:bg-[#174A83] active:scale-[0.96]`;
+    const hValide = `${hBtn} font-sans border-[#006B47] bg-[#00875A] px-3.5 text-xs font-black tracking-wide text-white hover:bg-[#059669] active:scale-[0.96] whitespace-nowrap`;
+
+    return (
+      <div className="space-y-1.5 select-none">
+        <div dir="ltr" className="grid grid-cols-5 sm:grid-cols-10 gap-1.5">
+          {['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].map((digit) => (
+            <button
+              key={digit}
+              type="button"
+              tabIndex={-1}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onKeyPress(digit)}
+              className={hDigit}
+            >
+              {digit}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
+          {modeSwitcher && <div className="flex-1 min-w-[170px]">{modeSwitcher}</div>}
+          <div dir="ltr" className="flex items-center gap-1.5 shrink-0 ms-auto">
+            <button
+              type="button"
+              tabIndex={-1}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onKeyPress('00')}
+              className={`${hDigit} px-2.5 text-sm`}
+            >
+              00
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              disabled={!allowDecimal}
+              title={!allowDecimal ? decimalTitle : undefined}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onKeyPress('.')}
+              className={`${hBtn} px-3 text-base font-extrabold ${
+                allowDecimal
+                  ? 'border-[#C6D8ED] bg-white text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83] active:scale-[0.96]'
+                  : 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed opacity-60'
+              }`}
+            >
+              .
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-label={clearLabel}
+              title={clearLabel}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onKeyPress('CLEAR')}
+              className={hClear}
+            >
+              C
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              aria-label="Backspace"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onKeyPress('BACKSPACE')}
+              className={hBackspace}
+            >
+              <Delete className="h-4 w-4 stroke-[2.5]" />
+            </button>
+            <button
+              type="button"
+              tabIndex={-1}
+              title={doneLabel || 'VALIDE'}
+              aria-label={doneLabel || 'VALIDE'}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onDone}
+              className={hValide}
+            >
+              VALIDE
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (layout === 'pos4') {
     const posBtnSize = fillHeight ? 'min-h-[44px] h-full w-full' : 'h-12 w-full';
