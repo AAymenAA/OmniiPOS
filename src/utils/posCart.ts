@@ -212,3 +212,91 @@ export function reconcileCartWithProducts(
   }
   return reconciled;
 }
+
+export type PosSortMode = 'alpha' | 'price_asc' | 'price_desc' | 'stock_desc';
+export type PosViewMode = 'grid' | 'list';
+
+export interface PosCatalogPrefs {
+  selectedCategories: string[];
+  sortMode: PosSortMode;
+  viewMode: PosViewMode;
+}
+
+const VALID_SORT_MODES = new Set<PosSortMode>(['alpha', 'price_asc', 'price_desc', 'stock_desc']);
+
+export function getPosCatalogPrefsStorageKey(userId?: number | null): string {
+  return `omnipos:pos-catalog-prefs:${userId ?? 'guest'}`;
+}
+
+function resolveStorage(
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null
+): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null {
+  if (storage !== undefined) return storage;
+  if (typeof window === 'undefined' || !window.localStorage) return null;
+  return window.localStorage;
+}
+
+export function loadPosCatalogPrefs(
+  storageKey: string,
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null
+): PosCatalogPrefs {
+  const targetStorage = resolveStorage(storage);
+  const fallback: PosCatalogPrefs = {
+    selectedCategories: [],
+    sortMode: 'alpha',
+    viewMode: 'grid',
+  };
+  if (!targetStorage) return fallback;
+  try {
+    const raw = targetStorage.getItem(storageKey);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<PosCatalogPrefs> | null;
+    if (!parsed || typeof parsed !== 'object') return fallback;
+
+    const seen = new Set<string>();
+    const selectedCategories: string[] = [];
+    if (Array.isArray(parsed.selectedCategories)) {
+      for (const item of parsed.selectedCategories) {
+        if (typeof item === 'string') {
+          const trimmed = item.trim();
+          if (trimmed && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            selectedCategories.push(trimmed);
+          }
+        }
+      }
+    }
+
+    const sortMode: PosSortMode =
+      typeof parsed.sortMode === 'string' && VALID_SORT_MODES.has(parsed.sortMode as PosSortMode)
+        ? (parsed.sortMode as PosSortMode)
+        : 'alpha';
+    const viewMode: PosViewMode = parsed.viewMode === 'list' ? 'list' : 'grid';
+
+    return { selectedCategories, sortMode, viewMode };
+  } catch {
+    return fallback;
+  }
+}
+
+export function savePosCatalogPrefs(
+  storageKey: string,
+  prefs: PosCatalogPrefs,
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null
+): void {
+  const targetStorage = resolveStorage(storage);
+  if (!targetStorage) return;
+  try {
+    if (
+      prefs.selectedCategories.length === 0 &&
+      prefs.sortMode === 'alpha' &&
+      prefs.viewMode === 'grid'
+    ) {
+      targetStorage.removeItem(storageKey);
+    } else {
+      targetStorage.setItem(storageKey, JSON.stringify(prefs));
+    }
+  } catch {
+    // Ignore storage quota / private mode failures gracefully
+  }
+}

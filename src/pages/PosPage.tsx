@@ -48,11 +48,15 @@ import {
 import {
   calculateTieredLinePricing,
   getActiveCartStorageKey,
+  getPosCatalogPrefsStorageKey,
   groupProductsByCategory,
   loadActiveCart,
+  loadPosCatalogPrefs,
   reconcileCartWithProducts,
   saveActiveCart,
+  savePosCatalogPrefs,
   type PosCartLine,
+  type PosSortMode,
 } from '../utils/posCart';
 import {
   getHeldInvoicesStorageKey,
@@ -73,7 +77,7 @@ import {
 } from '../utils/posFocus';
 
 type CartLine = PosCartLine;
-type SortMode = 'alpha' | 'price_asc' | 'price_desc' | 'stock_desc';
+type SortMode = PosSortMode;
 
 function getCategoryIcon(name: string): React.ComponentType<{ className?: string }> {
   const n = name.toLowerCase();
@@ -168,8 +172,10 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const allowNegative = settings?.allow_negative_stock === 'true';
   const queueStorageKey = useMemo(() => getHeldInvoicesStorageKey(user?.id), [user?.id]);
   const cartStorageKey = useMemo(() => getActiveCartStorageKey(user?.id), [user?.id]);
+  const catalogPrefsStorageKey = useMemo(() => getPosCatalogPrefsStorageKey(user?.id), [user?.id]);
 
   const [products, setProducts] = useState<Product[]>([]);
+  const [productsLoaded, setProductsLoaded] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [cart, setCart] = useState<CartLine[]>(() =>
     loadActiveCart(getActiveCartStorageKey(user?.id))
@@ -183,11 +189,17 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const [autoPrintReceipt, setAutoPrintReceipt] = useState(false);
   const [hideReceiptChangeDetails, setHideReceiptChangeDetails] = useState(false);
 
-  const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
+  const [selectedCategories, setSelectedCategories] = useState<string[]>(
+    () => loadPosCatalogPrefs(getPosCatalogPrefsStorageKey(user?.id)).selectedCategories
+  );
   const [categoryDropdownOpen, setCategoryDropdownOpen] = useState(false);
   const [categorySearch, setCategorySearch] = useState('');
-  const [sortMode, setSortMode] = useState<SortMode>('alpha');
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [sortMode, setSortMode] = useState<SortMode>(
+    () => loadPosCatalogPrefs(getPosCatalogPrefsStorageKey(user?.id)).sortMode
+  );
+  const [viewMode, setViewMode] = useState<'grid' | 'list'>(
+    () => loadPosCatalogPrefs(getPosCatalogPrefsStorageKey(user?.id)).viewMode
+  );
   const [catalogPage, setCatalogPage] = useState(1);
 
   const [keypadTarget, setKeypadTarget] = useState<PosKeypadTarget>({ type: 'barcode' });
@@ -201,6 +213,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const invoiceItemsRef = useRef<HTMLDivElement>(null);
   const previousCartRef = useRef<CartLine[]>(cart);
   const activeCartKeyRef = useRef<string>(cartStorageKey);
+  const activeCatalogPrefsKeyRef = useRef<string>(catalogPrefsStorageKey);
   const invoiceScrollFrameRef = useRef<number | null>(null);
   const shouldScrollInvoiceRef = useRef(false);
   const didInitialFocusRef = useRef(false);
@@ -233,6 +246,24 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     if (activeCartKeyRef.current !== cartStorageKey) return;
     saveActiveCart(cartStorageKey, cart);
   }, [cart, cartStorageKey]);
+
+  useEffect(() => {
+    if (activeCatalogPrefsKeyRef.current === catalogPrefsStorageKey) return;
+    activeCatalogPrefsKeyRef.current = catalogPrefsStorageKey;
+    const loaded = loadPosCatalogPrefs(catalogPrefsStorageKey);
+    setSelectedCategories(loaded.selectedCategories);
+    setSortMode(loaded.sortMode);
+    setViewMode(loaded.viewMode);
+  }, [catalogPrefsStorageKey]);
+
+  useEffect(() => {
+    if (activeCatalogPrefsKeyRef.current !== catalogPrefsStorageKey) return;
+    savePosCatalogPrefs(catalogPrefsStorageKey, {
+      selectedCategories,
+      sortMode,
+      viewMode,
+    });
+  }, [catalogPrefsStorageKey, selectedCategories, sortMode, viewMode]);
 
   useEffect(() => {
     if (!categoryDropdownOpen) return;
@@ -277,6 +308,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     try {
       const list = await apiRequest<Product[]>('/products?active=true');
       setProducts(list);
+      setProductsLoaded(true);
       setCart((prev) => reconcileCartWithProducts(prev, list));
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load products');
@@ -308,13 +340,24 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   );
 
   useEffect(() => {
+    if (!productsLoaded) return;
     setSelectedCategories((current) => {
+      if (current.length === 0) return current;
       const valid = current.filter(
         (key) => key === 'favorites' || productGroups.some((group) => group.categoryKey === key)
       );
-      return valid.length === productGroups.length + 1 ? [] : valid;
+      if (productGroups.length > 0 && valid.length === productGroups.length + 1) {
+        return [];
+      }
+      if (
+        valid.length === current.length &&
+        valid.every((key, index) => key === current[index])
+      ) {
+        return current;
+      }
+      return valid;
     });
-  }, [productGroups]);
+  }, [productGroups, productsLoaded]);
 
   const showFavoritesOption = useMemo(() => {
     const query = categorySearch.trim().toLowerCase();

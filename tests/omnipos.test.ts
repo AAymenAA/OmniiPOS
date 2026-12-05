@@ -2634,7 +2634,69 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
   assert.ok(translations.fr.set.updateBadge.length > 0);
 });
 
+test('OmniPOS persists POS selected categories (including favorites) per user across page navigation', async () => {
+  const {
+    getPosCatalogPrefsStorageKey,
+    loadPosCatalogPrefs,
+    savePosCatalogPrefs,
+  } = await import('../src/utils/posCart.ts');
 
+  const backing = new Map<string, string>();
+  const mockStorage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = {
+    getItem: (key) => backing.get(key) ?? null,
+    setItem: (key, value) => {
+      backing.set(key, value);
+    },
+    removeItem: (key) => {
+      backing.delete(key);
+    },
+  };
 
+  const user1Key = getPosCatalogPrefsStorageKey(1);
+  const user2Key = getPosCatalogPrefsStorageKey(2);
+  assert.notEqual(user1Key, user2Key);
 
+  // Default state before anything saved
+  assert.deepEqual(loadPosCatalogPrefs(user1Key, mockStorage), {
+    selectedCategories: [],
+    sortMode: 'alpha',
+    viewMode: 'grid',
+  });
 
+  // Selecting favorites persists across remounts and stays isolated per user
+  savePosCatalogPrefs(
+    user1Key,
+    { selectedCategories: ['favorites'], sortMode: 'price_asc', viewMode: 'list' },
+    mockStorage
+  );
+  assert.deepEqual(loadPosCatalogPrefs(user1Key, mockStorage), {
+    selectedCategories: ['favorites'],
+    sortMode: 'price_asc',
+    viewMode: 'list',
+  });
+  assert.deepEqual(loadPosCatalogPrefs(user2Key, mockStorage), {
+    selectedCategories: [],
+    sortMode: 'alpha',
+    viewMode: 'grid',
+  });
+
+  // Multiple category keys + deduplication/sanitization
+  savePosCatalogPrefs(
+    user1Key,
+    { selectedCategories: ['favorites', '3', '3', ''], sortMode: 'stock_desc', viewMode: 'grid' },
+    mockStorage
+  );
+  assert.deepEqual(loadPosCatalogPrefs(user1Key, mockStorage), {
+    selectedCategories: ['favorites', '3'],
+    sortMode: 'stock_desc',
+    viewMode: 'grid',
+  });
+
+  // Resetting to All + defaults cleans storage cleanly
+  savePosCatalogPrefs(
+    user1Key,
+    { selectedCategories: [], sortMode: 'alpha', viewMode: 'grid' },
+    mockStorage
+  );
+  assert.equal(backing.has(user1Key), false);
+});
