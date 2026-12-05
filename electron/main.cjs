@@ -1,10 +1,11 @@
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, session, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const { cleanupElectronUserData, configureElectronStoragePaths } = require('./cleanup.cjs');
 
 let mainWindow = null;
+let isRelaunching = false;
 
 function getTourProgressFilePath() {
   return path.join(app.getPath('userData'), 'omnipos-tour-progress.json');
@@ -91,13 +92,44 @@ function resolveElectronRuntimeBundle() {
   };
 }
 
+async function clearElectronWebCache() {
+  try {
+    await session.defaultSession.clearStorageData({
+      storages: ['serviceworkers', 'cachestorage'],
+    });
+  } catch {
+    // ignore
+  }
+  try {
+    await session.defaultSession.clearCache();
+  } catch {
+    // ignore
+  }
+}
+
 ipcMain.handle('omnipos:tour-get', () => readTourProgressFile());
 ipcMain.handle('omnipos:tour-set', (_event, payload) => writeTourProgressFile(payload));
 ipcMain.handle('omnipos:relaunch', () => {
-  setTimeout(() => {
+  isRelaunching = true;
+  setTimeout(async () => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.hide();
+      }
+    } catch {
+      // ignore
+    }
+    await clearElectronWebCache();
+    try {
+      if (typeof globalThis.__omniposStopServer === 'function') {
+        await globalThis.__omniposStopServer();
+      }
+    } catch {
+      // ignore
+    }
     app.relaunch();
     app.exit(0);
-  }, 150);
+  }, 120);
   return true;
 });
 
@@ -155,6 +187,7 @@ async function createWindow() {
   }
 
   await waitForServer(`${targetUrl}/api/health`);
+  await clearElectronWebCache();
 
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -185,5 +218,5 @@ async function createWindow() {
 app.whenReady().then(createWindow);
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  if (!isRelaunching && process.platform !== 'darwin') app.quit();
 });

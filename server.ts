@@ -68,8 +68,27 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = process.env.OMNIPOS_DIST_DIR || path.resolve(appRoot, 'dist');
-    app.use(express.static(distDir));
+    const setNoStoreHeaders = (res: express.Response) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+    };
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (
+            filePath.endsWith('.html') ||
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('registerSW.js') ||
+            filePath.endsWith('manifest.webmanifest')
+          ) {
+            setNoStoreHeaders(res);
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      setNoStoreHeaders(res);
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
@@ -78,19 +97,34 @@ async function startServer() {
     console.log(`OmniPOS server listening on http://localhost:${PORT}`);
   });
 
-  const shutdown = () => {
+  const closeResources = async () => {
     clearInterval(backupInterval);
-    server.close(async () => {
+    await new Promise<void>((resolve) => {
       try {
-        await cache.close();
+        server.closeAllConnections?.();
       } catch {
         // ignore
       }
-      try {
-        ctx.db.close();
-      } catch {
-        // ignore
-      }
+      server.close(async () => {
+        try {
+          await cache.close();
+        } catch {
+          // ignore
+        }
+        try {
+          ctx.db.close();
+        } catch {
+          // ignore
+        }
+        resolve();
+      });
+    });
+  };
+
+  (globalThis as Record<string, unknown>).__omniposStopServer = closeResources;
+
+  const shutdown = () => {
+    void closeResources().finally(() => {
       process.exit(0);
     });
   };

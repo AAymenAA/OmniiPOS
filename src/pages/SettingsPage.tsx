@@ -237,6 +237,18 @@ export const SettingsPage: React.FC = () => {
         }
       );
       notify('success', `${t.set.applyUpdateSuccess} (v${applied.version})`);
+      try {
+        if ('serviceWorker' in navigator) {
+          const regs = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(regs.map((reg) => reg.unregister()));
+        }
+        if ('caches' in window) {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((key) => caches.delete(key)));
+        }
+      } catch {
+        // Ignore cache cleanup errors and continue relaunch
+      }
       if (applied.relaunchRequired && window.omniposDesktop?.relaunchApp) {
         await window.omniposDesktop.relaunchApp();
       }
