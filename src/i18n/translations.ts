@@ -495,6 +495,10 @@ export const translations = {
       downloadSuccess: 'Mise à jour téléchargée avec succès.',
       updateInstallHint: 'Exécutez le fichier téléchargé pour mettre à jour OmniPOS tout en conservant vos données.',
       updateBadge: 'Mise à jour',
+      applyUpdateBtn: 'Mettre à jour et redémarrer',
+      applyingUpdate: 'Application de la mise à jour...',
+      applyUpdateSuccess: 'Mise à jour appliquée. Redémarrage en cours...',
+      inAppUpdateHint: 'Appliquez la mise à jour directement sans réinstaller le logiciel.',
     },
     about: {
       title: 'À propos de OmniPOS',
@@ -1065,6 +1069,10 @@ export const translations = {
       downloadSuccess: 'تم تحميل حزمة التحديث بنجاح.',
       updateInstallHint: 'قم بتشغيل الملف المحمّل لتحديث البرنامج مع الحفاظ على جميع بياناتك وفواتيرك.',
       updateBadge: 'تحديث متاح',
+      applyUpdateBtn: 'تطبيق التحديث وإعادة التشغيل',
+      applyingUpdate: 'جاري تطبيق التحديث...',
+      applyUpdateSuccess: 'تم تطبيق التحديث بنجاح. جاري إعادة تشغيل البرنامج...',
+      inAppUpdateHint: 'يتم تطبيق التحديث فوراً داخل البرنامج مع حفظ جميع بياناتك دون إعادة التثبيت.',
     },
     about: {
       title: 'حول برنامج OmniPOS',

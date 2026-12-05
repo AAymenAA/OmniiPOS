@@ -8,5 +8,6 @@ coverage/
 data/
 backups/
 server.js
+server.cjs
 release/
 public/assets/aistudio/products-gestium_sup_vip_market-20261201-120204_97e7257c.csv

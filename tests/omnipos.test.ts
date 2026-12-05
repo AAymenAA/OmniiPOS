@@ -2345,10 +2345,12 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
   const http = await import('node:http');
   const {
     compareSemver,
+    extractSafeTarGz,
     isAllowedGitHubDownloadUrl,
     parseGitHubRepo,
     validateGitHubBranch,
   } = await import('../server/services/updateService.ts');
+  const zlib = await import('node:zlib');
   const { PosCache } = await import('../server/cache/posCache.ts');
   const { createApiRouter } = await import('../server/routes.ts');
   const { createAuthToken } = await import('../server/security.ts');
@@ -2380,8 +2382,49 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-updates-'));
   const dbPath = path.join(tmpDir, 'updates.db');
   const backupDir = path.join(tmpDir, 'backups');
+  const liveAppDir = path.join(tmpDir, 'live-app');
   const db = createDatabase(dbPath);
   const cache = new PosCache();
+
+  // Helper to construct a valid USTAR .tar.gz archive in pure JS
+  const buildTarGz = (entries: Array<{ name: string; content: string }>) => {
+    const blocks: Buffer[] = [];
+    for (const entry of entries) {
+      const data = Buffer.from(entry.content, 'utf8');
+      const header = Buffer.alloc(512, 0);
+      header.write(entry.name, 0, 100, 'utf8');
+      header.write('0000644\0', 100, 8, 'utf8');
+      header.write('0000000\0', 108, 8, 'utf8');
+      header.write('0000000\0', 116, 8, 'utf8');
+      header.write(data.length.toString(8).padStart(11, '0') + '\0', 124, 12, 'utf8');
+      header.write('00000000000\0', 136, 12, 'utf8');
+      header.fill(0x20, 148, 156);
+      header.write('0', 156, 1, 'utf8');
+      header.write('ustar\0', 257, 6, 'utf8');
+      header.write('00', 263, 2, 'utf8');
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += header[i];
+      header.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'utf8');
+      blocks.push(header);
+      if (data.length > 0) {
+        const pad = (512 - (data.length % 512)) % 512;
+        blocks.push(data);
+        if (pad > 0) blocks.push(Buffer.alloc(pad, 0));
+      }
+    }
+    blocks.push(Buffer.alloc(1024, 0));
+    return zlib.gzipSync(Buffer.concat(blocks));
+  };
+
+  // Traversal inside tar.gz must be rejected
+  const evilTarGz = buildTarGz([{ name: '../evil.txt', content: 'hack' }]);
+  assert.throws(() => extractSafeTarGz(evilTarGz, path.join(tmpDir, 'evil-out')));
+
+  const validPatchTarGz = buildTarGz([
+    { name: 'package.json', content: JSON.stringify({ name: 'omnipos', version: '1.2.0' }) },
+    { name: 'server.cjs', content: 'module.exports = {};\n'.repeat(10) },
+    { name: 'dist/index.html', content: '<html><body>v1.2.0</body></html>' },
+  ]);
 
   let scenario: 'release_newer' | 'up_to_date_commit' | 'newer_commit' = 'up_to_date_commit';
 
@@ -2402,6 +2445,11 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
                 name: 'OmniPOS-Setup-1.2.0.exe',
                 size: 16,
                 browser_download_url: 'https://objects.githubusercontent.com/assets/OmniPOS-Setup-1.2.0.exe',
+              },
+              {
+                name: 'omnipos-patch-1.2.0.tar.gz',
+                size: validPatchTarGz.length,
+                browser_download_url: 'https://objects.githubusercontent.com/assets/omnipos-patch-1.2.0.tar.gz',
               },
             ],
           }),
@@ -2433,6 +2481,13 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
       });
     }
 
+    if (url.startsWith('https://objects.githubusercontent.com/assets/omnipos-patch-1.2.0.tar.gz')) {
+      return new Response(validPatchTarGz, {
+        status: 200,
+        headers: { 'Content-Type': 'application/gzip' },
+      });
+    }
+
     if (url.includes('/zipball/')) {
       return new Response(Buffer.from('MOCK_ZIP_ARCHIVE'), {
         status: 200,
@@ -2445,7 +2500,10 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
 
   const app = express();
   app.use(express.json());
-  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache, fetchImpl: mockFetch, localCommitSha: null }));
+  app.use(
+    '/api',
+    createApiRouter({ db, dbPath, backupDir, cache, fetchImpl: mockFetch, localCommitSha: null, liveAppDir })
+  );
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;
@@ -2532,10 +2590,28 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
     updateAvailable: boolean;
     reason: string;
     downloadFilename: string;
+    hasPatchPackage: boolean;
+    canApplyInApp: boolean;
   };
   assert.equal(check3.updateAvailable, true);
   assert.equal(check3.reason, 'new_release');
   assert.equal(check3.downloadFilename, 'OmniPOS-Setup-1.2.0.exe');
+  assert.equal(check3.hasPatchPackage, true);
+  assert.equal(check3.canApplyInApp, true);
+
+  // In-app one-click apply extracts live-app cleanly without full .exe reinstall
+  const applyRes = await fetch(`http://127.0.0.1:${port}/api/updates/apply`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo: 'aymen/omnipos', branch: 'main' }),
+  });
+  assert.equal(applyRes.status, 200);
+  const applyJson = (await applyRes.json()) as { applied: boolean; version: string; relaunchRequired: boolean };
+  assert.equal(applyJson.applied, true);
+  assert.equal(applyJson.version, '1.2.0');
+  assert.equal(applyJson.relaunchRequired, true);
+  assert.equal(fs.existsSync(path.join(liveAppDir, 'dist', 'index.html')), true);
+  assert.equal(fs.existsSync(path.join(liveAppDir, 'server.cjs')), true);
 
   const dlRes = await fetch(
     `http://127.0.0.1:${port}/api/updates/download?repo=aymen%2Fomnipos&branch=main`,
@@ -2552,6 +2628,8 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
   assert.ok(translations.fr.set.checkUpdatesBtn.length > 0);
   assert.ok(translations.ar.set.downloadUpdateBtn.length > 0);
   assert.ok(translations.fr.set.downloadUpdateBtn.length > 0);
+  assert.ok(translations.ar.set.applyUpdateBtn.length > 0);
+  assert.ok(translations.fr.set.applyUpdateBtn.length > 0);
   assert.ok(translations.ar.set.updateBadge.length > 0);
   assert.ok(translations.fr.set.updateBadge.length > 0);
 });

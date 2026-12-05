@@ -35,8 +35,71 @@ function writeTourProgressFile(data) {
   }
 }
 
+function compareSemver(a, b) {
+  const norm = (v) =>
+    String(v || '')
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => Number.parseInt(n, 10) || 0);
+  const pa = norm(a);
+  const pb = norm(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length, 3); i += 1) {
+    const va = pa[i] || 0;
+    const vb = pb[i] || 0;
+    if (va > vb) return 1;
+    if (va < vb) return -1;
+  }
+  return 0;
+}
+
+function resolveElectronRuntimeBundle() {
+  const builtInRoot = path.join(__dirname, '..');
+  const builtInVersion = app.getVersion();
+  const liveAppDir = path.join(app.getPath('userData'), 'live-app');
+  const livePkgPath = path.join(liveAppDir, 'package.json');
+  const liveServerCjs = path.join(liveAppDir, 'server.cjs');
+  const liveIndexHtml = path.join(liveAppDir, 'dist', 'index.html');
+
+  try {
+    if (fs.existsSync(livePkgPath) && fs.existsSync(liveServerCjs) && fs.existsSync(liveIndexHtml)) {
+      const parsed = JSON.parse(fs.readFileSync(livePkgPath, 'utf8'));
+      const liveVersion = String(parsed?.version || '').trim();
+      if (liveVersion && compareSemver(liveVersion, builtInVersion) >= 0) {
+        return {
+          appRoot: liveAppDir,
+          distDir: path.join(liveAppDir, 'dist'),
+          serverCjs: liveServerCjs,
+          version: liveVersion,
+          liveAppDir,
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('[OmniPOS] Failed to inspect live-app bundle, falling back to built-in:', err);
+  }
+
+  return {
+    appRoot: builtInRoot,
+    distDir: path.join(builtInRoot, 'dist'),
+    serverCjs: fs.existsSync(path.join(builtInRoot, 'server.cjs'))
+      ? path.join(builtInRoot, 'server.cjs')
+      : null,
+    version: builtInVersion,
+    liveAppDir,
+  };
+}
+
 ipcMain.handle('omnipos:tour-get', () => readTourProgressFile());
 ipcMain.handle('omnipos:tour-set', (_event, payload) => writeTourProgressFile(payload));
+ipcMain.handle('omnipos:relaunch', () => {
+  setTimeout(() => {
+    app.relaunch();
+    app.exit(0);
+  }, 150);
+  return true;
+});
 
 function waitForServer(url, retries = 30) {
   return new Promise((resolve, reject) => {
@@ -70,16 +133,25 @@ async function createWindow() {
 
   const port = process.env.PORT || 3000;
   const targetUrl = `http://127.0.0.1:${port}`;
+  const bundle = resolveElectronRuntimeBundle();
+  process.env.OMNIPOS_LIVE_APP_DIR = bundle.liveAppDir;
+  process.env.OMNIPOS_IS_ELECTRON = '1';
 
   // Boot embedded Express + SQLite backend in-process when launched from packaged desktop app
   if (!process.env.OMNIPOS_EXTERNAL_SERVER) {
     process.env.NODE_ENV = process.env.NODE_ENV || 'production';
-    process.env.OMNIPOS_APP_VERSION = app.getVersion();
-    const compiledServer = path.join(__dirname, '../server.js');
-    const serverEntry = fs.existsSync(compiledServer) ? '../server.js' : '../server.ts';
-    await import(serverEntry).catch((err) => {
+    process.env.OMNIPOS_APP_VERSION = bundle.version;
+    process.env.OMNIPOS_APP_ROOT = bundle.appRoot;
+    process.env.OMNIPOS_DIST_DIR = bundle.distDir;
+    try {
+      if (bundle.serverCjs) {
+        require(bundle.serverCjs);
+      } else {
+        await import('../server.ts');
+      }
+    } catch (err) {
       console.error('Failed to start embedded OmniPOS server:', err);
-    });
+    }
   }
 
   await waitForServer(`${targetUrl}/api/health`);

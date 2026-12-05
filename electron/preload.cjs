@@ -5,4 +5,5 @@ contextBridge.exposeInMainWorld('omniposDesktop', {
   platform: process.platform,
   getTourProgress: () => ipcRenderer.invoke('omnipos:tour-get'),
   saveTourProgress: (data) => ipcRenderer.invoke('omnipos:tour-set', data),
+  relaunchApp: () => ipcRenderer.invoke('omnipos:relaunch'),
 });

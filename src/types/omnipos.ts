@@ -353,6 +353,8 @@ export interface UpdateCheckResult {
   } | null;
   downloadFilename: string;
   downloadSizeBytes: number | null;
+  hasPatchPackage?: boolean;
+  canApplyInApp?: boolean;
 }
 
 export interface AuditLog {
@@ -412,6 +414,7 @@ declare global {
       platform: string;
       getTourProgress?: () => Promise<TourProgressStore>;
       saveTourProgress?: (data: TourProgressStore) => Promise<boolean>;
+      relaunchApp?: () => Promise<boolean>;
     };
   }
 }

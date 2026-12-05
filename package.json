@@ -8,9 +8,9 @@
     "dev": "tsx server.ts",
     "start": "tsx server.ts",
     "build": "vite build",
-    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=server.js",
+    "build:server": "esbuild server.ts --bundle --platform=node --format=cjs --external:vite --outfile=server.cjs",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist server.js server.cjs",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/omnipos.test.ts"
   },
@@ -22,7 +22,7 @@
     },
     "files": [
       "dist/**/*",
-      "server.js",
+      "server.cjs",
       "server.ts",
       "server/**/*",
       "src/types/**/*",

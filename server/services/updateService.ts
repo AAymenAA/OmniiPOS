@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
@@ -98,10 +99,16 @@ export function isAllowedGitHubDownloadUrl(rawUrl: string): boolean {
 export function getCurrentAppVersion(): string {
   const envVer = process.env.OMNIPOS_APP_VERSION?.trim();
   if (envVer) return envVer;
+  const appRootEnv = process.env.OMNIPOS_APP_ROOT?.trim();
+  const metaDir =
+    typeof import.meta !== 'undefined' && import.meta.url
+      ? path.dirname(fileURLToPath(import.meta.url))
+      : process.cwd();
   const candidates = [
+    ...(appRootEnv ? [path.resolve(appRootEnv, 'package.json')] : []),
     path.resolve(process.cwd(), 'package.json'),
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json'),
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../package.json'),
+    path.resolve(metaDir, '../package.json'),
+    path.resolve(metaDir, '../../package.json'),
   ];
   for (const pkgPath of candidates) {
     try {
@@ -215,6 +222,22 @@ function selectPreferredReleaseAsset(assets: GitHubReleaseApi['assets'] = []) {
   return assets.find((a) => isAllowedGitHubDownloadUrl(a.browser_download_url)) || null;
 }
 
+function selectPreferredPatchAsset(assets: GitHubReleaseApi['assets'] = []) {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+  return (
+    assets.find(
+      (a) =>
+        a.name.toLowerCase().endsWith('.tar.gz') &&
+        a.name.toLowerCase().includes('omnipos-patch') &&
+        isAllowedGitHubDownloadUrl(a.browser_download_url)
+    ) ||
+    assets.find(
+      (a) => a.name.toLowerCase().endsWith('.tar.gz') && isAllowedGitHubDownloadUrl(a.browser_download_url)
+    ) ||
+    null
+  );
+}
+
 async function resolveGitHubUpdatePayload(
   db: DatabaseSync,
   options: {
@@ -223,10 +246,12 @@ async function resolveGitHubUpdatePayload(
     fetchImpl?: typeof fetch;
     localCommitSha?: string | null;
     persistBaselineIfEmpty?: boolean;
+    liveAppDir?: string;
   } = {}
 ): Promise<{
   result: UpdateCheckResult;
   downloadUrl: string;
+  patchDownloadUrl: string | null;
 }> {
   const settings = getSettings(db);
   const rawRepo = options.repo !== undefined ? options.repo : settings.github_repo || '';
@@ -268,6 +293,7 @@ async function resolveGitHubUpdatePayload(
   const effectiveBaseline = localHead || storedBaseline;
 
   const preferredAsset = releaseData ? selectPreferredReleaseAsset(releaseData.assets) : null;
+  const patchAsset = releaseData ? selectPreferredPatchAsset(releaseData.assets) : null;
   const releaseTag = releaseData?.tag_name || '';
   const releaseVersion = releaseTag.replace(/^v/i, '');
   const hasNewRelease = Boolean(releaseData && releaseVersion && compareSemver(releaseVersion, currentVersion) > 0);
@@ -307,6 +333,10 @@ async function resolveGitHubUpdatePayload(
         ? `${repo}-${releaseTag}.zip`
         : `${repo}-${branch.replace(/\//g, '-')}-${safeShortSha}.zip`;
 
+  const liveDir = options.liveAppDir ?? process.env.OMNIPOS_LIVE_APP_DIR?.trim();
+  const hasPatchPackage = Boolean(hasNewRelease && patchAsset);
+  const canApplyInApp = Boolean(liveDir && hasPatchPackage);
+
   const result: UpdateCheckResult = {
     repo: fullName,
     branch,
@@ -339,9 +369,15 @@ async function resolveGitHubUpdatePayload(
       : null,
     downloadFilename,
     downloadSizeBytes: preferredAsset?.size ?? null,
+    hasPatchPackage,
+    canApplyInApp,
   };
 
-  return { result, downloadUrl };
+  return {
+    result,
+    downloadUrl,
+    patchDownloadUrl: patchAsset?.browser_download_url || null,
+  };
 }
 
 export async function checkGitHubUpdates(
@@ -352,6 +388,7 @@ export async function checkGitHubUpdates(
     branch?: string;
     fetchImpl?: typeof fetch;
     localCommitSha?: string | null;
+    liveAppDir?: string;
   } = {}
 ): Promise<UpdateCheckResult> {
   const { result } = await resolveGitHubUpdatePayload(db, {
@@ -420,4 +457,217 @@ export async function downloadGitHubUpdatePackage(
     buffer,
     latestSha: result.latestCommit?.sha || null,
   };
+}
+
+const MAX_PATCH_UNCOMPRESSED_BYTES = 50 * 1024 * 1024;
+
+function parsePaxPath(buf: Buffer): string | null {
+  const str = buf.toString('utf8');
+  for (const line of str.split('\n')) {
+    const eqIdx = line.indexOf('=');
+    if (eqIdx === -1) continue;
+    const spaceIdx = line.indexOf(' ');
+    if (spaceIdx === -1 || spaceIdx > eqIdx) continue;
+    const key = line.slice(spaceIdx + 1, eqIdx);
+    if (key === 'path') {
+      return line.slice(eqIdx + 1);
+    }
+  }
+  return null;
+}
+
+function sanitizePatchEntryPath(rawPath: string): string {
+  const normalized = String(rawPath || '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+  if (!normalized || normalized === '.') return '';
+  if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized) || normalized.includes('\0')) {
+    throw new AppError(400, 'Unsafe path inside update archive');
+  }
+  const parts = normalized.split('/');
+  if (parts.some((seg) => seg === '..' || seg === '')) {
+    throw new AppError(400, 'Invalid path traversal in update archive');
+  }
+  const allowed =
+    normalized === 'package.json' ||
+    normalized === 'server.cjs' ||
+    normalized === 'dist' ||
+    normalized.startsWith('dist/');
+  if (!allowed) {
+    throw new AppError(400, `Unexpected file in update archive: ${normalized}`);
+  }
+  return normalized;
+}
+
+export function extractSafeTarGz(tarGzBuffer: Buffer, destDir: string): void {
+  let tarBuf: Buffer;
+  try {
+    tarBuf = zlib.gunzipSync(tarGzBuffer, { maxOutputLength: MAX_PATCH_UNCOMPRESSED_BYTES });
+  } catch {
+    throw new AppError(400, 'Invalid or oversized gzip update archive');
+  }
+
+  const resolvedRoot = path.resolve(destDir);
+  fs.mkdirSync(resolvedRoot, { recursive: true });
+
+  let offset = 0;
+  let nextPaxPath: string | null = null;
+
+  while (offset + 512 <= tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    offset += 512;
+
+    if (header.every((b) => b === 0)) {
+      break;
+    }
+
+    const readString = (start: number, len: number) => {
+      const slice = header.subarray(start, start + len);
+      const zeroIdx = slice.indexOf(0);
+      return slice.subarray(0, zeroIdx === -1 ? len : zeroIdx).toString('utf8');
+    };
+
+    const namePart = readString(0, 100);
+    const sizeOctal = readString(124, 12).trim();
+    const typeFlag = readString(156, 1) || '0';
+    const prefixPart = readString(345, 155);
+    const size = Number.parseInt(sizeOctal || '0', 8);
+    if (!Number.isFinite(size) || size < 0 || offset + size > tarBuf.length) {
+      throw new AppError(400, 'Corrupt tar entry inside update archive');
+    }
+
+    const dataSlice = tarBuf.subarray(offset, offset + size);
+    const paddedSize = Math.ceil(size / 512) * 512;
+    offset += paddedSize;
+
+    if (typeFlag === 'x') {
+      nextPaxPath = parsePaxPath(dataSlice);
+      continue;
+    }
+    if (typeFlag === 'g') {
+      continue;
+    }
+
+    const combinedName = nextPaxPath || (prefixPart ? `${prefixPart}/${namePart}` : namePart);
+    nextPaxPath = null;
+
+    const cleanRel = sanitizePatchEntryPath(combinedName);
+    if (!cleanRel) continue;
+
+    const targetPath = path.resolve(resolvedRoot, cleanRel);
+    if (targetPath !== resolvedRoot && !targetPath.startsWith(resolvedRoot + path.sep)) {
+      throw new AppError(400, 'Path escape detected while extracting update');
+    }
+
+    if (typeFlag === '5') {
+      fs.mkdirSync(targetPath, { recursive: true });
+    } else if (typeFlag === '0' || typeFlag === '\0') {
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(targetPath, dataSlice);
+    } else {
+      throw new AppError(400, 'Unsupported symlink or special entry in update archive');
+    }
+  }
+}
+
+export async function applyGitHubUpdateInApp(
+  db: DatabaseSync,
+  actor: User,
+  options: {
+    repo?: string;
+    branch?: string;
+    fetchImpl?: typeof fetch;
+    liveAppDir?: string;
+  } = {}
+): Promise<{
+  applied: boolean;
+  version: string;
+  relaunchRequired: boolean;
+}> {
+  const liveAppDir = (options.liveAppDir ?? process.env.OMNIPOS_LIVE_APP_DIR ?? '').trim();
+  if (!liveAppDir) {
+    throw new AppError(400, 'In-app patching is only available in the installed desktop app');
+  }
+
+  const { result, patchDownloadUrl } = await resolveGitHubUpdatePayload(db, {
+    ...options,
+    persistBaselineIfEmpty: false,
+    liveAppDir,
+  });
+
+  if (!result.updateAvailable || result.reason !== 'new_release' || !patchDownloadUrl) {
+    throw new AppError(400, 'No ready in-app release patch package found on GitHub');
+  }
+
+  const res = await fetchGitHubWithSafeRedirects(patchDownloadUrl, 'application/octet-stream', options.fetchImpl ?? fetch);
+  if (!res.ok) {
+    throw new AppError(502, `Failed to download update patch from GitHub (HTTP ${res.status})`);
+  }
+  const patchBuf = Buffer.from(await res.arrayBuffer());
+  if (patchBuf.length === 0) {
+    throw new AppError(502, 'Downloaded update patch archive was empty');
+  }
+
+  const parentDir = path.dirname(path.resolve(liveAppDir));
+  fs.mkdirSync(parentDir, { recursive: true });
+  const stagingDir = path.join(parentDir, `live-app-staging-${Date.now()}`);
+  const oldBackupDir = path.join(parentDir, `live-app-old-${Date.now()}`);
+
+  try {
+    extractSafeTarGz(patchBuf, stagingDir);
+
+    const pkgPath = path.join(stagingDir, 'package.json');
+    const serverCjsPath = path.join(stagingDir, 'server.cjs');
+    const indexHtmlPath = path.join(stagingDir, 'dist', 'index.html');
+    if (!fs.existsSync(pkgPath) || !fs.existsSync(serverCjsPath) || !fs.existsSync(indexHtmlPath)) {
+      throw new AppError(400, 'Update patch is missing required application files');
+    }
+
+    const parsedPkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    const nextVersion = String(parsedPkg.version || result.release?.version || '').trim();
+    if (!nextVersion) {
+      throw new AppError(400, 'Update patch package.json is missing version');
+    }
+
+    if (fs.existsSync(liveAppDir)) {
+      fs.renameSync(liveAppDir, oldBackupDir);
+    }
+    try {
+      fs.renameSync(stagingDir, liveAppDir);
+    } catch (swapErr) {
+      if (fs.existsSync(oldBackupDir) && !fs.existsSync(liveAppDir)) {
+        fs.renameSync(oldBackupDir, liveAppDir);
+      }
+      throw swapErr;
+    }
+    if (fs.existsSync(oldBackupDir)) {
+      fs.rmSync(oldBackupDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+
+    const updatesToSave: Record<string, string> = {
+      github_repo: result.repo,
+      github_branch: result.branch,
+      github_last_checked_at: new Date().toISOString(),
+    };
+    if (result.latestCommit?.sha) {
+      updatesToSave.github_installed_sha = result.latestCommit.sha;
+    }
+    updateSettings(db, actor, updatesToSave);
+
+    logAudit(db, actor, 'APPLY_UPDATE', 'system', result.repo, {
+      version: nextVersion,
+      sha: result.latestCommit?.sha || null,
+    });
+
+    return {
+      applied: true,
+      version: nextVersion,
+      relaunchRequired: true,
+    };
+  } finally {
+    if (fs.existsSync(stagingDir)) {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
+    }
+  }
 }

@@ -7,7 +7,7 @@ import { PosCache } from './cache/posCache.ts';
 import { createAuthToken, hasPermission, resolveSafeBackupPath, ROLE_PERMISSIONS, verifyAuthToken } from './security.ts';
 import * as svc from './services/posService.ts';
 import { AppError } from './services/posService.ts';
-import { checkGitHubUpdates, downloadGitHubUpdatePackage } from './services/updateService.ts';
+import { applyGitHubUpdateInApp, checkGitHubUpdates, downloadGitHubUpdatePackage } from './services/updateService.ts';
 
 export interface DbContext {
   db: DatabaseSync;
@@ -16,6 +16,7 @@ export interface DbContext {
   cache?: PosCache;
   fetchImpl?: typeof fetch;
   localCommitSha?: string | null;
+  liveAppDir?: string;
 }
 
 declare global {
@@ -685,9 +686,27 @@ export function createApiRouter(ctx: DbContext) {
         branch: typeof branch === 'string' ? branch : undefined,
         fetchImpl: ctx.fetchImpl,
         localCommitSha: ctx.localCommitSha,
+        liveAppDir: ctx.liveAppDir,
       });
       await cache.onSettingsUpdated(svc.getSettings(ctx.db));
       res.json(result);
+    })
+  );
+
+  router.post(
+    '/updates/apply',
+    requireAuth,
+    requirePermission('settings.manage'),
+    asyncHandler(async (req, res) => {
+      const { repo, branch } = (req.body || {}) as { repo?: string; branch?: string };
+      const applied = await applyGitHubUpdateInApp(ctx.db, req.currentUser!, {
+        repo: typeof repo === 'string' ? repo : undefined,
+        branch: typeof branch === 'string' ? branch : undefined,
+        fetchImpl: ctx.fetchImpl,
+        liveAppDir: ctx.liveAppDir,
+      });
+      await cache.onSettingsUpdated(svc.getSettings(ctx.db));
+      res.json(applied);
     })
   );
 

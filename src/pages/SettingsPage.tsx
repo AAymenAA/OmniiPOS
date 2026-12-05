@@ -43,6 +43,7 @@ export const SettingsPage: React.FC = () => {
   const [importingBackup, setImportingBackup] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(availableUpdate);
   const [dataBusy, setDataBusy] = useState<'delete' | 'resetAll' | 'resetNegative' | null>(null);
   const backupFileRef = useRef<HTMLInputElement | null>(null);
@@ -218,6 +219,31 @@ export const SettingsPage: React.FC = () => {
       notify('error', err instanceof Error ? err.message : 'Download failed');
     } finally {
       setDownloadingUpdate(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    if (!updateResult) return;
+    setApplyingUpdate(true);
+    try {
+      const applied = await apiRequest<{ applied: boolean; version: string; relaunchRequired: boolean }>(
+        '/updates/apply',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            repo: updateResult.repo,
+            branch: updateResult.branch,
+          }),
+        }
+      );
+      notify('success', `${t.set.applyUpdateSuccess} (v${applied.version})`);
+      if (applied.relaunchRequired && window.omniposDesktop?.relaunchApp) {
+        await window.omniposDesktop.relaunchApp();
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to apply update');
+    } finally {
+      setApplyingUpdate(false);
     }
   };
 
@@ -725,7 +751,11 @@ export const SettingsPage: React.FC = () => {
 
                 {updateResult.updateAvailable && (
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                    <p className="text-xs text-slate-700">{t.set.updateInstallHint}</p>
+                    <p className="text-xs text-slate-700">
+                      {updateResult.canApplyInApp && window.omniposDesktop?.relaunchApp
+                        ? t.set.inAppUpdateHint
+                        : t.set.updateInstallHint}
+                    </p>
                     <div className="flex flex-wrap items-center gap-2">
                       {updateResult.reason === 'new_commit' && updateResult.latestCommit && (
                         <button
@@ -736,11 +766,30 @@ export const SettingsPage: React.FC = () => {
                           <span>{t.set.markSyncedBtn}</span>
                         </button>
                       )}
+                      {updateResult.canApplyInApp && window.omniposDesktop?.relaunchApp && (
+                        <button
+                          type="button"
+                          disabled={applyingUpdate || downloadingUpdate}
+                          onClick={handleApplyUpdate}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${applyingUpdate ? 'animate-spin' : ''}`} />
+                          <span>
+                            {applyingUpdate
+                              ? t.set.applyingUpdate
+                              : `${t.set.applyUpdateBtn} (${updateResult.release?.tagName || ''})`}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
-                        disabled={downloadingUpdate}
+                        disabled={downloadingUpdate || applyingUpdate}
                         onClick={handleDownloadUpdate}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                        className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50 cursor-pointer ${
+                          updateResult.canApplyInApp && window.omniposDesktop?.relaunchApp
+                            ? 'border border-slate-300 bg-white text-slate-800 hover:bg-slate-50'
+                            : 'bg-emerald-600 text-white hover:bg-emerald-700'
+                        }`}
                       >
                         <ArrowDownToLine className="h-3.5 w-3.5" />
                         <span>

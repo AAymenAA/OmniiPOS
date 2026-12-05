@@ -8,10 +8,14 @@ import { createDatabase } from './server/db.ts';
 import { createApiRouter, type DbContext } from './server/routes.ts';
 import { createDatabaseBackup, getSettings } from './server/services/posService.ts';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const appRoot =
+  process.env.OMNIPOS_APP_ROOT ||
+  (typeof import.meta !== 'undefined' && import.meta.url
+    ? path.dirname(fileURLToPath(import.meta.url))
+    : process.cwd());
 const PORT = Number(process.env.PORT) || 3000;
-const DB_PATH = process.env.OMNIPOS_DB_PATH || path.resolve(__dirname, 'data', 'omnipos.db');
-const BACKUP_DIR = process.env.OMNIPOS_BACKUP_DIR || path.resolve(__dirname, 'backups');
+const DB_PATH = process.env.OMNIPOS_DB_PATH || path.resolve(appRoot, 'data', 'omnipos.db');
+const BACKUP_DIR = process.env.OMNIPOS_BACKUP_DIR || path.resolve(appRoot, 'backups');
 
 async function startServer() {
   const app = express();
@@ -63,7 +67,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
+    const distDir = process.env.OMNIPOS_DIST_DIR || path.resolve(appRoot, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
