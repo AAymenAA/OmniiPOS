@@ -33,6 +33,12 @@ import {
   validateProductForm,
   validateRequiredText,
 } from '../utils/formValidation';
+import {
+  productHasExactBarcode,
+  productMatchesBarcode,
+  resolveBarcodeLookupTransition,
+  shouldTreatTextSearchEnterAsBarcode,
+} from '../utils/productSearch';
 
 const PAGE_SIZE = 100;
 
@@ -46,6 +52,7 @@ export const ProductsPage: React.FC = () => {
   const [categories, setCategories] = useState<Category[]>([]);
   const [search, setSearch] = useState('');
   const [barcodeSearch, setBarcodeSearch] = useState('');
+  const [committedBarcode, setCommittedBarcode] = useState('');
   const [catFilter, setCatFilter] = useState<string>('all');
   const [page, setPage] = useState(1);
   const [showModal, setShowModal] = useState(false);
@@ -372,25 +379,18 @@ export const ProductsPage: React.FC = () => {
 
   const handleBarcodeLookup = useCallback(
     (rawCode: string) => {
-      const code = rawCode.trim();
-      if (!code) {
-        setBarcodeSearch('');
+      const next = resolveBarcodeLookupTransition(products, rawCode);
+      setCommittedBarcode(next.committedBarcode);
+      setBarcodeSearch(next.inputValue);
+      setSearch('');
+      if (!next.committedBarcode) {
         return;
       }
-      setBarcodeSearch(code);
-      setSearch('');
       setCatFilter('all');
       setPage(1);
 
-      const lower = code.toLowerCase();
-      const anyMatch = products.some(
-        (p) =>
-          (p.unit_barcode && p.unit_barcode.toLowerCase().includes(lower)) ||
-          (p.pack_barcode && p.pack_barcode.toLowerCase().includes(lower)) ||
-          (p.extra_barcodes?.some((b) => b.toLowerCase().includes(lower)) ?? false)
-      );
-      if (!anyMatch) {
-        notify('error', `${t.pos.barcodeNotFound} (${code})`);
+      if (!next.found) {
+        notify('error', `${t.pos.barcodeNotFound} (${next.committedBarcode})`);
       }
     },
     [notify, products, t.pos.barcodeNotFound]
@@ -422,20 +422,19 @@ export const ProductsPage: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleBarcodeLookup, showCatModal, showCsvModal, showModal]);
 
+  const activeBarcodeQuery = barcodeSearch.trim() || committedBarcode.trim();
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const bq = barcodeSearch.trim().toLowerCase();
+    const bq = activeBarcodeQuery.toLowerCase();
     const matches = products.filter((p) => {
       if (catFilter === 'favorites') {
         if (!p.is_favorite) return false;
       } else if (catFilter !== 'all' && String(p.category_id || '') !== catFilter) {
         return false;
       }
-      if (bq) {
-        const unitMatch = p.unit_barcode && p.unit_barcode.toLowerCase().includes(bq);
-        const packMatch = p.pack_barcode && p.pack_barcode.toLowerCase().includes(bq);
-        const extraMatch = p.extra_barcodes?.some((b) => b.toLowerCase().includes(bq)) ?? false;
-        if (!unitMatch && !packMatch && !extraMatch) return false;
+      if (bq && !productMatchesBarcode(p, bq)) {
+        return false;
       }
       if (!q) return true;
       return (
@@ -450,25 +449,15 @@ export const ProductsPage: React.FC = () => {
 
     if (!bq) return matches;
     return matches.sort((a, b) => {
-      const aExact =
-        a.unit_barcode?.toLowerCase() === bq ||
-        a.pack_barcode?.toLowerCase() === bq ||
-        (a.extra_barcodes?.some((x) => x.toLowerCase() === bq) ?? false)
-          ? 0
-          : 1;
-      const bExact =
-        b.unit_barcode?.toLowerCase() === bq ||
-        b.pack_barcode?.toLowerCase() === bq ||
-        (b.extra_barcodes?.some((x) => x.toLowerCase() === bq) ?? false)
-          ? 0
-          : 1;
+      const aExact = productHasExactBarcode(a, bq) ? 0 : 1;
+      const bExact = productHasExactBarcode(b, bq) ? 0 : 1;
       return aExact - bExact;
     });
-  }, [products, catFilter, search, barcodeSearch]);
+  }, [products, catFilter, search, activeBarcodeQuery]);
 
   useEffect(() => {
     setPage(1);
-  }, [search, barcodeSearch, catFilter]);
+  }, [search, barcodeSearch, committedBarcode, catFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -487,6 +476,12 @@ export const ProductsPage: React.FC = () => {
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && shouldTreatTextSearchEnterAsBarcode(products, search)) {
+                  e.preventDefault();
+                  handleBarcodeLookup(search);
+                }
+              }}
               placeholder={t.searchPlaceholder}
               className="w-full rounded-lg border border-slate-200 ps-9 pe-3 py-2 text-sm focus:border-emerald-600 focus:outline-none"
             />
@@ -498,21 +493,35 @@ export const ProductsPage: React.FC = () => {
               ref={barcodeInputRef}
               type="text"
               value={barcodeSearch}
-              onChange={(e) => setBarcodeSearch(e.target.value)}
+              onChange={(e) => {
+                const nextVal = e.target.value;
+                setBarcodeSearch(nextVal);
+                if (committedBarcode) {
+                  setCommittedBarcode('');
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   handleBarcodeLookup(barcodeSearch);
+                } else if (e.key === 'Escape') {
+                  setBarcodeSearch('');
+                  setCommittedBarcode('');
                 }
               }}
-              placeholder={t.prod.barcodeSearchPlaceholder}
+              placeholder={
+                committedBarcode
+                  ? `${committedBarcode} — ${t.prod.barcodeSearchPlaceholder}`
+                  : t.prod.barcodeSearchPlaceholder
+              }
               className="w-full rounded-lg border border-slate-200 ps-9 pe-8 py-2 font-mono text-sm focus:border-emerald-600 focus:outline-none"
             />
-            {barcodeSearch && (
+            {(barcodeSearch || committedBarcode) && (
               <button
                 type="button"
                 onClick={() => {
                   setBarcodeSearch('');
+                  setCommittedBarcode('');
                   barcodeInputRef.current?.focus();
                 }}
                 className="absolute end-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"

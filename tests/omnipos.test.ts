@@ -1310,7 +1310,7 @@ test('OmniPOS deleteProduct deletes unused products cleanly and protects invoice
     (err: unknown) => err instanceof svc.AppError && err.status === 404
   );
 
-  // 2. Product referenced by a sale cannot be deleted (409 PRODUCT_IN_USE)
+  // 2. Product referenced by a sale can be deleted cleanly while preserving historical invoice snapshots & reports
   const soldProd = svc.createProduct(db, admin, {
     name_fr: 'Produit Vendu',
     name_ar: 'منتج مباع',
@@ -1320,16 +1320,33 @@ test('OmniPOS deleteProduct deletes unused products cleanly and protects invoice
     initial_stock_qty: 10,
   });
   svc.openCashSession(db, admin, { opening_cash_cents: 10000 });
-  svc.createSale(db, admin, {
+  const sale = svc.createSale(db, admin, {
     items: [{ product_id: soldProd.id, is_pack: false, qty: 1 }],
     amount_received_cents: 3000,
-  });
+  }) as unknown as { id: number };
 
-  assert.throws(
-    () => svc.deleteProduct(db, admin, soldProd.id),
-    (err: unknown) => err instanceof svc.AppError && err.status === 409 && err.code === 'PRODUCT_IN_USE'
+  const soldDeleteRes = svc.deleteProduct(db, admin, soldProd.id);
+  assert.deepEqual(soldDeleteRes, { deleted: true, id: soldProd.id });
+  assert.equal(svc.getProductById(db, soldProd.id), undefined);
+  assert.equal(svc.findProductByBarcode(db, '613888001'), null);
+
+  const preservedSale = svc.getSaleById(db, Number(sale.id)) as unknown as {
+    total_cents: number;
+    items: Array<{ product_id: number | null; product_name_snapshot: string; line_total_cents: number }>;
+  };
+  assert.equal(preservedSale.total_cents, 3000);
+  assert.equal(preservedSale.items.length, 1);
+  assert.equal(preservedSale.items[0].product_id, null);
+  assert.equal(preservedSale.items[0].product_name_snapshot, 'Produit Vendu');
+  assert.equal(preservedSale.items[0].line_total_cents, 3000);
+
+  const reportAfterDelete = svc.getReports(db, {});
+  assert.equal(
+    reportAfterDelete.salesByProduct.some(
+      (r) => r.name_fr === 'Produit Vendu' && Number(r.revenue_cents) === 3000
+    ),
+    true
   );
-  assert.ok(svc.getProductById(db, soldProd.id));
 
   assert.ok(translations.ar.prod.confirmDeleteProduct.length > 0);
   assert.ok(translations.fr.prod.confirmDeleteProduct.length > 0);
@@ -2700,3 +2717,69 @@ test('OmniPOS persists POS selected categories (including favorites) per user ac
   );
   assert.equal(backing.has(user1Key), false);
 });
+
+test('OmniPOS Products barcode lookup retains product filter while clearing input for next barcode scan', async () => {
+  const {
+    productHasExactBarcode,
+    productMatchesBarcode,
+    resolveBarcodeLookupTransition,
+    shouldTreatTextSearchEnterAsBarcode,
+  } = await import('../src/utils/productSearch.ts');
+
+  const sampleProducts = [
+    {
+      id: 1,
+      name_fr: 'Lait',
+      name_ar: 'حليب',
+      category_id: 1,
+      description: null,
+      unit_barcode: '613000111222',
+      extra_barcodes: ['613000999888'],
+      purchase_price_cents: 8000,
+      unit_selling_price_cents: 10000,
+      has_pack: 1,
+      pack_barcode: '613000333444',
+      pack_selling_price_cents: 115000,
+      units_per_pack: 12,
+      min_stock_qty: 2,
+      stock_qty: 24,
+      damaged_qty: 0,
+      allow_decimal: 0,
+      expiration_date: null,
+      is_active: 1,
+      created_at: '',
+      updated_at: '',
+    },
+  ];
+
+  // Lookup finds product across unit, pack, or extra barcodes AND clears inputValue immediately
+  const hit1 = resolveBarcodeLookupTransition(sampleProducts, ' 613000111222 ');
+  assert.deepEqual(hit1, {
+    committedBarcode: '613000111222',
+    inputValue: '',
+    found: true,
+  });
+  assert.equal(productMatchesBarcode(sampleProducts[0], hit1.committedBarcode), true);
+  assert.equal(productHasExactBarcode(sampleProducts[0], hit1.committedBarcode), true);
+
+  const hitExtra = resolveBarcodeLookupTransition(sampleProducts, '613000999888');
+  assert.deepEqual(hitExtra, {
+    committedBarcode: '613000999888',
+    inputValue: '',
+    found: true,
+  });
+
+  // Unknown barcode still clears inputValue so next scan isn't appended
+  const miss = resolveBarcodeLookupTransition(sampleProducts, '999999999999');
+  assert.deepEqual(miss, {
+    committedBarcode: '999999999999',
+    inputValue: '',
+    found: false,
+  });
+
+  // Text search box distinguishes normal name search vs scanned barcode
+  assert.equal(shouldTreatTextSearchEnterAsBarcode(sampleProducts, 'حليب'), false);
+  assert.equal(shouldTreatTextSearchEnterAsBarcode(sampleProducts, '613000111222'), true);
+  assert.equal(shouldTreatTextSearchEnterAsBarcode(sampleProducts, '123456'), true);
+});
+

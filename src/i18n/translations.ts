@@ -273,7 +273,8 @@ export const translations = {
       additionalBarcodes: 'Codes-barres supplémentaires',
       additionalBarcodePlaceholder: 'Saisir ou scanner + Entrée',
       addBarcodeBtn: 'Ajouter',
-      confirmDeleteProduct: 'Voulez-vous vraiment supprimer ce produit ?',
+      confirmDeleteProduct:
+        'Voulez-vous vraiment supprimer ce produit ? Les factures passées conserveront son nom et ses montants.',
       productDeleted: 'Produit supprimé avec succès.',
       productInUseError:
         'Impossible de supprimer ce produit car il est lié à des ventes, achats ou retours existants.',
@@ -855,7 +856,8 @@ export const translations = {
       additionalBarcodes: 'باركودات إضافية',
       additionalBarcodePlaceholder: 'أدخل أو امسح باركود ثم Enter',
       addBarcodeBtn: 'إضافة',
-      confirmDeleteProduct: 'هل أنت متأكد من حذف هذا المنتج نهائياً؟',
+      confirmDeleteProduct:
+        'هل أنت متأكد من حذف هذا المنتج؟ ستحتفظ الفواتير السابقة باسمه وتفاصيله.',
       productDeleted: 'تم حذف المنتج بنجاح.',
       productInUseError:
         'لا يمكن حذف هذا المنتج لارتباطه بفواتير مبيعات أو مشتريات أو مرتجعات سابقة.',

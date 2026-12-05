@@ -884,18 +884,10 @@ export function deleteProduct(db: DatabaseSync, actor: User, productId: number):
       throw new AppError(404, 'Product not found', 'PRODUCT_NOT_FOUND');
     }
 
-    const hasSales = db.prepare('SELECT 1 FROM sale_items WHERE product_id = ? LIMIT 1').get(productId);
-    const hasPurchases = db.prepare('SELECT 1 FROM purchase_items WHERE product_id = ? LIMIT 1').get(productId);
-    const hasReturns = db.prepare('SELECT 1 FROM return_items WHERE product_id = ? LIMIT 1').get(productId);
-    if (hasSales || hasPurchases || hasReturns) {
-      throw new AppError(
-        409,
-        'Cannot delete product linked to existing sales, purchases, or returns',
-        'PRODUCT_IN_USE'
-      );
-    }
-
+    // Remove stock movement & barcode rows; historical sale_items, purchase_items, and return_items
+    // keep their stored snapshots while SQLite sets product_id to NULL via ON DELETE SET NULL.
     db.prepare('DELETE FROM stock_movements WHERE product_id = ?').run(productId);
+    db.prepare('DELETE FROM product_barcodes WHERE product_id = ?').run(productId);
     const res = db.prepare('DELETE FROM products WHERE id = ?').run(productId);
     if (res.changes === 0) {
       throw new AppError(404, 'Product not found', 'PRODUCT_NOT_FOUND');
@@ -904,6 +896,7 @@ export function deleteProduct(db: DatabaseSync, actor: User, productId: number):
     logAudit(db, actor, 'DELETE_PRODUCT', 'product', productId, {
       name_fr: existing.name_fr,
       name_ar: existing.name_ar,
+      invoicesPreserved: true,
     });
     return { deleted: true, id: productId };
   });
