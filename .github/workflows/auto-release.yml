@@ -48,6 +48,7 @@ jobs:
       - name: Build Windows installer (.exe)
         shell: bash
         run: |
+          node scripts/ensure-build-icons.mjs
           npm install --save-dev --legacy-peer-deps electron@^36.0.0 electron-builder@^25.1.8
           npx electron-builder --win nsis --publish never -c.directories.output=release
 
