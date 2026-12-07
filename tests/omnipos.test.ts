@@ -2445,7 +2445,7 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
 
   let scenario: 'release_newer' | 'up_to_date_commit' | 'newer_commit' = 'up_to_date_commit';
 
-  const mockFetch: typeof fetch = async (input) => {
+  const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 
     if (url.endsWith('/releases/latest')) {
@@ -2506,6 +2506,21 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
     }
 
     if (url.includes('/zipball/')) {
+      const reqHeaders = new Headers(init?.headers);
+      const accept = reqHeaders.get('accept') || '';
+      if (accept === 'application/octet-stream') {
+        return new Response(
+          JSON.stringify({ message: "Unsupported 'Accept' header: 'application/octet-stream'" }),
+          { status: 415, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(null, {
+        status: 302,
+        headers: { Location: 'https://codeload.github.com/aymen/omnipos/legacy.zip/main' },
+      });
+    }
+
+    if (url.startsWith('https://codeload.github.com/aymen/omnipos/legacy.zip/main')) {
       return new Response(Buffer.from('MOCK_ZIP_ARCHIVE'), {
         status: 200,
         headers: { 'Content-Type': 'application/zip' },
@@ -2594,6 +2609,16 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
   assert.equal(check2.reason, 'new_commit');
   assert.equal(check2.latestCommit.shortSha, 'bbbbbbb');
   assert.ok(check2.downloadFilename.endsWith('.zip'));
+
+  // Downloading commit zipball must redirect cleanly through codeload.github.com without HTTP 415
+  const zipDlRes = await fetch(
+    `http://127.0.0.1:${port}/api/updates/download?repo=aymen%2Fomnipos&branch=main`,
+    {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }
+  );
+  assert.equal(zipDlRes.status, 200);
+  assert.equal(await zipDlRes.text(), 'MOCK_ZIP_ARCHIVE');
 
   // New GitHub Release -> detected with .exe installer asset and streamed via /updates/download
   scenario = 'release_newer';

@@ -143,9 +143,23 @@ export function getLocalGitHeadSha(): string | null {
   }
 }
 
+function resolveGitHubAcceptHeader(url: URL, mode: 'api' | 'download'): string {
+  if (mode === 'api') {
+    return 'application/vnd.github+json';
+  }
+  const host = url.hostname.toLowerCase();
+  if (host === 'api.github.com') {
+    if (/\/releases\/assets\/\d+$/i.test(url.pathname)) {
+      return 'application/octet-stream';
+    }
+    return 'application/vnd.github+json';
+  }
+  return 'application/octet-stream, */*;q=0.8';
+}
+
 async function fetchGitHubWithSafeRedirects(
   initialUrl: string,
-  accept: string,
+  mode: 'api' | 'download',
   fetchImpl: typeof fetch
 ): Promise<Response> {
   let currentUrl = initialUrl;
@@ -156,7 +170,7 @@ async function fetchGitHubWithSafeRedirects(
 
     const parsed = new URL(currentUrl);
     const headers: Record<string, string> = {
-      Accept: accept,
+      Accept: resolveGitHubAcceptHeader(parsed, mode),
       'User-Agent': 'OmniPOS-Updater/1.0',
     };
     const token = process.env.GITHUB_TOKEN?.trim();
@@ -263,7 +277,7 @@ async function resolveGitHubUpdatePayload(
   const commitUrl = `https://api.github.com/repos/${owner}/${repo}/commits/${encodeURIComponent(branch)}`;
 
   let releaseData: GitHubReleaseApi | null = null;
-  const releaseRes = await fetchGitHubWithSafeRedirects(releaseUrl, 'application/vnd.github+json', fetchImpl);
+  const releaseRes = await fetchGitHubWithSafeRedirects(releaseUrl, 'api', fetchImpl);
   if (releaseRes.ok) {
     releaseData = (await releaseRes.json()) as GitHubReleaseApi;
   } else if (releaseRes.status !== 404) {
@@ -274,7 +288,7 @@ async function resolveGitHubUpdatePayload(
   }
 
   let commitData: GitHubCommitApi | null = null;
-  const commitRes = await fetchGitHubWithSafeRedirects(commitUrl, 'application/vnd.github+json', fetchImpl);
+  const commitRes = await fetchGitHubWithSafeRedirects(commitUrl, 'api', fetchImpl);
   if (commitRes.ok) {
     commitData = (await commitRes.json()) as GitHubCommitApi;
   } else if (commitRes.status === 404 && !releaseData) {
@@ -434,7 +448,7 @@ export async function downloadGitHubUpdatePackage(
     persistBaselineIfEmpty: false,
   });
 
-  const res = await fetchGitHubWithSafeRedirects(downloadUrl, 'application/octet-stream', options.fetchImpl ?? fetch);
+  const res = await fetchGitHubWithSafeRedirects(downloadUrl, 'download', options.fetchImpl ?? fetch);
   if (!res.ok) {
     throw new AppError(502, `Failed to download update package from GitHub (HTTP ${res.status})`);
   }
@@ -600,7 +614,7 @@ export async function applyGitHubUpdateInApp(
     throw new AppError(400, 'No ready in-app release patch package found on GitHub');
   }
 
-  const res = await fetchGitHubWithSafeRedirects(patchDownloadUrl, 'application/octet-stream', options.fetchImpl ?? fetch);
+  const res = await fetchGitHubWithSafeRedirects(patchDownloadUrl, 'download', options.fetchImpl ?? fetch);
   if (!res.ok) {
     throw new AppError(502, `Failed to download update patch from GitHub (HTTP ${res.status})`);
   }
