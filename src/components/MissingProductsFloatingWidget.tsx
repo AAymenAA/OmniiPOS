@@ -12,7 +12,6 @@ export const MissingProductsFloatingWidget: React.FC = () => {
   const [submitting, setSubmitting] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [productName, setProductName] = useState('');
-  const [notes, setNotes] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
 
   const canAccess = Boolean(user) && hasPerm('products.view');
@@ -74,12 +73,10 @@ export const MissingProductsFloatingWidget: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({
           product_name: trimmedName,
-          notes: notes.trim() || undefined,
         }),
       });
       setItems((prev) => [created, ...prev]);
       setProductName('');
-      setNotes('');
       notify('success', t.requests.savedToast);
       inputRef.current?.focus();
     } catch (err) {
@@ -182,15 +179,15 @@ export const MissingProductsFloatingWidget: React.FC = () => {
               </button>
             </div>
 
-            {/* Quick Add Form */}
+            {/* Quick Add Form (Single Input) */}
             <form
               onSubmit={handleSave}
-              className="shrink-0 p-4 border-b border-[#D8E3F1] dark:border-slate-700 space-y-2.5 bg-white dark:bg-slate-900"
+              className="shrink-0 p-4 border-b border-[#D8E3F1] dark:border-slate-700 bg-white dark:bg-slate-900"
             >
-              <div>
-                <label className="block text-xs font-bold text-[#102D55] dark:text-slate-200 mb-1">
-                  {t.requests.productNameLabel}
-                </label>
+              <label className="block text-xs font-bold text-[#102D55] dark:text-slate-200 mb-1.5">
+                {t.requests.productNameLabel}
+              </label>
+              <div className="flex items-center gap-2">
                 <input
                   ref={inputRef}
                   type="text"
@@ -198,24 +195,12 @@ export const MissingProductsFloatingWidget: React.FC = () => {
                   value={productName}
                   onChange={(e) => setProductName(e.target.value)}
                   placeholder={t.requests.productNamePlaceholder}
-                  className="w-full rounded-xl border border-[#94B4D8] dark:border-slate-600 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-sm font-semibold text-[#102D55] dark:text-white placeholder:text-slate-400 focus:border-[#174A83] focus:outline-none focus:ring-2 focus:ring-[#174A83]/20"
-                />
-              </div>
-
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  maxLength={300}
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  placeholder={t.requests.notesPlaceholder}
-                  aria-label={t.requests.notesLabel}
-                  className="flex-1 min-w-0 rounded-xl border border-[#D8E3F1] dark:border-slate-600 bg-[#F8FAFD] dark:bg-slate-800 px-3 py-2 text-xs text-[#102D55] dark:text-slate-100 placeholder:text-slate-400 focus:border-[#174A83] focus:outline-none"
+                  className="flex-1 min-w-0 rounded-xl border border-[#94B4D8] dark:border-slate-600 bg-white dark:bg-slate-800 px-3.5 py-2.5 text-sm font-semibold text-[#102D55] dark:text-white placeholder:text-slate-400 focus:border-[#174A83] focus:outline-none focus:ring-2 focus:ring-[#174A83]/20"
                 />
                 <button
                   type="submit"
                   disabled={submitting || !productName.trim()}
-                  className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-[#102D55] hover:bg-[#174A83] dark:bg-sky-600 dark:hover:bg-sky-500 px-4 py-2 text-xs font-bold text-white shadow-xs disabled:opacity-45 transition-colors cursor-pointer"
+                  className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-[#102D55] hover:bg-[#174A83] dark:bg-sky-600 dark:hover:bg-sky-500 px-4 py-2.5 text-xs font-bold text-white shadow-xs disabled:opacity-45 transition-colors cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   <span>{submitting ? t.loading : t.requests.saveBtn}</span>
