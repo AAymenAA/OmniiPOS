@@ -317,6 +317,18 @@ export function initializeSchema(db: DatabaseSync): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS product_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_name TEXT NOT NULL,
+      notes TEXT,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'purchased')),
+      requested_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      requested_by_name TEXT NOT NULL,
+      purchased_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      purchased_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_products_active_stock ON products(is_active, stock_qty);
     CREATE INDEX IF NOT EXISTS idx_products_active_expiry ON products(is_active, expiration_date);
     CREATE INDEX IF NOT EXISTS idx_cash_sessions_opened_at ON cash_sessions(opened_at);
@@ -330,6 +342,7 @@ export function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_return_items_invoice ON return_items(return_invoice_id);
     CREATE INDEX IF NOT EXISTS idx_return_items_product ON return_items(product_id);
     CREATE INDEX IF NOT EXISTS idx_expenses_sp_date ON expenses(supplier_payment_id, expense_date);
+    CREATE INDEX IF NOT EXISTS idx_product_requests_status ON product_requests(status, id DESC);
   `);
 
   const productColumns = db.prepare('PRAGMA table_info(products)').all() as Array<{ name: string }>;

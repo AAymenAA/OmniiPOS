@@ -12,6 +12,7 @@ import type {
   PaginatedInventoryStock,
   PaginatedStockMovements,
   Product,
+  ProductRequest,
   StockMovement,
   StockMovementType,
   User,
@@ -3375,4 +3376,103 @@ export function importDatabaseFromBuffer(
     throw err;
   }
 }
+
+export function listPendingProductRequests(db: DatabaseSync): ProductRequest[] {
+  return db
+    .prepare(
+      `SELECT id, product_name, notes, status, requested_by_user_id, requested_by_name,
+              purchased_by_user_id, purchased_at, created_at
+       FROM product_requests
+       WHERE status = 'pending'
+       ORDER BY id DESC`
+    )
+    .all() as unknown as ProductRequest[];
+}
+
+export function createProductRequest(
+  db: DatabaseSync,
+  actor: User,
+  input: { product_name?: unknown; notes?: unknown }
+): ProductRequest {
+  if (typeof input.product_name !== 'string') {
+    throw new AppError(400, 'Product name is required');
+  }
+  const productName = input.product_name.trim();
+  if (!productName) {
+    throw new AppError(400, 'Product name is required');
+  }
+  if (productName.length > 160) {
+    throw new AppError(400, 'Product name must be 160 characters or fewer');
+  }
+
+  let cleanNotes: string | null = null;
+  if (input.notes !== undefined && input.notes !== null) {
+    if (typeof input.notes !== 'string') {
+      throw new AppError(400, 'Invalid notes format');
+    }
+    const trimmedNotes = input.notes.trim();
+    if (trimmedNotes.length > 300) {
+      throw new AppError(400, 'Notes must be 300 characters or fewer');
+    }
+    cleanNotes = trimmedNotes.length > 0 ? trimmedNotes : null;
+  }
+
+  const requesterName = (actor.full_name || actor.username).trim();
+  const res = db
+    .prepare(
+      `INSERT INTO product_requests (
+        product_name, notes, status, requested_by_user_id, requested_by_name
+      ) VALUES (?, ?, 'pending', ?, ?)`
+    )
+    .run(productName, cleanNotes, actor.id, requesterName);
+
+  const insertedId = Number(res.lastInsertRowid);
+  const created = db
+    .prepare(
+      `SELECT id, product_name, notes, status, requested_by_user_id, requested_by_name,
+              purchased_by_user_id, purchased_at, created_at
+       FROM product_requests
+       WHERE id = ?`
+    )
+    .get(insertedId) as unknown as ProductRequest;
+
+  logAudit(db, actor, 'CREATE_PRODUCT_REQUEST', 'product_request', insertedId, {
+    product_name: productName,
+  });
+
+  return created;
+}
+
+export function markProductRequestPurchased(
+  db: DatabaseSync,
+  actor: User,
+  id: number
+): { purchased: true; id: number } {
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new AppError(400, 'Invalid product request id');
+  }
+
+  const existing = db
+    .prepare('SELECT id, product_name, status FROM product_requests WHERE id = ?')
+    .get(id) as { id: number; product_name: string; status: string } | undefined;
+
+  if (!existing || existing.status !== 'pending') {
+    throw new AppError(404, 'Requested product not found');
+  }
+
+  db.prepare(
+    `UPDATE product_requests
+     SET status = 'purchased',
+         purchased_by_user_id = ?,
+         purchased_at = datetime('now')
+     WHERE id = ? AND status = 'pending'`
+  ).run(actor.id, id);
+
+  logAudit(db, actor, 'MARK_PRODUCT_REQUEST_PURCHASED', 'product_request', id, {
+    product_name: existing.product_name,
+  });
+
+  return { purchased: true, id };
+}
+
 

@@ -674,6 +674,36 @@ export function createApiRouter(ctx: DbContext) {
     res.download(safePath);
   });
 
+  // Customer-Requested Missing Products
+  router.get('/product-requests', requireAuth, requirePermission('products.view'), (_req, res) => {
+    res.json(svc.listPendingProductRequests(ctx.db));
+  });
+
+  router.post('/product-requests', requireAuth, requirePermission('products.view'), (req, res) => {
+    const { product_name, notes } = (req.body || {}) as {
+      product_name?: unknown;
+      notes?: unknown;
+    };
+    const created = svc.createProductRequest(ctx.db, req.currentUser!, {
+      product_name,
+      notes,
+    });
+    res.status(201).json(created);
+  });
+
+  router.post(
+    '/product-requests/:id/purchased',
+    requireAuth,
+    requirePermission('products.view'),
+    (req, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        throw new AppError(400, 'Invalid product request id');
+      }
+      res.json(svc.markProductRequestPurchased(ctx.db, req.currentUser!, id));
+    }
+  );
+
   // GitHub Updates
   router.post(
     '/updates/check',

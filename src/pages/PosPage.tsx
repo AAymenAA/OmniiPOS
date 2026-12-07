@@ -853,12 +853,6 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
         setAutoPrintReceipt(withPrint);
         setHideReceiptChangeDetails(hideChangeDetails);
         setCompletedSale(sale);
-        notify(
-          'success',
-          !hideChangeDetails && sale.change_cents > 0
-            ? `${t.pos.saleSuccess} (${t.pos.changeDue}: ${formatDZD(sale.change_cents, lang, currency)})`
-            : t.pos.saleSuccess
-        );
         await Promise.all([loadProducts(), refreshActiveSession()]);
         searchInputRef.current?.focus();
       } catch (err) {
@@ -871,15 +865,11 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       activeCashSession,
       cart,
       cartTotalCents,
-      currency,
-      lang,
       loadProducts,
       notify,
       refreshActiveSession,
       submittingSale,
-      t.pos.changeDue,
       t.pos.openSessionWarning,
-      t.pos.saleSuccess,
     ]
   );
 

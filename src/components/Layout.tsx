@@ -33,6 +33,7 @@ import { useApp } from '../context/AppContext';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import type { PermissionKey } from '../types/omnipos';
 import { formatDZD } from '../utils/format';
+import { MissingProductsFloatingWidget } from './MissingProductsFloatingWidget';
 
 export type NavPage =
   | 'dashboard'
@@ -303,7 +304,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
       </aside>
 
       {/* Main Content Shell */}
-      <div className="flex-1 flex flex-col min-w-0 min-h-0 h-full">
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 h-full relative">
         {/* Clean Top Bar */}
         {isPosPage ? (
           <header className="no-print min-h-14 py-1 shrink-0 bg-white border-b border-[#D8E3F1] px-3 sm:px-4 flex items-center justify-between gap-3">
@@ -604,6 +605,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
             {children}
           </div>
         </main>
+        <MissingProductsFloatingWidget />
       </div>
     </div>
   );

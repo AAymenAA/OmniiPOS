@@ -2961,5 +2961,149 @@ test('OmniPOS login update prompt formats version labels, respects permissions/d
   assert.equal(translations.fr.set.laterBtn, 'Later');
 });
 
+test('OmniPOS floating missing-products list enforces auth, saves customer requests, and hides them once marked purchased', async (t) => {
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
 
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-requests-test-'));
+  const dbPath = path.join(tmpDir, 'requests.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const cache = new PosCache();
+  const ctx = { db: createDatabase(dbPath), dbPath, backupDir, cache };
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter(ctx));
 
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}/api`;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await cache.close();
+    try {
+      ctx.db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  async function api<T>(endpoint: string, init?: RequestInit & { token?: string }): Promise<{ status: number; data: T }> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(init?.headers as Record<string, string> | undefined),
+    };
+    if (init?.token) headers.Authorization = `Bearer ${init.token}`;
+    const res = await fetch(`${baseUrl}${endpoint}`, { ...init, headers });
+    const data = (await res.json()) as T;
+    return { status: res.status, data };
+  }
+
+  // Unauthenticated access rejected
+  const unauthRes = await api<{ error: string }>('/product-requests');
+  assert.equal(unauthRes.status, 401);
+
+  const boot = await api<{ token: string }>('/setup/bootstrap', {
+    method: 'POST',
+    body: JSON.stringify({
+      username: 'admin',
+      full_name: 'Admin Store',
+      password: 'StrongPassword123',
+      seed_catalog: false,
+    }),
+  });
+  assert.equal(boot.status, 201);
+  const adminToken = boot.data.token;
+
+  // Create a cashier account and verify cashier can also record & view requested missing products
+  const createCashier = await api<{ id: number }>('/users', {
+    method: 'POST',
+    token: adminToken,
+    body: JSON.stringify({
+      username: 'cashier_req',
+      full_name: 'Amine Cashier',
+      role: 'cashier',
+      password: 'StrongPassword123',
+    }),
+  });
+  assert.equal(createCashier.status, 201);
+
+  const cashierLogin = await api<{ token: string }>('/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username: 'cashier_req', password: 'StrongPassword123' }),
+  });
+  assert.equal(cashierLogin.status, 200);
+  const cashierToken = cashierLogin.data.token;
+
+  // Blank product name rejected
+  const invalidReq = await api<{ error: string }>('/product-requests', {
+    method: 'POST',
+    token: cashierToken,
+    body: JSON.stringify({ product_name: '   ' }),
+  });
+  assert.equal(invalidReq.status, 400);
+
+  // Cashier saves two missing products asked by customers
+  const req1 = await api<{ id: number; product_name: string; notes: string | null; requested_by_name: string }>(
+    '/product-requests',
+    {
+      method: 'POST',
+      token: cashierToken,
+      body: JSON.stringify({ product_name: 'حليب خالي من اللاكتوز', notes: 'سأل عنه 3 زبائن' }),
+    }
+  );
+  assert.equal(req1.status, 201);
+  assert.equal(req1.data.product_name, 'حليب خالي من اللاكتوز');
+  assert.equal(req1.data.notes, 'سأل عنه 3 زبائن');
+  assert.equal(req1.data.requested_by_name, 'Amine Cashier');
+
+  const req2 = await api<{ id: number; product_name: string }>('/product-requests', {
+    method: 'POST',
+    token: adminToken,
+    body: JSON.stringify({ product_name: 'شوكولاتة بدون سكر' }),
+  });
+  assert.equal(req2.status, 201);
+
+  const list1 = await api<Array<{ id: number; product_name: string }>>('/product-requests', {
+    token: adminToken,
+  });
+  assert.equal(list1.status, 200);
+  assert.deepEqual(
+    list1.data.map((r) => r.id),
+    [req2.data.id, req1.data.id]
+  );
+
+  // Mark first request as purchased -> disappears from pending list immediately
+  const purchased = await api<{ purchased: boolean; id: number }>(`/product-requests/${req1.data.id}/purchased`, {
+    method: 'POST',
+    token: adminToken,
+  });
+  assert.equal(purchased.status, 200);
+  assert.equal(purchased.data.purchased, true);
+
+  const list2 = await api<Array<{ id: number; product_name: string }>>('/product-requests', {
+    token: cashierToken,
+  });
+  assert.equal(list2.status, 200);
+  assert.deepEqual(
+    list2.data.map((r) => r.id),
+    [req2.data.id]
+  );
+
+  // Marking an already-purchased item again returns 404
+  const repeatPurchase = await api<{ error: string }>(`/product-requests/${req1.data.id}/purchased`, {
+    method: 'POST',
+    token: adminToken,
+  });
+  assert.equal(repeatPurchase.status, 404);
+
+  // Bilingual dictionary coverage check
+  assert.ok(translations.ar.requests.saveBtn.length > 0);
+  assert.ok(translations.fr.requests.saveBtn.length > 0);
+  assert.ok(translations.ar.requests.purchasedBtn.length > 0);
+  assert.ok(translations.fr.requests.purchasedBtn.length > 0);
+});

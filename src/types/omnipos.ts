@@ -407,6 +407,18 @@ export interface UserTourProgress {
 
 export type TourProgressStore = Record<string, UserTourProgress>;
 
+export interface ProductRequest {
+  id: number;
+  product_name: string;
+  notes: string | null;
+  status: 'pending' | 'purchased';
+  requested_by_user_id: number | null;
+  requested_by_name: string;
+  purchased_by_user_id: number | null;
+  purchased_at: string | null;
+  created_at: string;
+}
+
 declare global {
   interface Window {
     omniposDesktop?: {
