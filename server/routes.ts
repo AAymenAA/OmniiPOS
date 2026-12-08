@@ -1058,6 +1058,14 @@ export function createApiRouter(ctx: DbContext) {
         typeof req.query.terminalId === 'string' && req.query.terminalId.trim()
           ? req.query.terminalId.trim()
           : undefined;
+      const parsedSessionId =
+        typeof req.query.sessionId === 'string' && req.query.sessionId.trim()
+          ? Number.parseInt(req.query.sessionId.trim(), 10)
+          : undefined;
+      const requestedSessionId =
+        parsedSessionId && Number.isInteger(parsedSessionId) && parsedSessionId > 0
+          ? parsedSessionId
+          : undefined;
       const scopeTerminalId =
         requestedTerminalId ||
         (effectiveMode === 'session'
@@ -1075,10 +1083,12 @@ export function createApiRouter(ctx: DbContext) {
               endDate,
               effectiveMode,
               scopeTerminalId,
-              onlineIds
+              onlineIds,
+              requestedSessionId
             ),
           effectiveMode,
-          scopeTerminalId
+          scopeTerminalId,
+          requestedSessionId
         )
       );
     })

@@ -7,6 +7,7 @@ import {
   Clock,
   Layers,
   Monitor,
+  UserCheck,
 } from 'lucide-react';
 import { SalesBarChart } from '../components/Charts';
 import type { NavPage } from '../components/Layout';
@@ -19,6 +20,7 @@ import { formatDateTime, formatDZD, formatQty } from '../utils/format';
 interface DashboardData {
   mode?: 'today' | 'session' | 'range';
   terminalId?: string;
+  selectedSessionId?: number | null;
   range: { start: string; end: string };
   kpis: {
     total_sales_cents: number;
@@ -62,28 +64,42 @@ interface DashboardData {
   dailyChart: Array<{ day: string; sales_cents: number; invoice_count: number }>;
   monthlyChart: Array<{ month: string; sales_cents: number }>;
   activeCashSession: CashSession | null;
+  openSessions?: CashSession[];
   openSessionsCount?: number;
   expectedCashTotalCents?: number;
   terminalStats?: DashboardTerminalStat[];
 }
 
 export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onNavigate }) => {
-  const { lang, t, settings, activeCashSession, notify } = useApp();
+  const { lang, t, settings, activeCashSession, networkConfig, notify } = useApp();
   const currency = settings?.currency || 'DZD';
   const [mode, setMode] = useState<'today' | 'session'>('today');
-  const [selectedTerminal, setSelectedTerminal] = useState<string>('ALL');
+  // 'ALL' aggregates all open sessions across devices; numeric ID scopes to a specific open session (including other devices)
+  const [selectedSessionId, setSelectedSessionId] = useState<'ALL' | number>('ALL');
   const [chartMode, setChartMode] = useState<'daily' | 'monthly'>('daily');
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
 
   const loadDashboard = useCallback(
-    async (selectedMode: 'today' | 'session', terminalScope: string) => {
+    async (selectedMode: 'today' | 'session', sessionScope: 'ALL' | number) => {
       setLoading(true);
       try {
-        const res = await apiRequest<DashboardData>(
-          `/dashboard?mode=${encodeURIComponent(selectedMode)}&terminalId=${encodeURIComponent(terminalScope)}`
-        );
+        const query =
+          selectedMode === 'today'
+            ? '/dashboard?mode=today&terminalId=ALL'
+            : sessionScope === 'ALL'
+              ? '/dashboard?mode=session&terminalId=ALL'
+              : `/dashboard?mode=session&sessionId=${sessionScope}`;
+        const res = await apiRequest<DashboardData>(query);
         setData(res);
+        if (
+          selectedMode === 'session' &&
+          sessionScope !== 'ALL' &&
+          res.openSessions &&
+          !res.openSessions.some((s) => s.id === sessionScope)
+        ) {
+          setSelectedSessionId('ALL');
+        }
       } catch (err) {
         notify('error', err instanceof Error ? err.message : 'Failed to load dashboard');
       } finally {
@@ -94,8 +110,8 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
   );
 
   useEffect(() => {
-    void loadDashboard(mode, selectedTerminal);
-  }, [loadDashboard, mode, selectedTerminal, activeCashSession?.id, activeCashSession?.status]);
+    void loadDashboard(mode, selectedSessionId);
+  }, [loadDashboard, mode, selectedSessionId, activeCashSession?.id, activeCashSession?.status]);
 
   useRealtimeEvent(
     [
@@ -109,7 +125,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
       'database:restored',
     ],
     () => {
-      void loadDashboard(mode, selectedTerminal);
+      void loadDashboard(mode, selectedSessionId);
     }
   );
 
@@ -127,23 +143,31 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
 
   const kpis = data?.kpis;
   const terminalStats = data?.terminalStats || [];
-  const selectedTerminalMeta =
-    selectedTerminal === 'ALL'
-      ? null
-      : terminalStats.find((ts) => ts.terminal_id === selectedTerminal) || null;
-  const displayedSession =
-    selectedTerminal === 'ALL'
-      ? data?.activeCashSession ?? null
-      : selectedTerminalMeta?.activeSession ?? data?.activeCashSession ?? null;
-  const openSessionsCount =
-    data?.openSessionsCount ?? terminalStats.filter((ts) => Boolean(ts.activeSession)).length;
+  const openSessions = data?.openSessions || [];
+  const openSessionsCount = data?.openSessionsCount ?? openSessions.length;
   const expectedCashTotalCents =
     data?.expectedCashTotalCents ??
-    terminalStats.reduce((sum, ts) => sum + (ts.activeSession?.expected_cash_cents || 0), 0);
+    openSessions.reduce((sum, s) => sum + Number(s.expected_cash_cents || 0), 0);
+
+  const focusedSession: CashSession | null =
+    selectedSessionId !== 'ALL'
+      ? (openSessions.find((s) => s.id === selectedSessionId) ?? data?.activeCashSession ?? null)
+      : openSessions.length === 1
+        ? openSessions[0]
+        : null;
+
+  const isAllSessionScope = mode === 'session' && selectedSessionId === 'ALL' && openSessions.length !== 1;
+
+  const handleInspectTerminalSession = (ts: DashboardTerminalStat) => {
+    if (ts.activeSession) {
+      setMode('session');
+      setSelectedSessionId(ts.activeSession.id);
+    }
+  };
 
   return (
     <div className="space-y-6">
-      {/* Statistics Mode & Register Scope Controls */}
+      {/* Statistics Mode & Cross-Device Open Session Controls */}
       <div className="space-y-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-100 p-1 text-xs">
@@ -151,7 +175,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
               type="button"
               onClick={() => setMode('today')}
               aria-pressed={mode === 'today'}
-              className={`inline-flex items-center gap-2 rounded-md px-4 py-2 font-semibold transition-colors ${
+              className={`inline-flex items-center gap-2 rounded-md px-4 py-2 font-semibold transition-colors cursor-pointer ${
                 mode === 'today'
                   ? 'bg-slate-900 text-white shadow-xs'
                   : 'text-slate-700 hover:bg-white'
@@ -164,7 +188,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
               type="button"
               onClick={() => setMode('session')}
               aria-pressed={mode === 'session'}
-              className={`inline-flex items-center gap-2 rounded-md px-4 py-2 font-semibold transition-colors ${
+              className={`inline-flex items-center gap-2 rounded-md px-4 py-2 font-semibold transition-colors cursor-pointer ${
                 mode === 'session'
                   ? 'bg-slate-900 text-white shadow-xs'
                   : 'text-slate-700 hover:bg-white'
@@ -172,96 +196,247 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
             >
               <Clock className="h-3.5 w-3.5" />
               <span>{t.dash.sessionStats}</span>
+              {openSessionsCount > 0 && (
+                <span
+                  className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
+                    mode === 'session' ? 'bg-emerald-500 text-white' : 'bg-emerald-100 text-emerald-800'
+                  }`}
+                >
+                  {openSessionsCount}
+                </span>
+              )}
             </button>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {mode === 'today' ? (
-              <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-slate-700">
-                <Calendar className="h-3.5 w-3.5 text-slate-500" />
-                <span>{data?.range?.start || new Date().toISOString().slice(0, 10)}</span>
+              <>
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-semibold text-emerald-800">
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>{t.dash.allRegistersSummary}</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-slate-700">
+                  <Calendar className="h-3.5 w-3.5 text-slate-500" />
+                  <span>{data?.range?.start || new Date().toISOString().slice(0, 10)}</span>
+                </span>
+              </>
+            ) : openSessionsCount === 0 ? (
+              <span className="inline-flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 font-medium text-amber-800">
+                <span className="h-2 w-2 rounded-full bg-amber-500" />
+                <span>{t.dash.noOpenSessionsAnywhere}</span>
               </span>
-            ) : selectedTerminal === 'ALL' ? (
-              openSessionsCount > 0 ? (
-                <span className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-medium text-emerald-800">
-                  <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                  <span>
-                    {openSessionsCount} {t.dash.openRegistersCount}
-                  </span>
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 font-medium text-amber-800">
-                  <span className="h-2 w-2 rounded-full bg-amber-500" />
-                  <span>{t.dash.sessionResetNotice}</span>
-                </span>
-              )
-            ) : displayedSession ? (
+            ) : focusedSession ? (
               <span className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-medium text-emerald-800">
                 <span className="h-2 w-2 rounded-full bg-emerald-500" />
                 <span>
-                  {displayedSession.terminal_name_snapshot || displayedSession.terminal_id} ·{' '}
-                  {t.dash.sinceOpening} {formatDateTime(displayedSession.opened_at, lang)}
+                  {focusedSession.terminal_name_snapshot || focusedSession.terminal_id} ·{' '}
+                  {focusedSession.user_name_snapshot} · {t.dash.sinceOpening}{' '}
+                  {formatDateTime(focusedSession.opened_at, lang)}
                 </span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 font-medium text-amber-800">
-                <span className="h-2 w-2 rounded-full bg-amber-500" />
-                <span>{t.dash.sessionResetNotice}</span>
+              <span className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-medium text-emerald-800">
+                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                <span>
+                  {openSessionsCount} {t.dash.openRegistersCount}
+                </span>
               </span>
             )}
           </div>
         </div>
 
-        {/* Register / Cash Box Filter Bar */}
-        <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3 text-xs">
-          <button
-            type="button"
-            onClick={() => setSelectedTerminal('ALL')}
-            aria-pressed={selectedTerminal === 'ALL'}
-            className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 font-semibold transition-colors cursor-pointer ${
-              selectedTerminal === 'ALL'
-                ? 'border-slate-900 bg-slate-900 text-white'
-                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <Layers className="h-3.5 w-3.5" />
-            <span>{t.dash.allRegisters}</span>
-          </button>
+        {/* Cross-Device Open Session Selector (shown in "Since Session Opened" mode) */}
+        {mode === 'session' && (
+          <div className="space-y-2.5 border-t border-slate-100 pt-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-slate-700 flex items-center gap-1.5">
+                <Monitor className="h-3.5 w-3.5 text-emerald-600" />
+                <span>{t.dash.selectOpenSession}</span>
+              </span>
 
-          {terminalStats.map((ts) => {
-            const active = selectedTerminal === ts.terminal_id;
-            const isOpen = Boolean(ts.activeSession);
-            return (
-              <button
-                key={ts.terminal_id}
-                type="button"
-                onClick={() => setSelectedTerminal(ts.terminal_id)}
-                aria-pressed={active}
-                className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 font-semibold transition-colors cursor-pointer ${
-                  active
-                    ? 'border-emerald-700 bg-emerald-700 text-white'
-                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <span
-                  className={`h-2 w-2 rounded-full shrink-0 ${
-                    isOpen ? 'bg-emerald-400' : 'bg-slate-300'
-                  }`}
-                />
-                <Monitor className="h-3.5 w-3.5" />
-                <span>{ts.terminal_name || ts.terminal_id}</span>
-                <span
-                  className={`font-mono text-[10px] px-1.5 py-0.5 rounded ${
-                    active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500'
-                  }`}
+              {openSessions.length > 0 && (
+                <select
+                  aria-label={t.dash.selectOpenSession}
+                  value={selectedSessionId === 'ALL' ? 'ALL' : String(selectedSessionId)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSelectedSessionId(val === 'ALL' ? 'ALL' : Number(val));
+                  }}
+                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800"
                 >
-                  {ts.terminal_id}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+                  {openSessions.length > 1 && (
+                    <option value="ALL">
+                      {t.dash.allOpenSessions} ({openSessions.length})
+                    </option>
+                  )}
+                  {openSessions.map((s) => (
+                    <option key={s.id} value={String(s.id)}>
+                      {s.terminal_name_snapshot || s.terminal_id} ({s.terminal_id}) —{' '}
+                      {s.user_name_snapshot} — {formatDZD(s.expected_cash_cents, lang, currency)}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            {openSessions.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-2">
+                {openSessions.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSessionId('ALL')}
+                    aria-pressed={selectedSessionId === 'ALL'}
+                    className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 font-semibold transition-colors cursor-pointer ${
+                      selectedSessionId === 'ALL'
+                        ? 'border-slate-900 bg-slate-900 text-white'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    <span>{t.dash.allOpenSessions}</span>
+                    <span
+                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded ${
+                        selectedSessionId === 'ALL'
+                          ? 'bg-white/20 text-white'
+                          : 'bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {openSessions.length}
+                    </span>
+                  </button>
+                )}
+
+                {openSessions.map((s) => {
+                  const isActive =
+                    selectedSessionId === s.id || (selectedSessionId === 'ALL' && openSessions.length === 1);
+                  const isCurrentDevice = s.terminal_id === networkConfig.terminalId;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => setSelectedSessionId(s.id)}
+                      aria-pressed={isActive}
+                      className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-start transition-colors cursor-pointer ${
+                        isActive
+                          ? 'border-emerald-700 bg-emerald-700 text-white'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
+                      <Monitor className="h-3.5 w-3.5 shrink-0" />
+                      <span className="font-semibold">
+                        {s.terminal_name_snapshot || s.terminal_id}
+                      </span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded ${
+                          isActive ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {s.user_name_snapshot}
+                      </span>
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                          isActive
+                            ? 'bg-white/15 text-white'
+                            : isCurrentDevice
+                              ? 'bg-blue-50 text-blue-700'
+                              : 'bg-amber-50 text-amber-800'
+                        }`}
+                      >
+                        {isCurrentDevice ? t.dash.currentDeviceBadge : t.dash.otherDeviceBadge}
+                      </span>
+                      <span
+                        className={`font-mono text-[11px] font-bold tabular-nums ${
+                          isActive ? 'text-white' : 'text-emerald-700'
+                        }`}
+                      >
+                        {formatDZD(s.expected_cash_cents, lang, currency)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="rounded-lg border border-dashed border-amber-300 bg-amber-50/70 px-3 py-2.5 text-amber-900 flex items-center justify-between gap-2">
+                <span>{t.dash.noOpenSessionsAnywhere}</span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('cashRegister')}
+                  className="inline-flex items-center gap-1 font-semibold underline cursor-pointer"
+                >
+                  <span>{t.dash.openSessionNow}</span>
+                  <ArrowUpRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
+
+      {/* Selected Session Cash Drawer Breakdown (in "Since Session Opened" mode) */}
+      {mode === 'session' && focusedSession && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
+              <UserCheck className="h-4 w-4 text-emerald-700" />
+              <span>{t.dash.sessionBreakdownTitle}:</span>
+              <span className="font-bold text-emerald-800">
+                {focusedSession.terminal_name_snapshot || focusedSession.terminal_id}
+              </span>
+              <span className="rounded bg-white px-2 py-0.5 font-mono text-xs border border-emerald-200 text-slate-700">
+                {focusedSession.terminal_id}
+              </span>
+            </div>
+            <div className="text-xs text-slate-600">
+              {t.dash.openedByLabel}: <strong>{focusedSession.user_name_snapshot}</strong> ·{' '}
+              {formatDateTime(focusedSession.opened_at, lang)}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+              <div className="text-slate-500">{t.cash.openingCash}</div>
+              <div className="mt-1 font-mono font-bold text-slate-900 tabular-nums">
+                {formatDZD(
+                  (focusedSession.opening_cash_cents || 0) + (focusedSession.opening_float_cents || 0),
+                  lang,
+                  currency
+                )}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+              <div className="text-slate-500">{t.cash.cashSales}</div>
+              <div className="mt-1 font-mono font-bold text-emerald-700 tabular-nums">
+                {formatDZD(focusedSession.cash_sales_cents, lang, currency)}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+              <div className="text-slate-500">{t.cash.cashReturns}</div>
+              <div className="mt-1 font-mono font-bold text-red-600 tabular-nums">
+                {formatDZD(focusedSession.cash_returns_cents, lang, currency)}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+              <div className="text-slate-500">{t.cash.cashExpenses}</div>
+              <div className="mt-1 font-mono font-bold text-red-600 tabular-nums">
+                {formatDZD(focusedSession.cash_expenses_cents, lang, currency)}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
+              <div className="text-slate-500">{t.cash.supplierPayments}</div>
+              <div className="mt-1 font-mono font-bold text-red-600 tabular-nums">
+                {formatDZD(focusedSession.supplier_payments_cents, lang, currency)}
+              </div>
+            </div>
+            <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-2.5">
+              <div className="text-emerald-800 font-medium">{t.cash.expectedCash}</div>
+              <div className="mt-1 font-mono font-bold text-emerald-900 tabular-nums">
+                {formatDZD(focusedSession.expected_cash_cents, lang, currency)}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Primary Financial KPIs */}
       <div
@@ -380,11 +555,11 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
         <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-col justify-between">
           <div className="flex items-center justify-between text-xs text-slate-500">
             <span>
-              {selectedTerminal === 'ALL' ? t.dash.totalExpectedCashAll : t.dash.cashStatus}
+              {mode === 'today' || isAllSessionScope ? t.dash.totalExpectedCashAll : t.dash.cashStatus}
             </span>
             <Calculator className="h-3.5 w-3.5 text-slate-400" />
           </div>
-          {selectedTerminal === 'ALL' ? (
+          {mode === 'today' || isAllSessionScope ? (
             openSessionsCount > 0 ? (
               <button
                 type="button"
@@ -408,17 +583,18 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                 <ArrowUpRight className="h-3.5 w-3.5" />
               </button>
             )
-          ) : displayedSession ? (
+          ) : focusedSession ? (
             <button
               type="button"
               onClick={() => onNavigate('cashRegister')}
               className="mt-1 text-start group"
             >
               <div className="font-mono text-base font-bold text-emerald-700 tabular-nums">
-                {formatDZD(displayedSession.expected_cash_cents, lang, currency)}
+                {formatDZD(focusedSession.expected_cash_cents, lang, currency)}
               </div>
               <div className="text-[11px] text-slate-500 truncate group-hover:underline">
-                {displayedSession.user_name_snapshot}
+                {focusedSession.terminal_name_snapshot || focusedSession.terminal_id} ·{' '}
+                {focusedSession.user_name_snapshot}
               </div>
             </button>
           ) : (
@@ -434,7 +610,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
         </div>
       </div>
 
-      {/* Per-Register Individual Statistics Breakdown */}
+      {/* Per-Register Individual Statistics Breakdown (Each Box Today + Active Session Quick Jump) */}
       {terminalStats.length > 0 && (
         <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -443,36 +619,25 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                 <Monitor className="h-4 w-4 text-emerald-600" />
                 <span>{t.dash.perRegisterTitle}</span>
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">{t.dash.perRegisterSubtitle}</p>
+              <p className="text-xs text-slate-500 mt-0.5">{t.dash.perRegisterSessionSubtitle}</p>
             </div>
-            {selectedTerminal !== 'ALL' && (
-              <button
-                type="button"
-                onClick={() => setSelectedTerminal('ALL')}
-                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
-              >
-                {t.dash.allRegisters}
-              </button>
-            )}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {terminalStats.map((ts) => {
-              const isSelected = selectedTerminal === ts.terminal_id;
               const isOpen = Boolean(ts.activeSession);
+              const isInspectingThisSession =
+                mode === 'session' &&
+                ts.activeSession &&
+                (selectedSessionId === ts.activeSession.id ||
+                  (selectedSessionId === 'ALL' && openSessions.length === 1));
               return (
-                <button
+                <div
                   key={ts.terminal_id}
-                  type="button"
-                  onClick={() =>
-                    setSelectedTerminal((prev) =>
-                      prev === ts.terminal_id ? 'ALL' : ts.terminal_id
-                    )
-                  }
-                  className={`text-start rounded-xl border p-4 transition-all cursor-pointer space-y-3 ${
-                    isSelected
+                  className={`rounded-xl border p-4 transition-all space-y-3 ${
+                    isInspectingThisSession
                       ? 'border-emerald-600 bg-emerald-50/40 ring-2 ring-emerald-500/20'
-                      : 'border-slate-200 bg-slate-50/50 hover:border-slate-300 hover:bg-white'
+                      : 'border-slate-200 bg-slate-50/50'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -545,7 +710,20 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                       </div>
                     </div>
                   </div>
-                </button>
+
+                  {ts.activeSession && (
+                    <div className="border-t border-slate-200/70 pt-2.5">
+                      <button
+                        type="button"
+                        onClick={() => handleInspectTerminalSession(ts)}
+                        className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 transition-colors cursor-pointer"
+                      >
+                        <Clock className="h-3.5 w-3.5" />
+                        <span>{t.dash.viewSessionStats}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               );
             })}
           </div>

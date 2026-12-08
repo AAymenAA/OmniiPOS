@@ -2939,7 +2939,8 @@ export async function getDashboardMetrics(
   endDate?: string,
   mode?: DashboardMode,
   terminalId?: string,
-  onlineTerminalIds?: Set<string>
+  onlineTerminalIds?: Set<string>,
+  sessionId?: number
 ) {
   const effectiveMode: DashboardMode = mode || (startDate || endDate ? 'range' : 'today');
   const start = effectiveMode === 'today' ? todayISO() : startDate || todayISO();
@@ -2947,19 +2948,32 @@ export async function getDashboardMetrics(
   const startTs = `${start} 00:00:00`;
   const endTs = `${end} 23:59:59`;
 
-  const rawTerminal = (terminalId || '').trim();
-  const scopeTerminalId =
-    rawTerminal || (effectiveMode === 'session' ? DEFAULT_TERMINAL.terminalId : 'ALL');
-  const isSingleTerminal = scopeTerminalId !== 'ALL';
-
   const settings = await getSettings(db);
   const expiryDays = Math.max(1, Number.parseInt(settings.expiry_alert_days || '30', 10) || 30);
   const allOpenSessions = await listActiveCashSessions(db);
-  const activeCashSession = isSingleTerminal
-    ? (allOpenSessions.find((s) => s.terminal_id === scopeTerminalId) ?? null)
-    : (allOpenSessions.find((s) => s.terminal_id === DEFAULT_TERMINAL.terminalId) ??
-      allOpenSessions[0] ??
-      null);
+
+  const validSessionId =
+    typeof sessionId === 'number' && Number.isInteger(sessionId) && sessionId > 0 ? sessionId : null;
+  const matchedSessionById =
+    effectiveMode === 'session' && validSessionId !== null
+      ? (allOpenSessions.find((s) => s.id === validSessionId) ?? null)
+      : null;
+
+  const rawTerminal = (terminalId || '').trim();
+  const scopeTerminalId =
+    matchedSessionById?.terminal_id ||
+    rawTerminal ||
+    (effectiveMode === 'session' ? DEFAULT_TERMINAL.terminalId : 'ALL');
+  const isSingleTerminal = scopeTerminalId !== 'ALL';
+
+  const activeCashSession =
+    effectiveMode === 'session' && validSessionId !== null
+      ? matchedSessionById
+      : isSingleTerminal
+        ? (allOpenSessions.find((s) => s.terminal_id === scopeTerminalId) ?? null)
+        : (allOpenSessions.find((s) => s.terminal_id === DEFAULT_TERMINAL.terminalId) ??
+          allOpenSessions[0] ??
+          null);
 
   let salesAgg = { total_sales_cents: 0, sales_count: 0 };
   let returnsAgg = { total_returns_cents: 0, returns_count: 0 };
@@ -2972,11 +2986,16 @@ export async function getDashboardMetrics(
   let recentSales: Array<Record<string, unknown>> = [];
 
   if (effectiveMode === 'session') {
-    const scopedSessions = isSingleTerminal
-      ? activeCashSession
-        ? [activeCashSession]
-        : []
-      : allOpenSessions;
+    const scopedSessions =
+      validSessionId !== null
+        ? matchedSessionById
+          ? [matchedSessionById]
+          : []
+        : isSingleTerminal
+          ? activeCashSession
+            ? [activeCashSession]
+            : []
+          : allOpenSessions;
 
     if (scopedSessions.length > 0) {
       const sessionIds = scopedSessions.map((s) => s.id);
@@ -3334,30 +3353,26 @@ export async function getDashboardMetrics(
       todayStartTs,
       todayEndTs
     ),
-    db.all<{ terminal_id: string; total_expenses_cents: number }>(
-      `SELECT COALESCE(cs.terminal_id, ?) as terminal_id,
+    db.all<{ terminal_id: string | null; total_expenses_cents: number }>(
+      `SELECT cs.terminal_id as terminal_id,
               COALESCE(SUM(e.amount_cents), 0) as total_expenses_cents
        FROM expenses e
        LEFT JOIN cash_sessions cs ON cs.id = e.cash_session_id
        WHERE e.supplier_payment_id IS NULL
          AND e.expense_date >= ? AND e.expense_date <= ?
-       GROUP BY COALESCE(cs.terminal_id, ?)`,
-      DEFAULT_TERMINAL.terminalId,
+       GROUP BY cs.terminal_id`,
       todayDay,
-      todayDay,
-      DEFAULT_TERMINAL.terminalId
+      todayDay
     ),
-    db.all<{ terminal_id: string; paid_purchases_cents: number }>(
-      `SELECT COALESCE(cs.terminal_id, ?) as terminal_id,
+    db.all<{ terminal_id: string | null; paid_purchases_cents: number }>(
+      `SELECT cs.terminal_id as terminal_id,
               COALESCE(SUM(sp.amount_cents), 0) as paid_purchases_cents
        FROM supplier_payments sp
        LEFT JOIN cash_sessions cs ON cs.id = sp.cash_session_id
        WHERE sp.payment_date >= ? AND sp.payment_date <= ?
-       GROUP BY COALESCE(cs.terminal_id, ?)`,
-      DEFAULT_TERMINAL.terminalId,
+       GROUP BY cs.terminal_id`,
       todayDay,
-      todayDay,
-      DEFAULT_TERMINAL.terminalId
+      todayDay
     ),
     db.all<{ terminal_id: string; terminal_name: string | null; sessions_count: number }>(
       `SELECT terminal_id, MAX(terminal_name_snapshot) as terminal_name,
@@ -3404,10 +3419,16 @@ export async function getDashboardMetrics(
   const cogsRetTermMap = new Map(
     cogsReturnsByTerm.map((r) => [r.terminal_id, Number(r.returned_cost_cents || 0)])
   );
-  const expTermMap = new Map(expensesByTerm.map((r) => [r.terminal_id, Number(r.total_expenses_cents || 0)]));
-  const supPayTermMap = new Map(
-    supplierPaymentsByTerm.map((r) => [r.terminal_id, Number(r.paid_purchases_cents || 0)])
-  );
+  const expTermMap = new Map<string, number>();
+  for (const r of expensesByTerm) {
+    const key = r.terminal_id || DEFAULT_TERMINAL.terminalId;
+    expTermMap.set(key, (expTermMap.get(key) ?? 0) + Number(r.total_expenses_cents || 0));
+  }
+  const supPayTermMap = new Map<string, number>();
+  for (const r of supplierPaymentsByTerm) {
+    const key = r.terminal_id || DEFAULT_TERMINAL.terminalId;
+    supPayTermMap.set(key, (supPayTermMap.get(key) ?? 0) + Number(r.paid_purchases_cents || 0));
+  }
   const sessCountTermMap = new Map(sessionsByTerm.map((r) => [r.terminal_id, Number(r.sessions_count || 0)]));
   const openSessTermMap = new Map(allOpenSessions.map((s) => [s.terminal_id, s]));
 
@@ -3473,6 +3494,8 @@ export async function getDashboardMetrics(
     dailyChart,
     monthlyChart,
     activeCashSession,
+    selectedSessionId: matchedSessionById ? matchedSessionById.id : null,
+    openSessions: allOpenSessions,
     openSessionsCount: allOpenSessions.length,
     expectedCashTotalCents,
     terminalStats,

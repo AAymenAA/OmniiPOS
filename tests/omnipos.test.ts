@@ -3831,11 +3831,45 @@ test('OmniPOS Admin-only Dashboard (full-day + per-register stats) and Admin-onl
   const dashPos02Session = await req<{
     terminalId: string;
     activeCashSession: { id: number; terminal_id: string } | null;
+    openSessions: Array<{ id: number; terminal_id: string }>;
     kpis: Record<string, number>;
   }>(adminToken, 'POS-MAIN', 'Caisse 1', 'GET', '/dashboard?mode=session&terminalId=POS-02');
   assert.equal(dashPos02Session.status, 200);
   assert.equal(dashPos02Session.data.activeCashSession?.id, sPos02.data.id);
   assert.equal(dashPos02Session.data.kpis.total_sales_cents, 24000);
+  assert.equal(dashPos02Session.data.openSessions.length, 2);
+
+  // Select a specific open session opened on another device via sessionId
+  const dashBySessionId = await req<{
+    terminalId: string;
+    selectedSessionId: number | null;
+    activeCashSession: { id: number; terminal_id: string; user_name_snapshot: string } | null;
+    kpis: Record<string, number>;
+  }>(adminToken, 'POS-MAIN', 'Caisse 1', 'GET', `/dashboard?mode=session&sessionId=${sPos02.data.id}`);
+  assert.equal(dashBySessionId.status, 200);
+  assert.equal(dashBySessionId.data.selectedSessionId, sPos02.data.id);
+  assert.equal(dashBySessionId.data.activeCashSession?.id, sPos02.data.id);
+  assert.equal(dashBySessionId.data.activeCashSession?.terminal_id, 'POS-02');
+  assert.equal(dashBySessionId.data.activeCashSession?.user_name_snapshot, 'Cashier POS');
+  assert.equal(dashBySessionId.data.kpis.total_sales_cents, 24000);
+  assert.equal(dashBySessionId.data.kpis.total_expenses_cents, 4000);
+
+  // Aggregate all open sessions across all devices in session mode
+  const dashAllSessions = await req<{
+    terminalId: string;
+    openSessionsCount: number;
+    kpis: Record<string, number>;
+  }>(adminToken, 'POS-MAIN', 'Caisse 1', 'GET', '/dashboard?mode=session&terminalId=ALL');
+  assert.equal(dashAllSessions.status, 200);
+  assert.equal(dashAllSessions.data.terminalId, 'ALL');
+  assert.equal(dashAllSessions.data.openSessionsCount, 2);
+  assert.equal(dashAllSessions.data.kpis.total_sales_cents, 60000);
+  assert.equal(dashAllSessions.data.kpis.total_expenses_cents, 4000);
+
+  // Verify PostgreSQL GROUP BY safety (never use parameterized COALESCE(cs.terminal_id, ?) in GROUP BY)
+  const posSvcSrc = fs.readFileSync(path.join(process.cwd(), 'server', 'services', 'posService.ts'), 'utf8');
+  assert.equal(posSvcSrc.includes('GROUP BY COALESCE(cs.terminal_id, ?)'), false);
+  assert.equal(posSvcSrc.includes('GROUP BY cs.terminal_id'), true);
 
   // 5) Cash session access & closing RBAC:
   // cashier & manager CANNOT view active-all, CANNOT view history, and CANNOT close any session

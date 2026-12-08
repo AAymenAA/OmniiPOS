@@ -119,6 +119,16 @@ export const translations = {
       openRegistersCount: 'caisses ouvertes',
       totalExpectedCashAll: 'Espèces attendues (toutes caisses)',
       sessionsToday: 'Sessions',
+      allRegistersSummary: 'Total de toutes les caisses',
+      selectOpenSession: 'Choisir une session ouverte (tous appareils)',
+      allOpenSessions: 'Toutes les sessions ouvertes',
+      noOpenSessionsAnywhere: 'Aucune session de caisse ouverte sur les appareils',
+      openedByLabel: 'Ouverte par',
+      viewSessionStats: 'Voir stats session',
+      sessionBreakdownTitle: 'Détails de la session depuis l’ouverture',
+      otherDeviceBadge: 'Autre appareil',
+      currentDeviceBadge: 'Cet appareil',
+      perRegisterSessionSubtitle: 'Cliquez sur une caisse ouverte pour voir les statistiques de sa session',
     },
 
     // POS
@@ -813,6 +823,16 @@ export const translations = {
       openRegistersCount: 'صناديق مفتوحة',
       totalExpectedCashAll: 'إجمالي النقد المتوقع (كل الصناديق)',
       sessionsToday: 'جلسات',
+      allRegistersSummary: 'إجمالي كل الصناديق',
+      selectOpenSession: 'اختر الجلسة المفتوحة (جميع الأجهزة)',
+      allOpenSessions: 'كل الجلسات المفتوحة',
+      noOpenSessionsAnywhere: 'لا توجد أي جلسة صندوق مفتوحة على الأجهزة حالياً',
+      openedByLabel: 'فتحت بواسطة',
+      viewSessionStats: 'عرض إحصائيات الجلسة',
+      sessionBreakdownTitle: 'إحصائيات الجلسة منذ الفتح',
+      otherDeviceBadge: 'جهاز آخر',
+      currentDeviceBadge: 'هذا الجهاز',
+      perRegisterSessionSubtitle: 'اضغط على أي صندوق مفتوح لعرض إحصائيات جلسته منذ الفتح',
     },
 
     pos: {

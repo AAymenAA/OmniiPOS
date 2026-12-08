@@ -497,7 +497,8 @@ export class PosCache {
     endDate: string | undefined,
     loader: () => T | Promise<T>,
     mode: 'today' | 'session' | 'range' = 'today',
-    terminalId?: string
+    terminalId?: string,
+    sessionId?: number
   ): Promise<T> {
     const ver = await this.getVersion('analytics');
     const key = this.k(
@@ -505,6 +506,7 @@ export class PosCache {
       `v${ver}`,
       mode,
       terminalId || 'POS-MAIN',
+      sessionId ? `s${sessionId}` : 'auto',
       startDate || 'today',
       endDate || 'today'
     );
