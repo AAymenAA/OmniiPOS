@@ -223,7 +223,15 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   assert.ok(active);
   assert.equal(active.expected_cash_cents, 1465000);
 
-  const closed = await svc.closeCashSession(ctx.db, cashier, active.id, {
+  await assert.rejects(
+    () =>
+      svc.closeCashSession(ctx.db, cashier, active.id, {
+        actual_cash_cents: 1460000,
+      }),
+    /administrator/i
+  );
+
+  const closed = await svc.closeCashSession(ctx.db, admin, active.id, {
     actual_cash_cents: 1460000, // 50 DA shortage
   });
   assert.equal(closed.status, 'closed');
@@ -3610,5 +3618,289 @@ test('OmniPOS /api/database/config and /api/database/test enforce setup-or-admin
   assert.equal(posSvcSrc.includes('COALESCE(si.product_id, -MIN(si.id))'), false);
   assert.equal(posSvcSrc.includes('COALESCE(MAX(si.product_id), -MIN(si.id))'), true);
 });
+
+test('OmniPOS Admin-only Dashboard (full-day + per-register stats) and Admin-only Cash Session Closing RBAC', async (t) => {
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createAuthToken, hasPermission } = await import('../server/security.ts');
+
+  // 1) Role permission matrix checks
+  assert.equal(hasPermission('admin', 'dashboard.view'), true);
+  assert.equal(hasPermission('admin', 'cash.close'), true);
+  assert.equal(hasPermission('admin', 'cash.history'), true);
+  assert.equal(hasPermission('manager', 'dashboard.view'), false);
+  assert.equal(hasPermission('manager', 'cash.close'), false);
+  assert.equal(hasPermission('manager', 'cash.history'), false);
+  assert.equal(hasPermission('inventory_manager', 'dashboard.view'), false);
+  assert.equal(hasPermission('inventory_manager', 'cash.close'), false);
+  assert.equal(hasPermission('cashier', 'dashboard.view'), false);
+  assert.equal(hasPermission('cashier', 'cash.close'), false);
+  assert.equal(hasPermission('cashier', 'cash.history'), false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-rbac-reg-'));
+  const dbPath = path.join(tmpDir, 'rbac.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const cache = new PosCache();
+  const db = createDatabase(dbPath);
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache }));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await cache.close();
+    await db.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const admin = await svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin Owner',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  const manager = await svc.createUser(db, admin, {
+    username: 'manager1',
+    full_name: 'Manager One',
+    password: 'StrongPassword123',
+    role: 'manager',
+  });
+  const invMgr = await svc.createUser(db, admin, {
+    username: 'inv1',
+    full_name: 'Inventory One',
+    password: 'StrongPassword123',
+    role: 'inventory_manager',
+  });
+  const cashier = await svc.createUser(db, admin, {
+    username: 'cashier_pos',
+    full_name: 'Cashier POS',
+    password: 'StrongPassword123',
+    role: 'cashier',
+  });
+
+  const adminToken = createAuthToken(admin);
+  const managerToken = createAuthToken(manager);
+  const invToken = createAuthToken(invMgr);
+  const cashierToken = createAuthToken(cashier);
+
+  const prod = await svc.createProduct(db, admin, {
+    name_fr: 'Lait 1L',
+    name_ar: 'حليب 1 لتر',
+    unit_barcode: '613888001',
+    purchase_price_cents: 8000,
+    unit_selling_price_cents: 12000, // 120 DA
+    min_stock_qty: 2,
+    initial_stock_qty: 50,
+  });
+
+  const req = async <T = unknown>(
+    token: string,
+    terminalId: string,
+    terminalName: string,
+    method: string,
+    route: string,
+    body?: unknown
+  ): Promise<{ status: number; data: T }> => {
+    const res = await fetch(`http://127.0.0.1:${port}/api${route}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Terminal-Id': terminalId,
+        'X-Terminal-Name': encodeURIComponent(terminalName),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = (await res.json()) as T;
+    return { status: res.status, data };
+  };
+
+  // 2) Dashboard RBAC: only admin gets 200; manager, inventory_manager, cashier get 403
+  assert.equal((await req(adminToken, 'POS-MAIN', 'Caisse 1', 'GET', '/dashboard?mode=today')).status, 200);
+  assert.equal((await req(managerToken, 'POS-MAIN', 'Caisse 1', 'GET', '/dashboard?mode=today')).status, 403);
+  assert.equal((await req(invToken, 'POS-MAIN', 'Caisse 1', 'GET', '/dashboard?mode=today')).status, 403);
+  assert.equal((await req(cashierToken, 'POS-MAIN', 'Caisse 1', 'GET', '/dashboard?mode=today')).status, 403);
+
+  // 3) Open sessions on POS-MAIN (by admin) and POS-02 (by cashier)
+  const sMain = await req<{ id: number }>(adminToken, 'POS-MAIN', 'Caisse 1', 'POST', '/cash-sessions/open', {
+    opening_cash_cents: 10000,
+  });
+  assert.equal(sMain.status, 201);
+
+  const sPos02 = await req<{ id: number }>(cashierToken, 'POS-02', 'Caisse 2', 'POST', '/cash-sessions/open', {
+    opening_cash_cents: 20000,
+  });
+  assert.equal(sPos02.status, 201);
+
+  // Sales on both registers: POS-MAIN = 3 * 120 DA = 360 DA; POS-02 = 2 * 120 DA = 240 DA
+  assert.equal(
+    (
+      await req(adminToken, 'POS-MAIN', 'Caisse 1', 'POST', '/sales', {
+        items: [{ product_id: prod.id, qty: 3, is_pack: false }],
+        amount_received_cents: 36000,
+      })
+    ).status,
+    201
+  );
+  assert.equal(
+    (
+      await req(cashierToken, 'POS-02', 'Caisse 2', 'POST', '/sales', {
+        items: [{ product_id: prod.id, qty: 2, is_pack: false }],
+        amount_received_cents: 24000,
+      })
+    ).status,
+    201
+  );
+  // Expense on POS-02 (recorded by admin/manager with expenses.manage on POS-02): 40 DA
+  assert.equal(
+    (
+      await req(adminToken, 'POS-02', 'Caisse 2', 'POST', '/expenses', {
+        category: 'transport',
+        amount_cents: 4000,
+        description: 'Sachets POS-02',
+        deduct_from_cash_register: true,
+      })
+    ).status,
+    201
+  );
+
+  // 4) Dashboard full-day (ALL) + per-register breakdown + individual register filter
+  const dashAllToday = await req<{
+    terminalId: string;
+    openSessionsCount: number;
+    expectedCashTotalCents: number;
+    kpis: Record<string, number>;
+    terminalStats: Array<{
+      terminal_id: string;
+      terminal_name: string;
+      activeSession: { id: number; expected_cash_cents: number } | null;
+      today: {
+        total_sales_cents: number;
+        net_sales_cents: number;
+        gross_profit_cents: number;
+        total_expenses_cents: number;
+        sales_count: number;
+      };
+    }>;
+  }>(adminToken, 'POS-MAIN', 'Caisse 1', 'GET', '/dashboard?mode=today');
+  assert.equal(dashAllToday.status, 200);
+  assert.equal(dashAllToday.data.terminalId, 'ALL');
+  assert.equal(dashAllToday.data.openSessionsCount, 2);
+  // POS-MAIN expected: 10000 + 36000 = 46000; POS-02 expected: 20000 + 24000 - 4000 = 40000 -> total 86000
+  assert.equal(dashAllToday.data.expectedCashTotalCents, 86000);
+  assert.equal(dashAllToday.data.kpis.total_sales_cents, 60000);
+  assert.equal(dashAllToday.data.kpis.net_sales_cents, 60000);
+  assert.equal(dashAllToday.data.kpis.cogs_cents, 40000); // 5 * 80 DA
+  assert.equal(dashAllToday.data.kpis.gross_profit_cents, 20000); // 600 - 400 = 200 DA
+  assert.equal(dashAllToday.data.kpis.total_expenses_cents, 4000);
+  assert.equal(dashAllToday.data.kpis.sales_count, 2);
+
+  const statMain = dashAllToday.data.terminalStats.find((x) => x.terminal_id === 'POS-MAIN');
+  const statPos02 = dashAllToday.data.terminalStats.find((x) => x.terminal_id === 'POS-02');
+  assert.ok(statMain);
+  assert.ok(statPos02);
+  assert.equal(statMain.today.total_sales_cents, 36000);
+  assert.equal(statMain.today.gross_profit_cents, 12000);
+  assert.equal(statMain.today.sales_count, 1);
+  assert.equal(statMain.activeSession?.expected_cash_cents, 46000);
+
+  assert.equal(statPos02.today.total_sales_cents, 24000);
+  assert.equal(statPos02.today.gross_profit_cents, 8000);
+  assert.equal(statPos02.today.total_expenses_cents, 4000);
+  assert.equal(statPos02.today.sales_count, 1);
+  assert.equal(statPos02.activeSession?.expected_cash_cents, 40000);
+
+  // Filter dashboard by POS-02 only (today & active session)
+  const dashPos02Today = await req<{
+    terminalId: string;
+    kpis: Record<string, number>;
+    recentSales: Array<{ terminal_id?: string }>;
+  }>(adminToken, 'POS-MAIN', 'Caisse 1', 'GET', '/dashboard?mode=today&terminalId=POS-02');
+  assert.equal(dashPos02Today.status, 200);
+  assert.equal(dashPos02Today.data.terminalId, 'POS-02');
+  assert.equal(dashPos02Today.data.kpis.total_sales_cents, 24000);
+  assert.equal(dashPos02Today.data.kpis.total_expenses_cents, 4000);
+  assert.equal(dashPos02Today.data.recentSales.length, 1);
+  assert.equal(dashPos02Today.data.recentSales[0].terminal_id, 'POS-02');
+
+  const dashPos02Session = await req<{
+    terminalId: string;
+    activeCashSession: { id: number; terminal_id: string } | null;
+    kpis: Record<string, number>;
+  }>(adminToken, 'POS-MAIN', 'Caisse 1', 'GET', '/dashboard?mode=session&terminalId=POS-02');
+  assert.equal(dashPos02Session.status, 200);
+  assert.equal(dashPos02Session.data.activeCashSession?.id, sPos02.data.id);
+  assert.equal(dashPos02Session.data.kpis.total_sales_cents, 24000);
+
+  // 5) Cash session access & closing RBAC:
+  // cashier & manager CANNOT view active-all, CANNOT view history, and CANNOT close any session
+  assert.equal((await req(cashierToken, 'POS-02', 'Caisse 2', 'GET', '/cash-sessions/active-all')).status, 403);
+  assert.equal((await req(managerToken, 'POS-MAIN', 'Caisse 1', 'GET', '/cash-sessions/active-all')).status, 403);
+  assert.equal((await req(cashierToken, 'POS-02', 'Caisse 2', 'GET', '/cash-sessions')).status, 403);
+  assert.equal((await req(managerToken, 'POS-MAIN', 'Caisse 1', 'GET', '/cash-sessions')).status, 403);
+
+  assert.equal(
+    (
+      await req(cashierToken, 'POS-02', 'Caisse 2', 'POST', `/cash-sessions/${sPos02.data.id}/close`, {
+        actual_cash_cents: 40000,
+      })
+    ).status,
+    403
+  );
+  assert.equal(
+    (
+      await req(managerToken, 'POS-MAIN', 'Caisse 1', 'POST', `/cash-sessions/${sPos02.data.id}/close`, {
+        actual_cash_cents: 40000,
+      })
+    ).status,
+    403
+  );
+
+  // Admin CAN access active-all, history, and close POS-02's session even while connecting from POS-MAIN
+  const adminAllActive = await req<Array<{ id: number }>>(
+    adminToken,
+    'POS-MAIN',
+    'Caisse 1',
+    'GET',
+    '/cash-sessions/active-all'
+  );
+  assert.equal(adminAllActive.status, 200);
+  assert.equal(adminAllActive.data.length, 2);
+
+  const adminHistory = await req<Array<{ id: number }>>(adminToken, 'POS-MAIN', 'Caisse 1', 'GET', '/cash-sessions');
+  assert.equal(adminHistory.status, 200);
+  assert.equal(adminHistory.data.length, 2);
+
+  const adminClosePos02 = await req<{ id: number; status: string; difference_cents: number }>(
+    adminToken,
+    'POS-MAIN',
+    'Caisse 1',
+    'POST',
+    `/cash-sessions/${sPos02.data.id}/close`,
+    { actual_cash_cents: 40000, notes: 'Closed remotely by Admin' }
+  );
+  assert.equal(adminClosePos02.status, 200);
+  assert.equal(adminClosePos02.data.id, sPos02.data.id);
+  assert.equal(adminClosePos02.data.status, 'closed');
+  assert.equal(adminClosePos02.data.difference_cents, 0);
+
+  // POS-MAIN session remains open and active-all now lists only 1 open session
+  const adminAllActiveAfter = await req<Array<{ id: number; terminal_id: string }>>(
+    adminToken,
+    'POS-MAIN',
+    'Caisse 1',
+    'GET',
+    '/cash-sessions/active-all'
+  );
+  assert.equal(adminAllActiveAfter.status, 200);
+  assert.equal(adminAllActiveAfter.data.length, 1);
+  assert.equal(adminAllActiveAfter.data[0].terminal_id, 'POS-MAIN');
+});
+
 
 

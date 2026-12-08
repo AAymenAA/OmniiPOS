@@ -216,6 +216,7 @@ export function createApiRouter(ctx: DbContext) {
       const id = Number.parseInt(req.params.id, 10);
       if (Number.isNaN(id)) throw new AppError(400, 'Invalid terminal ID');
       const updated = await svc.updateTerminal(ctx.db, req.currentUser!, id, req.body || {});
+      await cache.onCashSessionChanged();
       ctx.realtime?.broadcast('terminals:updated', {
         terminalId: updated.terminal_code,
         actorName: req.currentUser!.full_name,
@@ -765,6 +766,7 @@ export function createApiRouter(ctx: DbContext) {
   router.get(
     '/cash-sessions/active-all',
     requireAuth,
+    requirePermission('cash.history'),
     asyncHandler(async (_req, res) => {
       res.json(await svc.listActiveCashSessions(ctx.db));
     })
@@ -798,7 +800,7 @@ export function createApiRouter(ctx: DbContext) {
   router.post(
     '/cash-sessions/:id/close',
     requireAuth,
-    requirePermission('cash.manage'),
+    requirePermission('cash.close'),
     asyncHandler(async (req, res) => {
       const id = Number.parseInt(req.params.id, 10);
       if (Number.isNaN(id)) throw new AppError(400, 'Invalid cash session ID');
@@ -1052,14 +1054,31 @@ export function createApiRouter(ctx: DbContext) {
       const startDate = req.query.startDate ? String(req.query.startDate) : undefined;
       const endDate = req.query.endDate ? String(req.query.endDate) : undefined;
       const effectiveMode = mode || (startDate || endDate ? 'range' : 'today');
-      const terminalId = req.terminalContext?.terminalId || svc.DEFAULT_TERMINAL.terminalId;
+      const requestedTerminalId =
+        typeof req.query.terminalId === 'string' && req.query.terminalId.trim()
+          ? req.query.terminalId.trim()
+          : undefined;
+      const scopeTerminalId =
+        requestedTerminalId ||
+        (effectiveMode === 'session'
+          ? req.terminalContext?.terminalId || svc.DEFAULT_TERMINAL.terminalId
+          : 'ALL');
+      const onlineIds = ctx.realtime?.getOnlineTerminalIds();
       res.json(
         await cache.getDashboard(
           startDate,
           endDate,
-          () => svc.getDashboardMetrics(ctx.db, startDate, endDate, effectiveMode, terminalId),
+          () =>
+            svc.getDashboardMetrics(
+              ctx.db,
+              startDate,
+              endDate,
+              effectiveMode,
+              scopeTerminalId,
+              onlineIds
+            ),
           effectiveMode,
-          terminalId
+          scopeTerminalId
         )
       );
     })

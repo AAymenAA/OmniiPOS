@@ -32,6 +32,7 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'expenses.view',
     'expenses.manage',
     'cash.manage',
+    'cash.close',
     'cash.history',
     'reports.view',
     'reports.export',
@@ -41,7 +42,6 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'audit.view',
   ],
   manager: [
-    'dashboard.view',
     'pos.sell',
     'invoices.view',
     'invoices.reprint',
@@ -59,7 +59,6 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'expenses.view',
     'expenses.manage',
     'cash.manage',
-    'cash.history',
     'reports.view',
     'reports.export',
     'audit.view',
@@ -74,7 +73,6 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'cash.manage',
   ],
   inventory_manager: [
-    'dashboard.view',
     'products.view',
     'products.manage',
     'products.edit_price',

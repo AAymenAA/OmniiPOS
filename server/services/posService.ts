@@ -7,6 +7,7 @@ import type {
   CashSession,
   CsvImportError,
   CsvImportResult,
+  DashboardTerminalStat,
   ExpenseCategory,
   InventoryStockItem,
   InventoryStockSummary,
@@ -26,7 +27,7 @@ import { calculateTieredLinePricing } from '../../src/utils/posCart.ts';
 import { createDatabase, verifyDatabaseIntegrity } from '../db.ts';
 import { createSqliteClient, type DbClient } from '../dbClient.ts';
 import { copyDatabaseContents, OMNIPOS_TABLES_IN_ORDER, SERIAL_TABLES } from '../dbPostgres.ts';
-import { hashPassword, resolveSafeBackupPath, verifyPassword } from '../security.ts';
+import { hashPassword, hasPermission, resolveSafeBackupPath, verifyPassword } from '../security.ts';
 
 export class AppError extends Error {
   status: number;
@@ -1870,6 +1871,9 @@ export async function closeCashSession(
   sessionId: number,
   input: { actual_cash_cents: number; notes?: string }
 ): Promise<CashSession> {
+  if (!hasPermission(actor.role, 'cash.close')) {
+    throw new AppError(403, 'Only an administrator can close cash register sessions', 'FORBIDDEN');
+  }
   const actualCash = Math.round(Number(input.actual_cash_cents));
   if (Number.isNaN(actualCash) || actualCash < 0) {
     throw new AppError(400, 'Actual counted cash must be zero or positive');
@@ -2934,7 +2938,8 @@ export async function getDashboardMetrics(
   startDate?: string,
   endDate?: string,
   mode?: DashboardMode,
-  terminalId = DEFAULT_TERMINAL.terminalId
+  terminalId?: string,
+  onlineTerminalIds?: Set<string>
 ) {
   const effectiveMode: DashboardMode = mode || (startDate || endDate ? 'range' : 'today');
   const start = effectiveMode === 'today' ? todayISO() : startDate || todayISO();
@@ -2942,9 +2947,19 @@ export async function getDashboardMetrics(
   const startTs = `${start} 00:00:00`;
   const endTs = `${end} 23:59:59`;
 
+  const rawTerminal = (terminalId || '').trim();
+  const scopeTerminalId =
+    rawTerminal || (effectiveMode === 'session' ? DEFAULT_TERMINAL.terminalId : 'ALL');
+  const isSingleTerminal = scopeTerminalId !== 'ALL';
+
   const settings = await getSettings(db);
   const expiryDays = Math.max(1, Number.parseInt(settings.expiry_alert_days || '30', 10) || 30);
-  const activeCashSession = await getActiveCashSession(db, terminalId);
+  const allOpenSessions = await listActiveCashSessions(db);
+  const activeCashSession = isSingleTerminal
+    ? (allOpenSessions.find((s) => s.terminal_id === scopeTerminalId) ?? null)
+    : (allOpenSessions.find((s) => s.terminal_id === DEFAULT_TERMINAL.terminalId) ??
+      allOpenSessions[0] ??
+      null);
 
   let salesAgg = { total_sales_cents: 0, sales_count: 0 };
   let returnsAgg = { total_returns_cents: 0, returns_count: 0 };
@@ -2957,32 +2972,42 @@ export async function getDashboardMetrics(
   let recentSales: Array<Record<string, unknown>> = [];
 
   if (effectiveMode === 'session') {
-    if (activeCashSession) {
-      const sid = activeCashSession.id;
-      const openedAt = activeCashSession.opened_at;
+    const scopedSessions = isSingleTerminal
+      ? activeCashSession
+        ? [activeCashSession]
+        : []
+      : allOpenSessions;
+
+    if (scopedSessions.length > 0) {
+      const sessionIds = scopedSessions.map((s) => s.id);
+      const placeholders = sessionIds.map(() => '?').join(', ');
+      const earliestOpenedAt = scopedSessions.reduce(
+        (min, s) => (s.opened_at < min ? s.opened_at : min),
+        scopedSessions[0].opened_at
+      );
 
       salesAgg = (await db.get<{ total_sales_cents: number; sales_count: number }>(
         `SELECT COALESCE(SUM(total_cents), 0) as total_sales_cents,
                 COUNT(*) as sales_count
          FROM sales
-         WHERE cash_session_id = ?`,
-        sid
+         WHERE cash_session_id IN (${placeholders})`,
+        ...sessionIds
       )) ?? salesAgg;
 
       returnsAgg = (await db.get<{ total_returns_cents: number; returns_count: number }>(
         `SELECT COALESCE(SUM(total_cents), 0) as total_returns_cents,
                 COUNT(*) as returns_count
          FROM return_invoices
-         WHERE cash_session_id = ?`,
-        sid
+         WHERE cash_session_id IN (${placeholders})`,
+        ...sessionIds
       )) ?? returnsAgg;
 
       cogsSales = (await db.get<{ cogs_cents: number }>(
         `SELECT COALESCE(SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}), 0) as cogs_cents
          FROM sale_items si
          JOIN sales s ON s.id = si.sale_id
-         WHERE s.cash_session_id = ?`,
-        sid
+         WHERE s.cash_session_id IN (${placeholders})`,
+        ...sessionIds
       )) ?? cogsSales;
 
       cogsReturns = (await db.get<{ returned_cost_cents: number }>(
@@ -2991,34 +3016,39 @@ export async function getDashboardMetrics(
          JOIN return_invoices r ON r.id = ri.return_invoice_id
          LEFT JOIN products p ON p.id = ri.product_id
          WHERE ri.condition = 'sellable'
-           AND r.cash_session_id = ?`,
-        sid
+           AND r.cash_session_id IN (${placeholders})`,
+        ...sessionIds
       )) ?? cogsReturns;
 
       purchasesAgg = (await db.get<{ total_purchases_cents: number }>(
         `SELECT COALESCE(SUM(total_cents), 0) as total_purchases_cents
          FROM purchase_invoices
          WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()}`,
-        openedAt
+        earliestOpenedAt
       )) ?? purchasesAgg;
 
       supplierPaymentsAgg = (await db.get<{ paid_purchases_cents: number }>(
-        `SELECT COALESCE(SUM(amount_cents), 0) as paid_purchases_cents
-         FROM supplier_payments
-         WHERE cash_session_id = ?
-            OR (cash_session_id IS NULL AND ${db.tsExpr('created_at')} >= ${db.tsParam()})`,
-        sid,
-        openedAt
+        isSingleTerminal
+          ? `SELECT COALESCE(SUM(amount_cents), 0) as paid_purchases_cents
+             FROM supplier_payments
+             WHERE cash_session_id IN (${placeholders})
+                OR (cash_session_id IS NULL AND ${db.tsExpr('created_at')} >= ${db.tsParam()})`
+          : `SELECT COALESCE(SUM(amount_cents), 0) as paid_purchases_cents
+             FROM supplier_payments
+             WHERE cash_session_id IN (${placeholders})
+                OR (cash_session_id IS NULL AND ${db.tsExpr('created_at')} >= ${db.tsParam()})`,
+        ...sessionIds,
+        earliestOpenedAt
       )) ?? supplierPaymentsAgg;
 
       expensesAgg = (await db.get<{ total_expenses_cents: number }>(
         `SELECT COALESCE(SUM(amount_cents), 0) as total_expenses_cents
          FROM expenses
          WHERE supplier_payment_id IS NULL
-           AND (cash_session_id = ?
+           AND (cash_session_id IN (${placeholders})
                 OR (cash_session_id IS NULL AND ${db.tsExpr('created_at')} >= ${db.tsParam()}))`,
-        sid,
-        openedAt
+        ...sessionIds,
+        earliestOpenedAt
       )) ?? expensesAgg;
 
       bestSelling = await db.all<Record<string, unknown>>(
@@ -3031,43 +3061,51 @@ export async function getDashboardMetrics(
          FROM sale_items si
          JOIN sales s ON s.id = si.sale_id
          LEFT JOIN products p ON p.id = si.product_id
-         WHERE s.cash_session_id = ?
+         WHERE s.cash_session_id IN (${placeholders})
          GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
          ORDER BY total_revenue_cents DESC LIMIT 8`,
-        sid
+        ...sessionIds
       );
 
       recentSales = await db.all<Record<string, unknown>>(
-        'SELECT * FROM sales WHERE cash_session_id = ? ORDER BY id DESC LIMIT 10',
-        sid
+        `SELECT * FROM sales WHERE cash_session_id IN (${placeholders}) ORDER BY id DESC LIMIT 10`,
+        ...sessionIds
       );
     }
   } else {
+    const terminalSalesClause = isSingleTerminal ? ' AND terminal_id = ?' : '';
+    const terminalSalesJoinClause = isSingleTerminal ? ' AND s.terminal_id = ?' : '';
+    const terminalReturnsJoinClause = isSingleTerminal ? ' AND r.terminal_id = ?' : '';
+    const terminalArgs = isSingleTerminal ? [scopeTerminalId] : [];
+
     salesAgg = (await db.get<{ total_sales_cents: number; sales_count: number }>(
       `SELECT COALESCE(SUM(total_cents), 0) as total_sales_cents,
               COUNT(*) as sales_count
        FROM sales
-       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}`,
+       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}${terminalSalesClause}`,
       startTs,
-      endTs
+      endTs,
+      ...terminalArgs
     )) ?? salesAgg;
 
     returnsAgg = (await db.get<{ total_returns_cents: number; returns_count: number }>(
       `SELECT COALESCE(SUM(total_cents), 0) as total_returns_cents,
               COUNT(*) as returns_count
        FROM return_invoices
-       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}`,
+       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}${terminalSalesClause}`,
       startTs,
-      endTs
+      endTs,
+      ...terminalArgs
     )) ?? returnsAgg;
 
     cogsSales = (await db.get<{ cogs_cents: number }>(
       `SELECT COALESCE(SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}), 0) as cogs_cents
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
-       WHERE ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}`,
+       WHERE ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}${terminalSalesJoinClause}`,
       startTs,
-      endTs
+      endTs,
+      ...terminalArgs
     )) ?? cogsSales;
 
     cogsReturns = (await db.get<{ returned_cost_cents: number }>(
@@ -3076,9 +3114,10 @@ export async function getDashboardMetrics(
        JOIN return_invoices r ON r.id = ri.return_invoice_id
        LEFT JOIN products p ON p.id = ri.product_id
        WHERE ri.condition = 'sellable'
-         AND ${db.tsExpr('r.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('r.created_at')} <= ${db.tsParam()}`,
+         AND ${db.tsExpr('r.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('r.created_at')} <= ${db.tsParam()}${terminalReturnsJoinClause}`,
       startTs,
-      endTs
+      endTs,
+      ...terminalArgs
     )) ?? cogsReturns;
 
     purchasesAgg = (await db.get<{ total_purchases_cents: number }>(
@@ -3089,22 +3128,47 @@ export async function getDashboardMetrics(
       end
     )) ?? purchasesAgg;
 
-    supplierPaymentsAgg = (await db.get<{ paid_purchases_cents: number }>(
-      `SELECT COALESCE(SUM(amount_cents), 0) as paid_purchases_cents
-       FROM supplier_payments
-       WHERE payment_date >= ? AND payment_date <= ?`,
-      start,
-      end
-    )) ?? supplierPaymentsAgg;
+    if (isSingleTerminal) {
+      supplierPaymentsAgg = (await db.get<{ paid_purchases_cents: number }>(
+        `SELECT COALESCE(SUM(sp.amount_cents), 0) as paid_purchases_cents
+         FROM supplier_payments sp
+         LEFT JOIN cash_sessions cs ON cs.id = sp.cash_session_id
+         WHERE sp.payment_date >= ? AND sp.payment_date <= ?
+           AND cs.terminal_id = ?`,
+        start,
+        end,
+        scopeTerminalId
+      )) ?? supplierPaymentsAgg;
 
-    expensesAgg = (await db.get<{ total_expenses_cents: number }>(
-      `SELECT COALESCE(SUM(amount_cents), 0) as total_expenses_cents
-       FROM expenses
-       WHERE supplier_payment_id IS NULL
-         AND expense_date >= ? AND expense_date <= ?`,
-      start,
-      end
-    )) ?? expensesAgg;
+      expensesAgg = (await db.get<{ total_expenses_cents: number }>(
+        `SELECT COALESCE(SUM(e.amount_cents), 0) as total_expenses_cents
+         FROM expenses e
+         LEFT JOIN cash_sessions cs ON cs.id = e.cash_session_id
+         WHERE e.supplier_payment_id IS NULL
+           AND e.expense_date >= ? AND e.expense_date <= ?
+           AND cs.terminal_id = ?`,
+        start,
+        end,
+        scopeTerminalId
+      )) ?? expensesAgg;
+    } else {
+      supplierPaymentsAgg = (await db.get<{ paid_purchases_cents: number }>(
+        `SELECT COALESCE(SUM(amount_cents), 0) as paid_purchases_cents
+         FROM supplier_payments
+         WHERE payment_date >= ? AND payment_date <= ?`,
+        start,
+        end
+      )) ?? supplierPaymentsAgg;
+
+      expensesAgg = (await db.get<{ total_expenses_cents: number }>(
+        `SELECT COALESCE(SUM(amount_cents), 0) as total_expenses_cents
+         FROM expenses
+         WHERE supplier_payment_id IS NULL
+           AND expense_date >= ? AND expense_date <= ?`,
+        start,
+        end
+      )) ?? expensesAgg;
+    }
 
     bestSelling = await db.all<Record<string, unknown>>(
       `SELECT COALESCE(MAX(si.product_id), -MIN(si.id)) as product_id,
@@ -3116,19 +3180,21 @@ export async function getDashboardMetrics(
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
        LEFT JOIN products p ON p.id = si.product_id
-       WHERE ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}
+       WHERE ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}${terminalSalesJoinClause}
        GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
        ORDER BY total_revenue_cents DESC LIMIT 8`,
       startTs,
-      endTs
+      endTs,
+      ...terminalArgs
     );
 
     recentSales = await db.all<Record<string, unknown>>(
       `SELECT * FROM sales
-       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}
+       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}${terminalSalesClause}
        ORDER BY id DESC LIMIT 10`,
       startTs,
-      endTs
+      endTs,
+      ...terminalArgs
     );
   }
 
@@ -3164,6 +3230,9 @@ export async function getDashboardMetrics(
     cutoffDate
   );
 
+  const chartTerminalClause = isSingleTerminal ? ' AND terminal_id = ?' : '';
+  const chartTerminalArgs = isSingleTerminal ? [scopeTerminalId] : [];
+
   const dailySince = new Date(Date.now() - 13 * 86_400_000).toISOString().slice(0, 10) + ' 00:00:00';
   const dayExpr = db.dateTruncDay('created_at');
   const dailyChart = await db.all(
@@ -3171,10 +3240,11 @@ export async function getDashboardMetrics(
             SUM(total_cents) as sales_cents,
             COUNT(*) as invoice_count
      FROM sales
-     WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()}
+     WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()}${chartTerminalClause}
      GROUP BY ${dayExpr}
      ORDER BY day ASC`,
-    dailySince
+    dailySince,
+    ...chartTerminalArgs
   );
 
   const monthStart = new Date();
@@ -3187,14 +3257,198 @@ export async function getDashboardMetrics(
     `SELECT ${monthExpr} as month,
             SUM(total_cents) as sales_cents
      FROM sales
-     WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()}
+     WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()}${chartTerminalClause}
      GROUP BY ${monthExpr}
      ORDER BY month ASC`,
-    monthlySince
+    monthlySince,
+    ...chartTerminalArgs
+  );
+
+  // Per-register full-day breakdown (each register individually + live session status)
+  const todayDay = todayISO();
+  const todayStartTs = `${todayDay} 00:00:00`;
+  const todayEndTs = `${todayDay} 23:59:59`;
+
+  const [
+    registeredTerminals,
+    salesByTerm,
+    returnsByTerm,
+    cogsSalesByTerm,
+    cogsReturnsByTerm,
+    expensesByTerm,
+    supplierPaymentsByTerm,
+    sessionsByTerm,
+  ] = await Promise.all([
+    db.all<{ terminal_code: string; name: string; is_active: number }>(
+      'SELECT terminal_code, name, is_active FROM terminals ORDER BY id ASC'
+    ),
+    db.all<{
+      terminal_id: string;
+      terminal_name: string | null;
+      total_sales_cents: number;
+      sales_count: number;
+    }>(
+      `SELECT terminal_id, MAX(terminal_name_snapshot) as terminal_name,
+              COALESCE(SUM(total_cents), 0) as total_sales_cents,
+              COUNT(*) as sales_count
+       FROM sales
+       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}
+       GROUP BY terminal_id`,
+      todayStartTs,
+      todayEndTs
+    ),
+    db.all<{
+      terminal_id: string;
+      terminal_name: string | null;
+      total_returns_cents: number;
+      returns_count: number;
+    }>(
+      `SELECT terminal_id, MAX(terminal_name_snapshot) as terminal_name,
+              COALESCE(SUM(total_cents), 0) as total_returns_cents,
+              COUNT(*) as returns_count
+       FROM return_invoices
+       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}
+       GROUP BY terminal_id`,
+      todayStartTs,
+      todayEndTs
+    ),
+    db.all<{ terminal_id: string; cogs_cents: number }>(
+      `SELECT s.terminal_id,
+              COALESCE(SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}), 0) as cogs_cents
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       WHERE ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}
+       GROUP BY s.terminal_id`,
+      todayStartTs,
+      todayEndTs
+    ),
+    db.all<{ terminal_id: string; returned_cost_cents: number }>(
+      `SELECT r.terminal_id,
+              COALESCE(SUM(${db.roundIntExpr('ri.qty * COALESCE(p.purchase_price_cents, 0)')}), 0) as returned_cost_cents
+       FROM return_items ri
+       JOIN return_invoices r ON r.id = ri.return_invoice_id
+       LEFT JOIN products p ON p.id = ri.product_id
+       WHERE ri.condition = 'sellable'
+         AND ${db.tsExpr('r.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('r.created_at')} <= ${db.tsParam()}
+       GROUP BY r.terminal_id`,
+      todayStartTs,
+      todayEndTs
+    ),
+    db.all<{ terminal_id: string; total_expenses_cents: number }>(
+      `SELECT COALESCE(cs.terminal_id, ?) as terminal_id,
+              COALESCE(SUM(e.amount_cents), 0) as total_expenses_cents
+       FROM expenses e
+       LEFT JOIN cash_sessions cs ON cs.id = e.cash_session_id
+       WHERE e.supplier_payment_id IS NULL
+         AND e.expense_date >= ? AND e.expense_date <= ?
+       GROUP BY COALESCE(cs.terminal_id, ?)`,
+      DEFAULT_TERMINAL.terminalId,
+      todayDay,
+      todayDay,
+      DEFAULT_TERMINAL.terminalId
+    ),
+    db.all<{ terminal_id: string; paid_purchases_cents: number }>(
+      `SELECT COALESCE(cs.terminal_id, ?) as terminal_id,
+              COALESCE(SUM(sp.amount_cents), 0) as paid_purchases_cents
+       FROM supplier_payments sp
+       LEFT JOIN cash_sessions cs ON cs.id = sp.cash_session_id
+       WHERE sp.payment_date >= ? AND sp.payment_date <= ?
+       GROUP BY COALESCE(cs.terminal_id, ?)`,
+      DEFAULT_TERMINAL.terminalId,
+      todayDay,
+      todayDay,
+      DEFAULT_TERMINAL.terminalId
+    ),
+    db.all<{ terminal_id: string; terminal_name: string | null; sessions_count: number }>(
+      `SELECT terminal_id, MAX(terminal_name_snapshot) as terminal_name,
+              COUNT(*) as sessions_count
+       FROM cash_sessions
+       WHERE (${db.tsExpr('opened_at')} >= ${db.tsParam()} AND ${db.tsExpr('opened_at')} <= ${db.tsParam()})
+          OR status = 'open'
+       GROUP BY terminal_id`,
+      todayStartTs,
+      todayEndTs
+    ),
+  ]);
+
+  const terminalMetaMap = new Map<string, { name: string; is_active: number }>();
+  for (const row of registeredTerminals) {
+    terminalMetaMap.set(row.terminal_code, { name: row.name, is_active: Number(row.is_active) });
+  }
+  for (const s of allOpenSessions) {
+    if (!terminalMetaMap.has(s.terminal_id)) {
+      terminalMetaMap.set(s.terminal_id, {
+        name: s.terminal_name_snapshot || s.terminal_id,
+        is_active: 1,
+      });
+    }
+  }
+  for (const row of [...salesByTerm, ...returnsByTerm, ...sessionsByTerm]) {
+    if (row.terminal_id && !terminalMetaMap.has(row.terminal_id)) {
+      terminalMetaMap.set(row.terminal_id, {
+        name: row.terminal_name || row.terminal_id,
+        is_active: 1,
+      });
+    }
+  }
+  if (terminalMetaMap.size === 0) {
+    terminalMetaMap.set(DEFAULT_TERMINAL.terminalId, {
+      name: DEFAULT_TERMINAL.terminalName,
+      is_active: 1,
+    });
+  }
+
+  const salesTermMap = new Map(salesByTerm.map((r) => [r.terminal_id, r]));
+  const returnsTermMap = new Map(returnsByTerm.map((r) => [r.terminal_id, r]));
+  const cogsSalesTermMap = new Map(cogsSalesByTerm.map((r) => [r.terminal_id, Number(r.cogs_cents || 0)]));
+  const cogsRetTermMap = new Map(
+    cogsReturnsByTerm.map((r) => [r.terminal_id, Number(r.returned_cost_cents || 0)])
+  );
+  const expTermMap = new Map(expensesByTerm.map((r) => [r.terminal_id, Number(r.total_expenses_cents || 0)]));
+  const supPayTermMap = new Map(
+    supplierPaymentsByTerm.map((r) => [r.terminal_id, Number(r.paid_purchases_cents || 0)])
+  );
+  const sessCountTermMap = new Map(sessionsByTerm.map((r) => [r.terminal_id, Number(r.sessions_count || 0)]));
+  const openSessTermMap = new Map(allOpenSessions.map((s) => [s.terminal_id, s]));
+
+  const terminalStats: DashboardTerminalStat[] = Array.from(terminalMetaMap.entries()).map(
+    ([code, meta]) => {
+      const sRow = salesTermMap.get(code);
+      const rRow = returnsTermMap.get(code);
+      const tSales = Number(sRow?.total_sales_cents || 0);
+      const tReturns = Number(rRow?.total_returns_cents || 0);
+      const tNet = tSales - tReturns;
+      const tCogs = Math.max(0, (cogsSalesTermMap.get(code) ?? 0) - (cogsRetTermMap.get(code) ?? 0));
+      return {
+        terminal_id: code,
+        terminal_name: meta.name,
+        is_active: meta.is_active,
+        online: onlineTerminalIds ? onlineTerminalIds.has(code) : false,
+        activeSession: openSessTermMap.get(code) ?? null,
+        today: {
+          total_sales_cents: tSales,
+          total_returns_cents: tReturns,
+          net_sales_cents: tNet,
+          cogs_cents: tCogs,
+          gross_profit_cents: tNet - tCogs,
+          total_expenses_cents: expTermMap.get(code) ?? 0,
+          paid_purchase_cost_cents: supPayTermMap.get(code) ?? 0,
+          sales_count: Number(sRow?.sales_count || 0),
+          returns_count: Number(rRow?.returns_count || 0),
+          sessions_count: sessCountTermMap.get(code) ?? 0,
+        },
+      };
+    }
+  );
+
+  const expectedCashTotalCents = allOpenSessions.reduce(
+    (sum, s) => sum + Number(s.expected_cash_cents || 0),
+    0
   );
 
   return {
     mode: effectiveMode,
+    terminalId: scopeTerminalId,
     range: { start, end },
     kpis: {
       total_sales_cents: Number(salesAgg.total_sales_cents || 0),
@@ -3219,6 +3473,9 @@ export async function getDashboardMetrics(
     dailyChart,
     monthlyChart,
     activeCashSession,
+    openSessionsCount: allOpenSessions.length,
+    expectedCashTotalCents,
+    terminalStats,
   };
 }
 

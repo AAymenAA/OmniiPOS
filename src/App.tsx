@@ -24,15 +24,20 @@ const OmniPOSRouter: React.FC = () => {
   const { user, authLoading, hasPerm, t } = useApp();
   const [page, setPage] = useState<NavPage>('dashboard');
 
+  const resolveLandingPage = React.useCallback((): NavPage => {
+    if (hasPerm('dashboard.view')) return 'dashboard';
+    if (hasPerm('pos.sell')) return 'pos';
+    if (hasPerm('inventory.view')) return 'inventory';
+    if (hasPerm('products.view')) return 'products';
+    if (hasPerm('reports.view')) return 'reports';
+    return 'about';
+  }, [hasPerm]);
+
   useEffect(() => {
     if (user) {
-      if (hasPerm('dashboard.view')) {
-        setPage('dashboard');
-      } else if (hasPerm('pos.sell')) {
-        setPage('pos');
-      }
+      setPage(resolveLandingPage());
     }
-  }, [user, hasPerm]);
+  }, [user, resolveLandingPage]);
 
   if (authLoading) {
     return (
@@ -47,7 +52,8 @@ const OmniPOSRouter: React.FC = () => {
   }
 
   const renderPage = () => {
-    switch (page) {
+    const effectivePage = page === 'dashboard' && !hasPerm('dashboard.view') ? resolveLandingPage() : page;
+    switch (effectivePage) {
       case 'dashboard':
         return <DashboardPage onNavigate={setPage} />;
       case 'pos':
@@ -77,7 +83,7 @@ const OmniPOSRouter: React.FC = () => {
       case 'about':
         return <AboutPage />;
       default:
-        return <DashboardPage onNavigate={setPage} />;
+        return <PosPage onNavigate={setPage} />;
     }
   };
 

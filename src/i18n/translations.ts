@@ -112,6 +112,13 @@ export const translations = {
       recentTransactions: 'Transactions récentes',
       stockAlerts: 'Alertes de stock & péremption',
       unitsSold: 'Unités',
+      allRegisters: 'Toutes les caisses (Journée complète)',
+      perRegisterTitle: 'Statistiques par caisse (individuelle)',
+      perRegisterSubtitle: 'Cliquez sur une caisse pour afficher ses statistiques détaillées',
+      registerCol: 'Caisse',
+      openRegistersCount: 'caisses ouvertes',
+      totalExpectedCashAll: 'Espèces attendues (toutes caisses)',
+      sessionsToday: 'Sessions',
     },
 
     // POS
@@ -396,6 +403,11 @@ export const translations = {
       history: 'Historique des sessions',
       openedAt: 'Ouverture',
       closedAt: 'Clôture',
+      adminOnlyCloseTitle: 'Clôture réservée à l’administrateur',
+      adminOnlyCloseDesc: 'Le caissier ne peut pas clôturer la session. Seul l’administrateur peut accéder à toutes les sessions et les clôturer.',
+      allSessionsTitle: 'Toutes les sessions (ouvertes et fermées)',
+      closeThisSession: 'Clôturer cette session',
+      allTerminals: 'Toutes les caisses',
     },
 
     // Reports
@@ -794,6 +806,13 @@ export const translations = {
       recentTransactions: 'أحدث المعاملات',
       stockAlerts: 'تنبيهات المخزون والصلاحية',
       unitsSold: 'وحدة',
+      allRegisters: 'كل الصناديق (اليوم كاملاً)',
+      perRegisterTitle: 'إحصائيات كل صندوق على حدة',
+      perRegisterSubtitle: 'اضغط على أي صندوق لعرض إحصائياته التفصيلية',
+      registerCol: 'الصندوق',
+      openRegistersCount: 'صناديق مفتوحة',
+      totalExpectedCashAll: 'إجمالي النقد المتوقع (كل الصناديق)',
+      sessionsToday: 'جلسات',
     },
 
     pos: {
@@ -1069,6 +1088,11 @@ export const translations = {
       history: 'سجل الجلسات السابقة',
       openedAt: 'وقت الفتح',
       closedAt: 'وقت الإغلاق',
+      adminOnlyCloseTitle: 'إغلاق الجلسة للمدير فقط',
+      adminOnlyCloseDesc: 'لا يمكن للكاشير إغلاق الجلسة. مدير النظام (الأدمين) فقط قادر على الوصول إلى كل الجلسات وإغلاقها.',
+      allSessionsTitle: 'جميع الجلسات (المفتوحة والمغلقة)',
+      closeThisSession: 'إغلاق هذه الجلسة',
+      allTerminals: 'كل الصناديق',
     },
 
     rep: {

@@ -21,6 +21,7 @@ export type PermissionKey =
   | 'expenses.view'
   | 'expenses.manage'
   | 'cash.manage'
+  | 'cash.close'
   | 'cash.history'
   | 'reports.view'
   | 'reports.export'
@@ -305,6 +306,26 @@ export interface CashSessionReport extends CashSession {
   net_sales_cents: number;
   cogs_cents: number;
   gross_profit_cents: number;
+}
+
+export interface DashboardTerminalStat {
+  terminal_id: string;
+  terminal_name: string;
+  is_active: number;
+  online: boolean;
+  activeSession: CashSession | null;
+  today: {
+    total_sales_cents: number;
+    total_returns_cents: number;
+    net_sales_cents: number;
+    cogs_cents: number;
+    gross_profit_cents: number;
+    total_expenses_cents: number;
+    paid_purchase_cost_cents: number;
+    sales_count: number;
+    returns_count: number;
+    sessions_count: number;
+  };
 }
 
 export interface ApplicationSettings {
