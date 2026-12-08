@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Lock, Unlock } from 'lucide-react';
+import { Lock, Monitor, Unlock } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
 import { useApp } from '../context/AppContext';
+import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
 import type { CashSession } from '../types/omnipos';
 import {
@@ -12,11 +13,22 @@ import {
 import { validateNumericInput } from '../utils/formValidation';
 
 export const CashRegisterPage: React.FC = () => {
-  const { lang, t, settings, hasPerm, activeCashSession, refreshActiveSession, notify, confirmAction } = useApp();
+  const {
+    lang,
+    t,
+    settings,
+    hasPerm,
+    activeCashSession,
+    refreshActiveSession,
+    notify,
+    confirmAction,
+    networkConfig,
+  } = useApp();
   const currency = settings?.currency || 'DZD';
   const canViewHistory = hasPerm('cash.history');
 
   const [history, setHistory] = useState<CashSession[]>([]);
+  const [activeAll, setActiveAll] = useState<CashSession[]>([]);
   const [openingCash, setOpeningCash] = useState('');
   const [openNotes, setOpenNotes] = useState('');
 
@@ -25,6 +37,12 @@ export const CashRegisterPage: React.FC = () => {
 
   const loadData = useCallback(async () => {
     await refreshActiveSession();
+    try {
+      const allOpen = await apiRequest<CashSession[]>('/cash-sessions/active-all');
+      setActiveAll(allOpen);
+    } catch {
+      // ignore if unavailable
+    }
     if (canViewHistory) {
       try {
         const list = await apiRequest<CashSession[]>('/cash-sessions');
@@ -38,6 +56,13 @@ export const CashRegisterPage: React.FC = () => {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useRealtimeEvent(
+    ['cash:changed', 'sale:created', 'return:created', 'database:restored'],
+    () => {
+      void loadData();
+    }
+  );
 
   useEffect(() => {
     setActualCash('');
@@ -106,6 +131,23 @@ export const CashRegisterPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-5 py-3">
+        <div className="flex items-center gap-2 text-xs text-slate-600">
+          <Monitor className="h-4 w-4 text-slate-500" />
+          <span className="font-semibold text-slate-900">{networkConfig.terminalName}</span>
+          <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700">
+            {networkConfig.terminalId}
+          </span>
+        </div>
+        <span
+          className={`text-xs font-semibold ${
+            activeCashSession ? 'text-emerald-700' : 'text-amber-600'
+          }`}
+        >
+          {activeCashSession ? t.dash.sessionOpen : t.dash.sessionClosed}
+        </span>
+      </div>
+
       {!activeCashSession ? (
         <form
           noValidate
@@ -274,6 +316,40 @@ export const CashRegisterPage: React.FC = () => {
         </div>
       )}
 
+      {activeAll.length > 0 && (
+        <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+            <Monitor className="h-4 w-4 text-emerald-600" />
+            <span>{t.network.activeTerminalsDrawers}</span>
+          </h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {activeAll.map((s) => (
+              <div
+                key={s.id}
+                className="rounded-lg border border-slate-200 bg-slate-50 p-3 flex items-center justify-between gap-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <div className="font-bold text-slate-900 truncate">
+                    {s.terminal_name_snapshot || s.terminal_id}
+                  </div>
+                  <div className="text-[11px] text-slate-500 truncate">
+                    {s.terminal_id} · {s.user_name_snapshot}
+                  </div>
+                </div>
+                <div className="text-end shrink-0">
+                  <div className="font-mono font-bold text-emerald-700 tabular-nums">
+                    {formatDZD(s.expected_cash_cents, lang, currency)}
+                  </div>
+                  <div className="text-[10px] text-emerald-600 font-semibold">
+                    {t.dash.sessionOpen}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Historical Sessions */}
       {canViewHistory && (
         <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
@@ -284,6 +360,7 @@ export const CashRegisterPage: React.FC = () => {
             <table className="w-full text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                 <tr>
+                  <th className="px-4 py-3 text-start font-medium">{t.network.terminalNameCol}</th>
                   <th className="px-4 py-3 text-start font-medium">{t.cash.openedAt}</th>
                   <th className="px-4 py-3 text-start font-medium">{t.cash.closedAt}</th>
                   <th className="px-4 py-3 text-start font-medium">{t.receipt.cashier}</th>
@@ -296,6 +373,14 @@ export const CashRegisterPage: React.FC = () => {
               <tbody className="divide-y divide-slate-100">
                 {history.map((s) => (
                   <tr key={s.id} className="hover:bg-slate-50">
+                    <td className="px-4 py-2.5">
+                      <span className="font-medium text-slate-900">
+                        {s.terminal_name_snapshot || s.terminal_id}
+                      </span>
+                      <span className="ms-1.5 font-mono text-[10px] text-slate-500">
+                        {s.terminal_id}
+                      </span>
+                    </td>
                     <td className="px-4 py-2.5 tabular-nums">{formatDateTime(s.opened_at, lang)}</td>
                     <td className="px-4 py-2.5 tabular-nums">
                       {s.closed_at ? formatDateTime(s.closed_at, lang) : t.dash.sessionOpen}

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ArrowLeftRight, ChevronLeft, ChevronRight, Plus, Search, X } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
 import { useApp } from '../context/AppContext';
+import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
 import type {
   InventoryStockItem,
@@ -129,6 +130,17 @@ export const InventoryPage: React.FC = () => {
       void loadLedger(ledgerPage, debouncedSearch);
     }
   }, [debouncedSearch, ledgerPage, loadLedger, tab]);
+
+  useRealtimeEvent(
+    ['product:changed', 'sale:created', 'return:created', 'purchase:changed', 'database:restored'],
+    () => {
+      if (tab === 'stock') {
+        void loadStock(stockPage, debouncedSearch, alertsOnly);
+      } else {
+        void loadLedger(ledgerPage, debouncedSearch);
+      }
+    }
+  );
 
   useEffect(() => {
     if (!showAdjustModal) return;

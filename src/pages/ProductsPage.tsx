@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
 import { useApp } from '../context/AppContext';
+import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { ApiError, apiRequest } from '../services/api';
 import type { Category, CsvImportResult, Product } from '../types/omnipos';
 import { generateSampleCsvTemplate, parseProductCsv, type ParsedCsvResult } from '../utils/csvProducts';
@@ -101,6 +102,13 @@ export const ProductsPage: React.FC = () => {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useRealtimeEvent(
+    ['product:changed', 'sale:created', 'return:created', 'purchase:changed', 'database:restored'],
+    () => {
+      void loadData();
+    }
+  );
 
   const openCreate = () => {
     setEditing(null);

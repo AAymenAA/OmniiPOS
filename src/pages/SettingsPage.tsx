@@ -1,20 +1,36 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownToLine,
+  Check,
   CheckCircle2,
+  Copy,
   Database,
   Download,
   GitBranch,
+  Monitor,
+  Network,
+  Power,
   RefreshCw,
   RotateCcw,
   Save,
+  Server,
   ShieldAlert,
   Trash2,
   Upload,
 } from 'lucide-react';
+import { DatabaseConfigModal } from '../components/DatabaseConfigModal';
+import { NetworkConfigModal } from '../components/NetworkConfigModal';
 import { useApp } from '../context/AppContext';
+import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest, downloadProtectedFile, uploadBackupFile } from '../services/api';
-import type { ApplicationSettings, BackupEntry, UpdateCheckResult } from '../types/omnipos';
+import type {
+  ApplicationSettings,
+  BackupEntry,
+  NetworkInfoResponse,
+  TerminalInfo,
+  UpdateCheckResult,
+} from '../types/omnipos';
 import { formatDateTime } from '../utils/format';
 import { validateNumericInput, validateRequiredText } from '../utils/formValidation';
 
@@ -32,6 +48,11 @@ export const SettingsPage: React.FC = () => {
     hasPerm,
     notify,
     confirmAction,
+    dbEngine,
+    dbStartupError,
+    networkConfig,
+    wsConnected,
+    refreshSystemStatus,
   } = useApp();
   const canManageBackup = hasPerm('backup.manage');
   const canManageSettings = hasPerm('settings.manage');
@@ -39,6 +60,12 @@ export const SettingsPage: React.FC = () => {
 
   const [form, setForm] = useState<ApplicationSettings | null>(settings);
   const [backups, setBackups] = useState<BackupEntry[]>([]);
+  const [networkInfo, setNetworkInfo] = useState<NetworkInfoResponse | null>(null);
+  const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
+  const [dbModalOpen, setDbModalOpen] = useState(false);
+  const [networkModalOpen, setNetworkModalOpen] = useState(false);
+  const [togglingTerminalId, setTogglingTerminalId] = useState<number | null>(null);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [importingBackup, setImportingBackup] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
@@ -62,14 +89,29 @@ export const SettingsPage: React.FC = () => {
         const b = await apiRequest<BackupEntry[]>('/backups');
         setBackups(b);
       }
+      if (canManageSettings) {
+        const [netRes, termRes] = await Promise.all([
+          apiRequest<NetworkInfoResponse>('/network/info').catch(() => null),
+          apiRequest<TerminalInfo[]>('/terminals').catch(() => []),
+        ]);
+        if (netRes) setNetworkInfo(netRes);
+        setTerminals(termRes);
+      }
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load settings');
     }
-  }, [canManageBackup, notify]);
+  }, [canManageBackup, canManageSettings, notify]);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useRealtimeEvent(
+    ['terminals:updated', 'settings:changed', 'database:reconfigured', 'database:restored', 'cash:changed'],
+    () => {
+      void loadAll();
+    }
+  );
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -141,12 +183,13 @@ export const SettingsPage: React.FC = () => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (!file.name.toLowerCase().endsWith('.db')) {
+    const lowerName = file.name.toLowerCase();
+    if (!lowerName.endsWith('.db') && !lowerName.endsWith('.json')) {
       notify('error', t.set.importBackupInvalidExt);
       return;
     }
     confirmAction({
-      title: t.set.importBackup,
+      title: t.database.importBackupAll,
       message: `${t.set.importBackupConfirm} (${file.name})`,
       onConfirm: async () => {
         setImportingBackup(true);
@@ -163,6 +206,31 @@ export const SettingsPage: React.FC = () => {
         }
       },
     });
+  };
+
+  const handleToggleTerminal = async (term: TerminalInfo) => {
+    setTogglingTerminalId(term.id);
+    try {
+      await apiRequest<TerminalInfo>(`/terminals/${term.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ is_active: term.is_active === 1 ? 0 : 1 }),
+      });
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to update terminal');
+    } finally {
+      setTogglingTerminalId(null);
+    }
+  };
+
+  const handleCopyUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedUrl(url);
+      window.setTimeout(() => setCopiedUrl((curr) => (curr === url ? null : curr)), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
   };
 
   const handleCheckUpdates = async () => {
@@ -556,7 +624,217 @@ export const SettingsPage: React.FC = () => {
         </div>
       </form>
 
-      {/* SQLite Backup & Restore Section */}
+      {/* Local PostgreSQL Database Engine & Offline LAN Network Sections */}
+      {canManageSettings && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {/* Database Engine Card */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <Database className="h-4 w-4 text-emerald-600" />
+                <h2 className="text-sm font-semibold text-slate-900">{t.database.title}</h2>
+              </div>
+              <span
+                className={`rounded-md px-2.5 py-0.5 font-mono text-xs font-bold uppercase ${
+                  dbEngine === 'postgres'
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : 'bg-slate-100 text-slate-700 border border-slate-200'
+                }`}
+              >
+                {dbEngine === 'postgres' ? 'PostgreSQL' : 'SQLite'}
+              </span>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {dbEngine === 'postgres' ? t.database.postgresDesc : t.database.sqliteDesc}
+            </p>
+
+            {dbStartupError && (
+              <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 flex items-start gap-2">
+                <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="font-semibold">{t.database.fallbackWarning}</div>
+                  <div className="font-mono text-[11px] break-all mt-0.5">{dbStartupError}</div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setDbModalOpen(true)}
+                className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <Database className="h-3.5 w-3.5" />
+                <span>{t.database.btnLabel}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Local Network & Multi-POS Config Card */}
+          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <Network className="h-4 w-4 text-sky-600" />
+                <h2 className="text-sm font-semibold text-slate-900">{t.network.title}</h2>
+              </div>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-0.5 text-xs font-semibold ${
+                  wsConnected
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : 'bg-amber-50 text-amber-800 border border-amber-200'
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${wsConnected ? 'bg-emerald-500' : 'bg-amber-400'}`}
+                />
+                <span>{wsConnected ? t.network.liveSyncOn : t.network.liveSyncOff}</span>
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                {networkConfig.mode === 'client' ? (
+                  <Monitor className="h-4 w-4 text-slate-600 shrink-0" />
+                ) : (
+                  <Server className="h-4 w-4 text-slate-600 shrink-0" />
+                )}
+                <span className="font-bold text-slate-900 truncate">{networkConfig.terminalName}</span>
+                <span className="font-mono text-[11px] text-slate-500">{networkConfig.terminalId}</span>
+              </div>
+              <span className="text-[11px] font-semibold text-slate-700">
+                {networkConfig.mode === 'client' ? t.network.clientMode : t.network.serverMode}
+              </span>
+            </div>
+
+            {networkInfo && networkInfo.urls.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-slate-700">{t.network.serverUrlsTitle}</div>
+                <div className="space-y-1.5">
+                  {networkInfo.urls.map((entry) => (
+                    <div
+                      key={entry.url}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
+                    >
+                      <span dir="ltr" className="font-mono font-semibold text-slate-800 truncate">
+                        {entry.url}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyUrl(entry.url)}
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 cursor-pointer shrink-0"
+                      >
+                        {copiedUrl === entry.url ? (
+                          <Check className="h-3 w-3 text-emerald-600" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setNetworkModalOpen(true)}
+                className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <Network className="h-3.5 w-3.5" />
+                <span>{t.network.btnLabel}</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Registered Terminals Table */}
+          {terminals.length > 0 && (
+            <div className="lg:col-span-2 rounded-xl border border-slate-200 bg-white overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">{t.network.terminalsTitle}</h3>
+                <span className="font-mono text-xs text-slate-500">{terminals.length}</span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                    <tr>
+                      <th className="px-4 py-3 text-start font-medium">{t.network.terminalCodeCol}</th>
+                      <th className="px-4 py-3 text-start font-medium">{t.network.terminalNameCol}</th>
+                      <th className="px-4 py-3 text-start font-medium">{t.network.terminalIpCol}</th>
+                      <th className="px-4 py-3 text-start font-medium">{t.network.terminalUserCol}</th>
+                      <th className="px-4 py-3 text-start font-medium">{t.network.terminalStatusCol}</th>
+                      <th className="px-4 py-3 text-start font-medium">{t.network.terminalLastSeenCol}</th>
+                      <th className="px-4 py-3 text-end font-medium">{t.actions}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {terminals.map((term) => (
+                      <tr key={term.id} className="hover:bg-slate-50">
+                        <td className="px-4 py-2.5 font-mono font-bold text-slate-900">
+                          {term.terminal_code}
+                        </td>
+                        <td className="px-4 py-2.5 font-medium text-slate-900">{term.name}</td>
+                        <td dir="ltr" className="px-4 py-2.5 font-mono text-slate-600">
+                          {term.ip_address || '—'}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-700">{term.last_user_name || '—'}</td>
+                        <td className="px-4 py-2.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-semibold ${
+                                term.online
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-slate-100 text-slate-500'
+                              }`}
+                            >
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  term.online ? 'bg-emerald-500' : 'bg-slate-400'
+                                }`}
+                              />
+                              <span>{term.online ? t.network.onlineBadge : t.network.offlineBadge}</span>
+                            </span>
+                            {term.has_open_session && (
+                              <span className="rounded bg-sky-50 px-2 py-0.5 text-[11px] font-semibold text-sky-700">
+                                {t.network.drawerOpenBadge}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5 tabular-nums text-slate-600">
+                          {formatDateTime(term.last_seen_at, lang)}
+                        </td>
+                        <td className="px-4 py-2.5 text-end">
+                          <button
+                            type="button"
+                            disabled={togglingTerminalId === term.id}
+                            onClick={() => void handleToggleTerminal(term)}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                              term.is_active === 1
+                                ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                : 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                            }`}
+                          >
+                            <Power className="h-3 w-3" />
+                            <span>
+                              {term.is_active === 1
+                                ? t.network.disableTerminalBtn
+                                : t.network.enableTerminalBtn}
+                            </span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Backup & Restore Section */}
       {canManageBackup && (
         <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
@@ -568,7 +846,7 @@ export const SettingsPage: React.FC = () => {
               <input
                 ref={backupFileRef}
                 type="file"
-                accept=".db,application/x-sqlite3,application/vnd.sqlite3,application/octet-stream"
+                accept=".db,.json,application/json,application/x-sqlite3,application/vnd.sqlite3,application/octet-stream"
                 onChange={handleImportBackupChange}
                 className="hidden"
               />
@@ -579,7 +857,7 @@ export const SettingsPage: React.FC = () => {
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
               >
                 <Upload className="h-3.5 w-3.5" />
-                <span>{t.set.importBackup}</span>
+                <span>{t.database.importBackupAll}</span>
               </button>
               <button
                 type="button"
@@ -885,6 +1163,20 @@ export const SettingsPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      <DatabaseConfigModal
+        open={dbModalOpen}
+        onClose={() => setDbModalOpen(false)}
+        onConfigured={async () => {
+          await refreshSystemStatus();
+          await loadAll();
+        }}
+      />
+
+      <NetworkConfigModal
+        open={networkModalOpen}
+        onClose={() => setNetworkModalOpen(false)}
+      />
     </div>
   );
 };

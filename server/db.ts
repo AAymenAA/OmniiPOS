@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ApplicationSettings } from '../src/types/omnipos.ts';
+import { createSqliteClient, type DbClient } from './dbClient.ts';
 
 export const DEFAULT_SETTINGS: ApplicationSettings = {
   store_name: 'OmniPOS Market',
@@ -27,7 +28,7 @@ export const DEFAULT_SETTINGS: ApplicationSettings = {
   github_last_checked_at: '',
 };
 
-export function createDatabase(dbFilePath: string): DatabaseSync {
+export function createRawSqliteDatabase(dbFilePath: string): DatabaseSync {
   if (dbFilePath !== ':memory:') {
     const dir = path.dirname(dbFilePath);
     if (!fs.existsSync(dir)) {
@@ -44,6 +45,11 @@ export function createDatabase(dbFilePath: string): DatabaseSync {
 
   initializeSchema(db);
   return db;
+}
+
+export function createDatabase(dbFilePath: string): DbClient {
+  const sqliteDb = createRawSqliteDatabase(dbFilePath);
+  return createSqliteClient(sqliteDb);
 }
 
 export function initializeSchema(db: DatabaseSync): void {
@@ -122,10 +128,26 @@ export function initializeSchema(db: DatabaseSync): void {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
+    CREATE TABLE IF NOT EXISTS terminals (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      terminal_code TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      ip_address TEXT,
+      last_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      last_user_name TEXT,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_terminals_code ON terminals(terminal_code);
+
     CREATE TABLE IF NOT EXISTS cash_sessions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       user_id INTEGER NOT NULL REFERENCES users(id),
       user_name_snapshot TEXT NOT NULL,
+      terminal_id TEXT NOT NULL DEFAULT 'POS-MAIN',
+      terminal_name_snapshot TEXT NOT NULL DEFAULT 'Caisse Principale',
       opened_at TEXT NOT NULL DEFAULT (datetime('now')),
       closed_at TEXT,
       opening_cash_cents INTEGER NOT NULL DEFAULT 0,
@@ -191,6 +213,8 @@ export function initializeSchema(db: DatabaseSync): void {
       user_id INTEGER NOT NULL REFERENCES users(id),
       cashier_name_snapshot TEXT NOT NULL,
       cash_session_id INTEGER REFERENCES cash_sessions(id),
+      terminal_id TEXT NOT NULL DEFAULT 'POS-MAIN',
+      terminal_name_snapshot TEXT NOT NULL DEFAULT 'Caisse Principale',
       total_cents INTEGER NOT NULL CHECK(total_cents >= 0),
       amount_received_cents INTEGER NOT NULL CHECK(amount_received_cents >= 0),
       change_cents INTEGER NOT NULL CHECK(change_cents >= 0),
@@ -222,6 +246,8 @@ export function initializeSchema(db: DatabaseSync): void {
       user_id INTEGER NOT NULL REFERENCES users(id),
       user_name_snapshot TEXT NOT NULL,
       cash_session_id INTEGER REFERENCES cash_sessions(id),
+      terminal_id TEXT NOT NULL DEFAULT 'POS-MAIN',
+      terminal_name_snapshot TEXT NOT NULL DEFAULT 'Caisse Principale',
       total_cents INTEGER NOT NULL CHECK(total_cents >= 0),
       notes TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -349,12 +375,39 @@ export function initializeSchema(db: DatabaseSync): void {
   if (!productColumns.some((col) => col.name === 'is_favorite')) {
     db.exec('ALTER TABLE products ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0;');
   }
+
+  const cashColumns = db.prepare('PRAGMA table_info(cash_sessions)').all() as Array<{ name: string }>;
+  if (!cashColumns.some((col) => col.name === 'terminal_id')) {
+    db.exec("ALTER TABLE cash_sessions ADD COLUMN terminal_id TEXT NOT NULL DEFAULT 'POS-MAIN';");
+  }
+  if (!cashColumns.some((col) => col.name === 'terminal_name_snapshot')) {
+    db.exec("ALTER TABLE cash_sessions ADD COLUMN terminal_name_snapshot TEXT NOT NULL DEFAULT 'Caisse Principale';");
+  }
+
+  const saleColumns = db.prepare('PRAGMA table_info(sales)').all() as Array<{ name: string }>;
+  if (!saleColumns.some((col) => col.name === 'terminal_id')) {
+    db.exec("ALTER TABLE sales ADD COLUMN terminal_id TEXT NOT NULL DEFAULT 'POS-MAIN';");
+  }
+  if (!saleColumns.some((col) => col.name === 'terminal_name_snapshot')) {
+    db.exec("ALTER TABLE sales ADD COLUMN terminal_name_snapshot TEXT NOT NULL DEFAULT 'Caisse Principale';");
+  }
+
+  const returnColumns = db.prepare('PRAGMA table_info(return_invoices)').all() as Array<{ name: string }>;
+  if (!returnColumns.some((col) => col.name === 'terminal_id')) {
+    db.exec("ALTER TABLE return_invoices ADD COLUMN terminal_id TEXT NOT NULL DEFAULT 'POS-MAIN';");
+  }
+  if (!returnColumns.some((col) => col.name === 'terminal_name_snapshot')) {
+    db.exec("ALTER TABLE return_invoices ADD COLUMN terminal_name_snapshot TEXT NOT NULL DEFAULT 'Caisse Principale';");
+  }
+
+  db.exec('CREATE INDEX IF NOT EXISTS idx_cash_sessions_terminal_status ON cash_sessions(terminal_id, status);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_sales_terminal_id ON sales(terminal_id);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_products_favorite ON products(is_favorite);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_products_stock_min ON products(stock_qty, min_stock_qty);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_stock_movements_product_id ON stock_movements(product_id, id DESC);');
 
   const insertSetting = db.prepare(
-    'INSERT OR IGNORE INTO application_settings (key, value) VALUES (?, ?)'
+    'INSERT INTO application_settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING'
   );
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
     insertSetting.run(k, String(v));

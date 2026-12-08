@@ -136,6 +136,7 @@ export class PosCache {
 
   private productsVersionCache = 1;
   private analyticsVersionCache = 1;
+  private cashVersionCache = 1;
   private inFlight = new Map<string, Promise<unknown>>();
 
   constructor(options: PosCacheOptions = {}) {
@@ -265,22 +266,26 @@ export class PosCache {
     return memNext;
   }
 
-  private async getVersion(scope: 'products' | 'analytics'): Promise<number> {
+  private async getVersion(scope: 'products' | 'analytics' | 'cash'): Promise<number> {
     const key = this.k('ver', scope);
+    const assignLocal = (v: number) => {
+      if (scope === 'products') this.productsVersionCache = v;
+      else if (scope === 'analytics') this.analyticsVersionCache = v;
+      else this.cashVersionCache = v;
+    };
+
     if (this.useRedis && this.redis) {
       try {
         const val = await this.redis.get(key);
         if (val) {
           const parsed = Number.parseInt(val, 10);
           if (!Number.isNaN(parsed) && parsed > 0) {
-            if (scope === 'products') this.productsVersionCache = parsed;
-            else this.analyticsVersionCache = parsed;
+            assignLocal(parsed);
             return parsed;
           }
         }
         const initial = await this.redis.incr(key);
-        if (scope === 'products') this.productsVersionCache = initial;
-        else this.analyticsVersionCache = initial;
+        assignLocal(initial);
         return initial;
       } catch {
         this.errors++;
@@ -290,21 +295,20 @@ export class PosCache {
     if (memVal) {
       const parsed = Number.parseInt(memVal, 10);
       if (!Number.isNaN(parsed) && parsed > 0) {
-        if (scope === 'products') this.productsVersionCache = parsed;
-        else this.analyticsVersionCache = parsed;
+        assignLocal(parsed);
         return parsed;
       }
     }
     const next = this.memory.incr(key);
-    if (scope === 'products') this.productsVersionCache = next;
-    else this.analyticsVersionCache = next;
+    assignLocal(next);
     return next;
   }
 
-  private async bumpVersion(scope: 'products' | 'analytics'): Promise<number> {
+  private async bumpVersion(scope: 'products' | 'analytics' | 'cash'): Promise<number> {
     const next = await this.rawIncr(this.k('ver', scope));
     if (scope === 'products') this.productsVersionCache = next;
-    else this.analyticsVersionCache = next;
+    else if (scope === 'analytics') this.analyticsVersionCache = next;
+    else this.cashVersionCache = next;
     return next;
   }
 
@@ -348,7 +352,7 @@ export class PosCache {
   // DOMAIN CACHE ACCESSORS
   // ==========================================================================
 
-  async getSettings(loader: () => ApplicationSettings): Promise<ApplicationSettings> {
+  async getSettings(loader: () => ApplicationSettings | Promise<ApplicationSettings>): Promise<ApplicationSettings> {
     return this.getOrSet(this.k('settings'), TTL.settings, loader);
   }
 
@@ -356,31 +360,39 @@ export class PosCache {
     await this.rawSet(this.k('settings'), JSON.stringify(settings), TTL.settings);
   }
 
-  async getSetupStatus(loader: () => { needsSetup: boolean; storeName: string }) {
+  async getSetupStatus(
+    loader: () => { needsSetup: boolean; storeName: string } | Promise<{ needsSetup: boolean; storeName: string }>
+  ) {
     return this.getOrSet(this.k('setup', 'status'), TTL.setupStatus, loader);
   }
 
-  async getCategories<T>(loader: () => T): Promise<T> {
+  async getCategories<T>(loader: () => T | Promise<T>): Promise<T> {
     return this.getOrSet(this.k('categories'), TTL.categories, loader);
   }
 
-  async getSuppliers<T>(loader: () => T): Promise<T> {
+  async getSuppliers<T>(loader: () => T | Promise<T>): Promise<T> {
     return this.getOrSet(this.k('suppliers'), TTL.suppliers, loader);
   }
 
-  async getSupplierStatement<T>(supplierId: number, loader: () => T): Promise<T> {
+  async getSupplierStatement<T>(supplierId: number, loader: () => T | Promise<T>): Promise<T> {
     return this.getOrSet(this.k('supplier', 'statement', supplierId), TTL.supplierStatement, loader);
   }
 
-  async getActiveCashSession(loader: () => CashSession | null): Promise<CashSession | null> {
-    return this.getOrSet(this.k('cash', 'active'), TTL.cashSession, loader);
+  async getActiveCashSession(
+    terminalId: string,
+    loader: () => (CashSession | null) | Promise<CashSession | null>
+  ): Promise<CashSession | null> {
+    const ver = await this.getVersion('cash');
+    const cleanTerminal = (terminalId || 'POS-MAIN').trim() || 'POS-MAIN';
+    return this.getOrSet(this.k('cash', `v${ver}`, 'active', cleanTerminal), TTL.cashSession, loader);
   }
 
-  async getCashSessions(loader: () => CashSession[]): Promise<CashSession[]> {
-    return this.getOrSet(this.k('cash', 'list'), TTL.cashSession, loader);
+  async getCashSessions(loader: () => CashSession[] | Promise<CashSession[]>): Promise<CashSession[]> {
+    const ver = await this.getVersion('cash');
+    return this.getOrSet(this.k('cash', `v${ver}`, 'list'), TTL.cashSession, loader);
   }
 
-  async getProducts(activeOnly: boolean, loader: () => Product[]): Promise<Product[]> {
+  async getProducts(activeOnly: boolean, loader: () => Product[] | Promise<Product[]>): Promise<Product[]> {
     const ver = await this.getVersion('products');
     const key = this.k('products', `v${ver}`, 'list', activeOnly ? 'active' : 'all');
     return this.getOrSet(key, TTL.productsList, loader);
@@ -388,7 +400,7 @@ export class PosCache {
 
   async getInventoryStock<T>(
     filters: { search: string; alertsOnly: boolean; page: number; pageSize: number },
-    loader: () => T
+    loader: () => T | Promise<T>
   ): Promise<T> {
     const ver = await this.getVersion('products');
     const normalized = JSON.stringify({
@@ -403,7 +415,7 @@ export class PosCache {
 
   async getInventoryMovementsPage<T>(
     filters: { productId?: number; search: string; page: number; pageSize: number },
-    loader: () => T
+    loader: () => T | Promise<T>
   ): Promise<T> {
     const ver = await this.getVersion('products');
     const normalized = JSON.stringify({
@@ -418,7 +430,9 @@ export class PosCache {
 
   async getProductByBarcode(
     barcode: string,
-    loader: () => { product: Product; matchedAs: 'unit' | 'pack' } | null
+    loader: () =>
+      | ({ product: Product; matchedAs: 'unit' | 'pack' } | null)
+      | Promise<{ product: Product; matchedAs: 'unit' | 'pack' } | null>
   ): Promise<{ product: Product; matchedAs: 'unit' | 'pack' } | null> {
     const code = barcode.trim();
     if (!code) return null;
@@ -439,7 +453,7 @@ export class PosCache {
     }
 
     this.misses++;
-    const fresh = loader();
+    const fresh = await loader();
     if (fresh) {
       await this.rawSet(key, JSON.stringify({ found: true, data: fresh }), TTL.barcodeHit);
     } else {
@@ -481,11 +495,19 @@ export class PosCache {
   async getDashboard<T>(
     startDate: string | undefined,
     endDate: string | undefined,
-    loader: () => T,
-    mode: 'today' | 'session' | 'range' = 'today'
+    loader: () => T | Promise<T>,
+    mode: 'today' | 'session' | 'range' = 'today',
+    terminalId?: string
   ): Promise<T> {
     const ver = await this.getVersion('analytics');
-    const key = this.k('dashboard', `v${ver}`, mode, startDate || 'today', endDate || 'today');
+    const key = this.k(
+      'dashboard',
+      `v${ver}`,
+      mode,
+      terminalId || 'POS-MAIN',
+      startDate || 'today',
+      endDate || 'today'
+    );
     return this.getOrSet(key, TTL.dashboard, loader);
   }
 
@@ -498,7 +520,7 @@ export class PosCache {
       supplierId?: number;
       userId?: number;
     },
-    loader: () => T
+    loader: () => T | Promise<T>
   ): Promise<T> {
     const ver = await this.getVersion('analytics');
     const normalized = JSON.stringify({
@@ -558,7 +580,7 @@ export class PosCache {
   async onSaleCreated(): Promise<void> {
     await Promise.all([
       this.bumpVersion('products'),
-      this.rawDel(this.k('cash', 'active'), this.k('cash', 'list')),
+      this.bumpVersion('cash'),
       this.bumpVersion('analytics'),
     ]);
   }
@@ -566,40 +588,38 @@ export class PosCache {
   async onReturnCreated(): Promise<void> {
     await Promise.all([
       this.bumpVersion('products'),
-      this.rawDel(this.k('cash', 'active'), this.k('cash', 'list')),
+      this.bumpVersion('cash'),
       this.bumpVersion('analytics'),
     ]);
   }
 
   async onPurchaseCreated(supplierId?: number): Promise<void> {
-    const keys = [this.k('suppliers'), this.k('cash', 'active'), this.k('cash', 'list')];
+    const keys = [this.k('suppliers')];
     if (supplierId) keys.push(this.k('supplier', 'statement', supplierId));
     await Promise.all([
       this.bumpVersion('products'),
       this.rawDel(...keys),
+      this.bumpVersion('cash'),
       this.bumpVersion('analytics'),
     ]);
   }
 
   async onSupplierChanged(supplierId?: number): Promise<void> {
-    const keys = [this.k('suppliers'), this.k('cash', 'active'), this.k('cash', 'list')];
+    const keys = [this.k('suppliers')];
     if (supplierId) keys.push(this.k('supplier', 'statement', supplierId));
-    await Promise.all([this.rawDel(...keys), this.bumpVersion('analytics')]);
+    await Promise.all([this.rawDel(...keys), this.bumpVersion('cash'), this.bumpVersion('analytics')]);
   }
 
   async onExpenseChanged(supplierId?: number): Promise<void> {
-    const keys = [this.k('cash', 'active'), this.k('cash', 'list')];
+    const tasks: Array<Promise<unknown>> = [this.bumpVersion('cash'), this.bumpVersion('analytics')];
     if (supplierId) {
-      keys.push(this.k('suppliers'), this.k('supplier', 'statement', supplierId));
+      tasks.push(this.rawDel(this.k('suppliers'), this.k('supplier', 'statement', supplierId)));
     }
-    await Promise.all([this.rawDel(...keys), this.bumpVersion('analytics')]);
+    await Promise.all(tasks);
   }
 
   async onCashSessionChanged(): Promise<void> {
-    await Promise.all([
-      this.rawDel(this.k('cash', 'active'), this.k('cash', 'list')),
-      this.bumpVersion('analytics'),
-    ]);
+    await Promise.all([this.bumpVersion('cash'), this.bumpVersion('analytics')]);
   }
 
   async onSettingsUpdated(settings: ApplicationSettings): Promise<void> {
@@ -617,10 +637,9 @@ export class PosCache {
         this.k('settings'),
         this.k('setup', 'status'),
         this.k('categories'),
-        this.k('suppliers'),
-        this.k('cash', 'active'),
-        this.k('cash', 'list')
+        this.k('suppliers')
       ),
+      this.bumpVersion('cash'),
       this.bumpVersion('products'),
       this.bumpVersion('analytics'),
     ]);

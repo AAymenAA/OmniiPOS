@@ -15,9 +15,9 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   const backupDir = path.join(tmpDir, 'backups');
   const ctx = { db: createDatabase(dbPath), dbPath, backupDir };
 
-  t.after(() => {
+  t.after(async () => {
     try {
-      ctx.db.close();
+      await ctx.db.close();
     } catch {
       // ignore
     }
@@ -25,7 +25,7 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   });
 
   // Scenario 19 & 20: Bootstrap Admin, Password Hashing, RBAC & Bilingual completeness
-  const admin = svc.bootstrapAdmin(ctx.db, {
+  const admin = await svc.bootstrapAdmin(ctx.db, {
     username: 'admin',
     full_name: 'Admin Principal',
     password: 'StrongPassword123',
@@ -33,13 +33,14 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   });
   assert.equal(admin.role, 'admin');
 
-  const adminRow = ctx.db.prepare('SELECT password_hash FROM users WHERE id = ?').get(admin.id) as {
-    password_hash: string;
-  };
+  const adminRow = (await ctx.db.get<{ password_hash: string }>(
+    'SELECT password_hash FROM users WHERE id = ?',
+    admin.id
+  ))!;
   assert.notEqual(adminRow.password_hash, 'StrongPassword123');
   assert.equal(verifyPassword('StrongPassword123', adminRow.password_hash), true);
 
-  const cashier = svc.createUser(ctx.db, admin, {
+  const cashier = await svc.createUser(ctx.db, admin, {
     username: 'cashier1',
     full_name: 'Karim Cashier',
     password: 'CashierPass123',
@@ -57,11 +58,11 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   assert.ok(translations.fr.nav.pos.length > 0);
 
   // Scenario 1 & 2: Add Products (Unit, Pack, No-Barcode, Decimal) & Register Initial Stock
-  const cat = svc.createCategory(ctx.db, admin, { name_fr: 'Laiterie', name_ar: 'ألبان' }) as {
+  const cat = (await svc.createCategory(ctx.db, admin, { name_fr: 'Laiterie', name_ar: 'ألبان' })) as {
     id: number;
   };
 
-  const milk = svc.createProduct(ctx.db, admin, {
+  const milk = await svc.createProduct(ctx.db, admin, {
     name_fr: 'Lait UHT 1L',
     name_ar: 'حليب 1 لتر',
     category_id: cat.id,
@@ -77,7 +78,7 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
     allow_decimal: false,
   });
 
-  const apples = svc.createProduct(ctx.db, admin, {
+  const apples = await svc.createProduct(ctx.db, admin, {
     name_fr: 'Pommes Vrac',
     name_ar: 'تفاح',
     category_id: cat.id,
@@ -89,7 +90,7 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
     allow_decimal: true,
   });
 
-  const bread = svc.createProduct(ctx.db, admin, {
+  const bread = await svc.createProduct(ctx.db, admin, {
     name_fr: 'Pain Baguette',
     name_ar: 'خبز',
     category_id: cat.id,
@@ -102,8 +103,8 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   });
 
   // Prevent duplicate barcode
-  assert.throws(() => {
-    svc.createProduct(ctx.db, admin, {
+  await assert.rejects(async () => {
+    await svc.createProduct(ctx.db, admin, {
       name_fr: 'Duplicate Test',
       name_ar: 'مكرر',
       unit_barcode: '6130012', // collides with milk pack barcode
@@ -113,8 +114,8 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   }, /already assigned/);
 
   // Cashier cannot modify prices
-  assert.throws(() => {
-    svc.updateProduct(
+  await assert.rejects(async () => {
+    await svc.updateProduct(
       ctx.db,
       cashier,
       milk.id,
@@ -124,7 +125,7 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   }, /permission/i);
 
   // Scenario 13: Open Cash Session (10,000 DA opening + 2,000 DA float = 12,000 DA)
-  const session = svc.openCashSession(ctx.db, cashier, {
+  const session = await svc.openCashSession(ctx.db, cashier, {
     opening_cash_cents: 1000000,
     opening_float_cents: 200000,
     notes: 'Morning shift',
@@ -132,10 +133,10 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   assert.equal(session.expected_cash_cents, 1200000);
 
   // Scenario 3, 4, 5, 6: Barcode scan sale, No-barcode sale, Pack sale (2 packs = 24 units), Decimal sale (1.5 kg)
-  const barcodeMatch = svc.findProductByBarcode(ctx.db, '6130012');
+  const barcodeMatch = await svc.findProductByBarcode(ctx.db, '6130012');
   assert.equal(barcodeMatch?.matchedAs, 'pack');
 
-  const sale = svc.createSale(ctx.db, cashier, {
+  const sale = (await svc.createSale(ctx.db, cashier, {
     items: [
       { product_id: milk.id, qty: 2, is_pack: true, barcode_scanned: '6130012' }, // 2 * 1500 = 3000 DA, deducts 24 units
       { product_id: milk.id, qty: 1, is_pack: false, barcode_scanned: '6130001' }, // 130 DA, deducts 1 unit
@@ -143,69 +144,73 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
       { product_id: bread.id, qty: 2, is_pack: false }, // 2 * 15 = 30 DA, deducts 2 units
     ],
     amount_received_cents: 400000, // 4000 DA
-  }) as unknown as { total_cents: number; change_cents: number };
+  })) as unknown as { total_cents: number; change_cents: number };
 
   assert.equal(sale.total_cents, 361000); // 3610.00 DA
   assert.equal(sale.change_cents, 39000); // 390.00 DA
 
-  const milkAfterSale = ctx.db.prepare('SELECT stock_qty FROM products WHERE id = ?').get(milk.id) as {
-    stock_qty: number;
-  };
+  const milkAfterSale = (await ctx.db.get<{ stock_qty: number }>(
+    'SELECT stock_qty FROM products WHERE id = ?',
+    milk.id
+  ))!;
   assert.equal(milkAfterSale.stock_qty, 5); // 30 - 24 - 1 = 5
 
   // Scenario 7: Prevent sales exceeding available stock
-  assert.throws(() => {
-    svc.createSale(ctx.db, cashier, {
+  await assert.rejects(async () => {
+    await svc.createSale(ctx.db, cashier, {
       items: [{ product_id: milk.id, qty: 1, is_pack: true }], // needs 12, only 5 left
       amount_received_cents: 200000,
     });
   }, /Insufficient stock/);
 
   // Scenario 8 & 9: Register Purchase & Partial Supplier Payment
-  const supplier = svc.createSupplier(ctx.db, admin, {
+  const supplier = (await svc.createSupplier(ctx.db, admin, {
     name: 'Grossiste Centre',
     opening_balance_cents: 0,
-  }) as { id: number };
+  })) as { id: number };
 
-  const purchase = svc.createPurchaseInvoice(ctx.db, admin, {
+  const purchase = (await svc.createPurchaseInvoice(ctx.db, admin, {
     supplier_id: supplier.id,
     supplier_ref: 'BL-2026-001',
     paid_cents: 50000, // Paid 500 DA out of 1000 DA
     pay_from_cash_register: true,
     items: [{ product_id: milk.id, qty: 10, unit_cost_cents: 10000 }],
-  }) as unknown as { total_cents: number; remaining_cents: number; status: string };
+  })) as unknown as { total_cents: number; remaining_cents: number; status: string };
 
   assert.equal(purchase.total_cents, 100000);
   assert.equal(purchase.remaining_cents, 50000);
   assert.equal(purchase.status, 'partial');
 
-  const supAfterPur = ctx.db.prepare('SELECT current_balance_cents FROM suppliers WHERE id = ?').get(supplier.id) as {
-    current_balance_cents: number;
-  };
+  const supAfterPur = (await ctx.db.get<{ current_balance_cents: number }>(
+    'SELECT current_balance_cents FROM suppliers WHERE id = ?',
+    supplier.id
+  ))!;
   assert.equal(supAfterPur.current_balance_cents, 50000);
 
   // Scenario 10 & 11: Sellable Return + Damaged Return
-  const ret = svc.createReturn(ctx.db, cashier, {
+  const ret = (await svc.createReturn(ctx.db, cashier, {
     items: [
       { product_id: milk.id, qty: 1, condition: 'sellable' }, // +130 DA refund, +1 sellable stock
       { product_id: bread.id, qty: 2, condition: 'damaged' }, // +30 DA refund, +2 damaged_qty, 0 sellable stock change
     ],
-  }) as unknown as { total_cents: number };
+  })) as unknown as { total_cents: number };
   assert.equal(ret.total_cents, 16000); // 160 DA
 
-  const milkAfterRet = ctx.db.prepare('SELECT stock_qty FROM products WHERE id = ?').get(milk.id) as {
-    stock_qty: number;
-  };
+  const milkAfterRet = (await ctx.db.get<{ stock_qty: number }>(
+    'SELECT stock_qty FROM products WHERE id = ?',
+    milk.id
+  ))!;
   assert.equal(milkAfterRet.stock_qty, 16); // 5 + 10 (purchase) + 1 (sellable return) = 16
 
-  const breadAfterRet = ctx.db
-    .prepare('SELECT stock_qty, damaged_qty FROM products WHERE id = ?')
-    .get(bread.id) as { stock_qty: number; damaged_qty: number };
+  const breadAfterRet = (await ctx.db.get<{ stock_qty: number; damaged_qty: number }>(
+    'SELECT stock_qty, damaged_qty FROM products WHERE id = ?',
+    bread.id
+  ))!;
   assert.equal(breadAfterRet.stock_qty, 18); // 20 - 2 sale, NOT increased by damaged return
   assert.equal(breadAfterRet.damaged_qty, 2);
 
   // Scenario 12: Register General Expense (300 DA)
-  svc.createExpense(ctx.db, admin, {
+  await svc.createExpense(ctx.db, admin, {
     category: 'electricity',
     amount_cents: 30000,
     description: 'Sonelgaz',
@@ -214,18 +219,18 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
 
   // Scenario 14 & 15: Verify Exact Cash Formula & Close Cash Session with discrepancy
   // Opening (10000) + Float (2000) + Sales (3610) - Returns (160) - Expenses (300) - SupplierPayments (500) = 14650 DA = 1465000 cents
-  const active = svc.getActiveCashSession(ctx.db);
+  const active = await svc.getActiveCashSession(ctx.db);
   assert.ok(active);
   assert.equal(active.expected_cash_cents, 1465000);
 
-  const closed = svc.closeCashSession(ctx.db, cashier, active.id, {
+  const closed = await svc.closeCashSession(ctx.db, cashier, active.id, {
     actual_cash_cents: 1460000, // 50 DA shortage
   });
   assert.equal(closed.status, 'closed');
   assert.equal(closed.difference_cents, -5000);
 
   // Scenario 16 & 17: Verify Dashboard Profit, Paid Purchases, Expenses & Reports Consistency
-  const dash = svc.getDashboardMetrics(ctx.db);
+  const dash = await svc.getDashboardMetrics(ctx.db);
   assert.equal(dash.kpis.total_sales_cents, 361000);
   assert.equal(dash.kpis.total_returns_cents, 16000);
   assert.equal(dash.kpis.net_sales_cents, 345000);
@@ -237,25 +242,26 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   // Gross Profit: 3450 - 2720 = 730 DA = 73000 cents
   assert.equal(dash.kpis.gross_profit_cents, 73000);
 
-  const rep = svc.getReports(ctx.db, {});
+  const rep = await svc.getReports(ctx.db, {});
   assert.equal(rep.summary.paid_purchase_cost_cents, 50000);
   assert.equal(rep.expensesReport.length, 1);
   assert.equal(rep.expensesByCategory.length, 1);
 
   // Paying remaining 500 DA debt directly to supplier adds to paid_purchase_cost_cents
-  svc.recordSupplierPayment(ctx.db, admin, {
+  await svc.recordSupplierPayment(ctx.db, admin, {
     supplier_id: supplier.id,
     amount_cents: 50000,
     pay_from_cash_register: false,
     notes: 'Règlement solde fournisseur',
   });
-  const supAfterDebtPay = ctx.db
-    .prepare('SELECT current_balance_cents FROM suppliers WHERE id = ?')
-    .get(supplier.id) as { current_balance_cents: number };
+  const supAfterDebtPay = (await ctx.db.get<{ current_balance_cents: number }>(
+    'SELECT current_balance_cents FROM suppliers WHERE id = ?',
+    supplier.id
+  ))!;
   assert.equal(supAfterDebtPay.current_balance_cents, 0);
 
   // Paying an additional 250 DA via Expenses -> supplier_payment also adds to paid_purchase_cost_cents (not expenses)
-  svc.createExpense(ctx.db, admin, {
+  await svc.createExpense(ctx.db, admin, {
     category: 'supplier_payment',
     supplier_id: supplier.id,
     amount_cents: 25000,
@@ -263,29 +269,34 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
     deduct_from_cash_register: false,
   });
 
-  const dashAfterSupPay = svc.getDashboardMetrics(ctx.db);
+  const dashAfterSupPay = await svc.getDashboardMetrics(ctx.db);
   assert.equal(dashAfterSupPay.kpis.paid_purchase_cost_cents, 125000); // 500 + 500 + 250 = 1250 DA
   assert.equal(dashAfterSupPay.kpis.total_expenses_cents, 30000); // unchanged at 300 DA
-  const repAfterSupPay = svc.getReports(ctx.db, {});
+  const repAfterSupPay = await svc.getReports(ctx.db, {});
   assert.equal(repAfterSupPay.summary.paid_purchase_cost_cents, 125000);
   assert.equal(repAfterSupPay.supplierPaymentsReport.length, 3);
 
   // Scenario 18: Database Backup & Restore Verification
-  const backup = svc.createDatabaseBackup(ctx.db, backupDir, admin, 'test') as { filename: string; file_path: string };
+  const backup = (await svc.createDatabaseBackup(ctx.db, backupDir, admin, 'test')) as {
+    filename: string;
+    file_path: string;
+  };
   assert.ok(fs.existsSync(backup.file_path));
 
   // Add a product after backup, then restore and confirm DB reverts cleanly
-  svc.createProduct(ctx.db, admin, {
+  await svc.createProduct(ctx.db, admin, {
     name_fr: 'Temp Product',
     name_ar: 'مؤقت',
     purchase_price_cents: 1000,
     unit_selling_price_cents: 2000,
   });
-  assert.equal(svc.listProducts(ctx.db).length, 4);
+  assert.equal((await svc.listProducts(ctx.db)).length, 4);
 
-  svc.restoreDatabaseFromBackup(ctx, backupDir, backup.filename, admin);
-  assert.equal(verifyDatabaseIntegrity(ctx.db), true);
-  assert.equal(svc.listProducts(ctx.db).length, 3);
+  await svc.restoreDatabaseFromBackup(ctx, backupDir, backup.filename, admin);
+  const rawAfterRestore = ctx.db.getRawSqliteDb();
+  assert.ok(rawAfterRestore);
+  assert.equal(verifyDatabaseIntegrity(rawAfterRestore), true);
+  assert.equal((await svc.listProducts(ctx.db)).length, 3);
 });
 
 test('OmniPOS CSV product import handles BOM, multiline quotes, duplicates, RBAC, and full real catalog CSV', async (t) => {
@@ -293,22 +304,22 @@ test('OmniPOS CSV product import handles BOM, multiline quotes, duplicates, RBAC
   const dbPath = path.join(tmpDir, 'csv-test.db');
   const db = createDatabase(dbPath);
 
-  t.after(() => {
+  t.after(async () => {
     try {
-      db.close();
+      await db.close();
     } catch {
       // ignore
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const admin = svc.bootstrapAdmin(db, {
+  const admin = await svc.bootstrapAdmin(db, {
     username: 'admin',
     full_name: 'Admin CSV',
     password: 'StrongPassword123',
     seed_catalog: false,
   });
-  const cashier = svc.createUser(db, admin, {
+  const cashier = await svc.createUser(db, admin, {
     username: 'cashier1',
     full_name: 'Cashier',
     password: 'CashierPass123',
@@ -324,8 +335,8 @@ test('OmniPOS CSV product import handles BOM, multiline quotes, duplicates, RBAC
     '00005,DANETTE DUPLICATE BARCODE,6130646000745,,32,38,Produits Laitiers,,,0,4,4\r\n';
 
   // RBAC: user without products.edit_price cannot request updatePricesExisting: true
-  assert.throws(() => {
-    svc.importProductsFromCsv(
+  await assert.rejects(async () => {
+    await svc.importProductsFromCsv(
       db,
       cashier,
       { csvText: sampleCsv, duplicateStrategy: 'update', updatePricesExisting: true },
@@ -333,7 +344,7 @@ test('OmniPOS CSV product import handles BOM, multiline quotes, duplicates, RBAC
     );
   }, /permission/i);
 
-  const res = svc.importProductsFromCsv(
+  const res = await svc.importProductsFromCsv(
     db,
     admin,
     {
@@ -353,25 +364,25 @@ test('OmniPOS CSV product import handles BOM, multiline quotes, duplicates, RBAC
   assert.equal(res.categoriesCreated, 3); // Produits Laitiers, Fruits, Sauces
   assert.equal(res.totalErrors, 0);
 
-  const danette = svc.findProductByBarcode(db, '6130646000745')?.product;
+  const danette = (await svc.findProductByBarcode(db, '6130646000745'))?.product;
   assert.ok(danette);
   assert.equal(danette.name_fr, 'DANETTE DUPLICATE BARCODE');
   assert.equal(danette.purchase_price_cents, 3200);
   assert.equal(danette.unit_selling_price_cents, 3800);
   assert.equal(danette.stock_qty, 4);
 
-  const apples = svc.findProductByBarcode(db, '2500019')?.product;
+  const apples = (await svc.findProductByBarcode(db, '2500019'))?.product;
   assert.ok(apples);
   assert.equal(apples.allow_decimal, 1);
   assert.equal(apples.stock_qty, 2.75);
 
-  const ketchup = svc.findProductByBarcode(db, '613000999')?.product;
+  const ketchup = (await svc.findProductByBarcode(db, '613000999'))?.product;
   assert.ok(ketchup);
   assert.equal(ketchup.name_fr, 'KETCHUP "LESIEUR"');
   assert.equal(ketchup.stock_qty, 0); // clamped from -5
 
   // Skip strategy preserves existing values on matching barcodes
-  const skipRes = svc.importProductsFromCsv(
+  const skipRes = await svc.importProductsFromCsv(
     db,
     admin,
     {
@@ -384,7 +395,7 @@ test('OmniPOS CSV product import handles BOM, multiline quotes, duplicates, RBAC
   );
   assert.equal(skipRes.skipped, 1);
   assert.equal(skipRes.updated, 0);
-  assert.equal(svc.findProductByBarcode(db, '6130646000745')?.product.unit_selling_price_cents, 3800);
+  assert.equal((await svc.findProductByBarcode(db, '6130646000745'))?.product.unit_selling_price_cents, 3800);
 
   // Validate full 16,330-line real attached CSV file imports cleanly
   const realCsvPath = path.resolve(
@@ -395,14 +406,14 @@ test('OmniPOS CSV product import handles BOM, multiline quotes, duplicates, RBAC
     const realCsvDbPath = path.join(tmpDir, 'real-csv.db');
     const realDb = createDatabase(realCsvDbPath);
     try {
-      const realAdmin = svc.bootstrapAdmin(realDb, {
+      const realAdmin = await svc.bootstrapAdmin(realDb, {
         username: 'admin',
         full_name: 'Admin Real CSV',
         password: 'StrongPassword123',
         seed_catalog: false,
       });
       const csvText = fs.readFileSync(realCsvPath, 'utf8');
-      const realRes = svc.importProductsFromCsv(
+      const realRes = await svc.importProductsFromCsv(
         realDb,
         realAdmin,
         {
@@ -419,23 +430,23 @@ test('OmniPOS CSV product import handles BOM, multiline quotes, duplicates, RBAC
       assert.ok(realRes.created > 15000);
       assert.equal(realRes.totalErrors, 0);
 
-      const firstItem = svc.findProductByBarcode(realDb, '6130646000745')?.product;
+      const firstItem = (await svc.findProductByBarcode(realDb, '6130646000745'))?.product;
       assert.ok(firstItem);
       assert.equal(firstItem.name_fr, 'DANETTE DANONE CHOCOLAT');
       assert.equal(firstItem.purchase_price_cents, 3150);
       assert.equal(firstItem.unit_selling_price_cents, 3500);
       assert.equal(firstItem.stock_qty, 1);
 
-      const olives = svc.findProductByBarcode(realDb, '2500019')?.product;
+      const olives = (await svc.findProductByBarcode(realDb, '2500019'))?.product;
       assert.ok(olives);
       assert.equal(olives.name_ar, 'زيتون أسود');
     } finally {
-      realDb.close();
+      await realDb.close();
     }
   }
 });
 
-test('OmniPOS POS cart keeps quantity in units and applies tiered pack pricing automatically', (t) => {
+test('OmniPOS POS cart keeps quantity in units and applies tiered pack pricing automatically', async (t) => {
   const product = {
     id: 42,
     name_fr: 'Eau 1.5L',
@@ -481,22 +492,22 @@ test('OmniPOS POS cart keeps quantity in units and applies tiered pack pricing a
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-tiered-test-'));
   const dbPath = path.join(tmpDir, 'tiered.db');
   const db = createDatabase(dbPath);
-  t.after(() => {
+  t.after(async () => {
     try {
-      db.close();
+      await db.close();
     } catch {
       // ignore
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const admin = svc.bootstrapAdmin(db, {
+  const admin = await svc.bootstrapAdmin(db, {
     username: 'admin',
     full_name: 'Admin Tiered',
     password: 'StrongPassword123',
     seed_catalog: false,
   });
-  const created = svc.createProduct(db, admin, {
+  const created = await svc.createProduct(db, admin, {
     name_fr: 'Boisson 6x',
     name_ar: 'مشروب 6 وحدات',
     unit_barcode: '6130991',
@@ -508,13 +519,13 @@ test('OmniPOS POS cart keeps quantity in units and applies tiered pack pricing a
     units_per_pack: 6,
     initial_stock_qty: 30,
   });
-  svc.openCashSession(db, admin, { opening_cash_cents: 0 });
+  await svc.openCashSession(db, admin, { opening_cash_cents: 0 });
 
   // Sell 13 units -> 2 packs (2*250) + 1 unit (50) = 550 DA, stock becomes 30 - 13 = 17
-  const sale = svc.createSale(db, admin, {
+  const sale = (await svc.createSale(db, admin, {
     items: [{ product_id: created.id, qty: 13, is_pack: false }],
     amount_received_cents: 60000,
-  }) as unknown as {
+  })) as unknown as {
     total_cents: number;
     change_cents: number;
     items: Array<{ qty: number; base_units_deducted: number; line_total_cents: number }>;
@@ -526,9 +537,7 @@ test('OmniPOS POS cart keeps quantity in units and applies tiered pack pricing a
   assert.equal(sale.items[0].base_units_deducted, 13);
   assert.equal(sale.items[0].line_total_cents, 55000);
 
-  const after = db.prepare('SELECT stock_qty FROM products WHERE id = ?').get(created.id) as {
-    stock_qty: number;
-  };
+  const after = (await db.get<{ stock_qty: number }>('SELECT stock_qty FROM products WHERE id = ?', created.id))!;
   assert.equal(after.stock_qty, 17);
 });
 
@@ -597,7 +606,7 @@ test('OmniPOS Redis Cache accelerates queries and automatically updates/invalida
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await cache.close();
     try {
-      ctx.db.close();
+      await ctx.db.close();
     } catch {
       // ignore
     }
@@ -1041,28 +1050,28 @@ test('OmniPOS Interactive Guided Tour enforces RBAC, bilingual Arabic/French par
   assert.equal(prog.lastStepByTour.welcome, undefined);
 });
 
-test('OmniPOS supports default favorites flag on products', (t) => {
+test('OmniPOS supports default favorites flag on products', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-fav-'));
   const dbPath = path.join(tmpDir, 'fav.db');
   const db = createDatabase(dbPath);
 
-  t.after(() => {
+  t.after(async () => {
     try {
-      db.close();
+      await db.close();
     } catch {
       // ignore
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const admin = svc.bootstrapAdmin(db, {
+  const admin = await svc.bootstrapAdmin(db, {
     username: 'admin',
     full_name: 'Admin',
     password: 'StrongPassword123',
     seed_catalog: false,
   });
 
-  const regularProd = svc.createProduct(db, admin, {
+  const regularProd = await svc.createProduct(db, admin, {
     name_fr: 'Eau 1.5L',
     name_ar: 'ماء 1.5 لتر',
     purchase_price_cents: 2500,
@@ -1070,7 +1079,7 @@ test('OmniPOS supports default favorites flag on products', (t) => {
   });
   assert.equal(regularProd.is_favorite, 0);
 
-  const favProd = svc.createProduct(db, admin, {
+  const favProd = await svc.createProduct(db, admin, {
     name_fr: 'Café Moulu',
     name_ar: 'قهوة مطحونة',
     purchase_price_cents: 45000,
@@ -1079,7 +1088,7 @@ test('OmniPOS supports default favorites flag on products', (t) => {
   });
   assert.equal(favProd.is_favorite, 1);
 
-  const updatedRegular = svc.updateProduct(
+  const updatedRegular = await svc.updateProduct(
     db,
     admin,
     regularProd.id,
@@ -1088,7 +1097,7 @@ test('OmniPOS supports default favorites flag on products', (t) => {
   );
   assert.equal(updatedRegular.is_favorite, 1);
 
-  const removedFav = svc.updateProduct(
+  const removedFav = await svc.updateProduct(
     db,
     admin,
     favProd.id,
@@ -1103,28 +1112,28 @@ test('OmniPOS supports default favorites flag on products', (t) => {
   assert.ok(translations.fr.prod.addToFavorites.length > 0);
 });
 
-test('OmniPOS supports multiple additional barcodes per product', (t) => {
+test('OmniPOS supports multiple additional barcodes per product', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-extra-barcodes-'));
   const dbPath = path.join(tmpDir, 'barcodes.db');
   const db = createDatabase(dbPath);
 
-  t.after(() => {
+  t.after(async () => {
     try {
-      db.close();
+      await db.close();
     } catch {
       // ignore
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const admin = svc.bootstrapAdmin(db, {
+  const admin = await svc.bootstrapAdmin(db, {
     username: 'admin',
     full_name: 'Admin',
     password: 'StrongPassword123',
     seed_catalog: false,
   });
 
-  const item = svc.createProduct(db, admin, {
+  const item = await svc.createProduct(db, admin, {
     name_fr: 'Huile 1L',
     name_ar: 'زيت 1 لتر',
     unit_barcode: '6131001',
@@ -1135,13 +1144,13 @@ test('OmniPOS supports multiple additional barcodes per product', (t) => {
 
   assert.deepEqual(item.extra_barcodes, ['6131002', '6131003']);
 
-  assert.equal(svc.findProductByBarcode(db, '6131001')?.product.id, item.id);
-  assert.equal(svc.findProductByBarcode(db, '6131002')?.product.id, item.id);
-  assert.equal(svc.findProductByBarcode(db, '6131003')?.matchedAs, 'unit');
+  assert.equal((await svc.findProductByBarcode(db, '6131001'))?.product.id, item.id);
+  assert.equal((await svc.findProductByBarcode(db, '6131002'))?.product.id, item.id);
+  assert.equal((await svc.findProductByBarcode(db, '6131003'))?.matchedAs, 'unit');
 
   // Cannot assign an extra barcode already used by another product
-  assert.throws(() => {
-    svc.createProduct(db, admin, {
+  await assert.rejects(async () => {
+    await svc.createProduct(db, admin, {
       name_fr: 'Autre Produit',
       name_ar: 'منتج آخر',
       unit_barcode: '6131002',
@@ -1150,8 +1159,8 @@ test('OmniPOS supports multiple additional barcodes per product', (t) => {
     });
   }, /already assigned/);
 
-  assert.throws(() => {
-    svc.createProduct(db, admin, {
+  await assert.rejects(async () => {
+    await svc.createProduct(db, admin, {
       name_fr: 'Autre Produit 2',
       name_ar: 'منتج آخر 2',
       unit_barcode: '6139999',
@@ -1162,7 +1171,7 @@ test('OmniPOS supports multiple additional barcodes per product', (t) => {
   }, /already assigned/);
 
   // Updating extra barcodes removes old ones and adds new ones
-  const updated = svc.updateProduct(
+  const updated = await svc.updateProduct(
     db,
     admin,
     item.id,
@@ -1170,8 +1179,8 @@ test('OmniPOS supports multiple additional barcodes per product', (t) => {
     true
   );
   assert.deepEqual(updated.extra_barcodes, ['6131004']);
-  assert.equal(svc.findProductByBarcode(db, '6131002'), null);
-  assert.equal(svc.findProductByBarcode(db, '6131004')?.product.id, item.id);
+  assert.equal(await svc.findProductByBarcode(db, '6131002'), null);
+  assert.equal((await svc.findProductByBarcode(db, '6131004'))?.product.id, item.id);
 
   assert.ok(translations.ar.prod.additionalBarcodes.length > 0);
   assert.ok(translations.fr.prod.additionalBarcodes.length > 0);
@@ -1265,14 +1274,14 @@ test('OmniPOS deleteProduct deletes unused products cleanly and protects invoice
   t.after(async () => {
     await cache.close();
     try {
-      db.close();
+      await db.close();
     } catch {
       // ignore
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const admin = svc.bootstrapAdmin(db, {
+  const admin = await svc.bootstrapAdmin(db, {
     username: 'admin',
     full_name: 'Admin Delete',
     password: 'StrongPassword123',
@@ -1280,7 +1289,7 @@ test('OmniPOS deleteProduct deletes unused products cleanly and protects invoice
   });
 
   // 1. Product with initial stock (creates stock_movements) and extra barcodes -> should delete cleanly
-  const unusedProd = svc.createProduct(db, admin, {
+  const unusedProd = await svc.createProduct(db, admin, {
     name_fr: 'Produit Supprimable',
     name_ar: 'منتج قابل للحذف',
     unit_barcode: '613777001',
@@ -1294,24 +1303,24 @@ test('OmniPOS deleteProduct deletes unused products cleanly and protects invoice
   await cache.getProducts(false, () => svc.listProducts(db, true));
   await cache.getProductByBarcode('613777001', () => svc.findProductByBarcode(db, '613777001'));
 
-  const deletedRes = svc.deleteProduct(db, admin, unusedProd.id);
+  const deletedRes = await svc.deleteProduct(db, admin, unusedProd.id);
   assert.deepEqual(deletedRes, { deleted: true, id: unusedProd.id });
   await cache.onProductDeleted();
 
-  assert.equal(svc.getProductById(db, unusedProd.id), undefined);
-  assert.equal(svc.findProductByBarcode(db, '613777001'), null);
-  assert.equal(svc.findProductByBarcode(db, '613777002'), null);
+  assert.equal(await svc.getProductById(db, unusedProd.id), undefined);
+  assert.equal(await svc.findProductByBarcode(db, '613777001'), null);
+  assert.equal(await svc.findProductByBarcode(db, '613777002'), null);
   const cachedList = await cache.getProducts(false, () => svc.listProducts(db, true));
   assert.equal(cachedList.some((p) => p.id === unusedProd.id), false);
 
   // Deleting again returns 404
-  assert.throws(
+  await assert.rejects(
     () => svc.deleteProduct(db, admin, unusedProd.id),
     (err: unknown) => err instanceof svc.AppError && err.status === 404
   );
 
   // 2. Product referenced by a sale can be deleted cleanly while preserving historical invoice snapshots & reports
-  const soldProd = svc.createProduct(db, admin, {
+  const soldProd = await svc.createProduct(db, admin, {
     name_fr: 'Produit Vendu',
     name_ar: 'منتج مباع',
     unit_barcode: '613888001',
@@ -1319,18 +1328,18 @@ test('OmniPOS deleteProduct deletes unused products cleanly and protects invoice
     unit_selling_price_cents: 3000,
     initial_stock_qty: 10,
   });
-  svc.openCashSession(db, admin, { opening_cash_cents: 10000 });
-  const sale = svc.createSale(db, admin, {
+  await svc.openCashSession(db, admin, { opening_cash_cents: 10000 });
+  const sale = (await svc.createSale(db, admin, {
     items: [{ product_id: soldProd.id, is_pack: false, qty: 1 }],
     amount_received_cents: 3000,
-  }) as unknown as { id: number };
+  })) as unknown as { id: number };
 
-  const soldDeleteRes = svc.deleteProduct(db, admin, soldProd.id);
+  const soldDeleteRes = await svc.deleteProduct(db, admin, soldProd.id);
   assert.deepEqual(soldDeleteRes, { deleted: true, id: soldProd.id });
-  assert.equal(svc.getProductById(db, soldProd.id), undefined);
-  assert.equal(svc.findProductByBarcode(db, '613888001'), null);
+  assert.equal(await svc.getProductById(db, soldProd.id), undefined);
+  assert.equal(await svc.findProductByBarcode(db, '613888001'), null);
 
-  const preservedSale = svc.getSaleById(db, Number(sale.id)) as unknown as {
+  const preservedSale = (await svc.getSaleById(db, Number(sale.id))) as unknown as {
     total_cents: number;
     items: Array<{ product_id: number | null; product_name_snapshot: string; line_total_cents: number }>;
   };
@@ -1340,7 +1349,7 @@ test('OmniPOS deleteProduct deletes unused products cleanly and protects invoice
   assert.equal(preservedSale.items[0].product_name_snapshot, 'Produit Vendu');
   assert.equal(preservedSale.items[0].line_total_cents, 3000);
 
-  const reportAfterDelete = svc.getReports(db, {});
+  const reportAfterDelete = await svc.getReports(db, {});
   assert.equal(
     reportAfterDelete.salesByProduct.some(
       (r) => r.name_fr === 'Produit Vendu' && Number(r.revenue_cents) === 3000
@@ -1452,21 +1461,21 @@ test('OmniPOS listInventoryStock and listStockMovementsPage paginate, summarize,
   t.after(async () => {
     await cache.close();
     try {
-      db.close();
+      await db.close();
     } catch {
       // ignore
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const admin = svc.bootstrapAdmin(db, {
+  const admin = await svc.bootstrapAdmin(db, {
     username: 'admin',
     full_name: 'Admin Inv',
     password: 'StrongPassword123',
     seed_catalog: false,
   });
 
-  const p1 = svc.createProduct(db, admin, {
+  const p1 = await svc.createProduct(db, admin, {
     name_fr: 'Cafe Arabica',
     name_ar: 'قهوة عربية',
     unit_barcode: '613111001',
@@ -1476,7 +1485,7 @@ test('OmniPOS listInventoryStock and listStockMovementsPage paginate, summarize,
     min_stock_qty: 5,
     initial_stock_qty: 10,
   });
-  svc.createProduct(db, admin, {
+  await svc.createProduct(db, admin, {
     name_fr: 'The Vert',
     name_ar: 'شاي أخضر',
     unit_barcode: '613222001',
@@ -1485,7 +1494,7 @@ test('OmniPOS listInventoryStock and listStockMovementsPage paginate, summarize,
     min_stock_qty: 10,
     initial_stock_qty: 3, // low stock
   });
-  svc.createProduct(db, admin, {
+  await svc.createProduct(db, admin, {
     name_fr: 'Sucre Roux',
     name_ar: 'سكر بني',
     unit_barcode: '613333001',
@@ -1507,22 +1516,22 @@ test('OmniPOS listInventoryStock and listStockMovementsPage paginate, summarize,
   assert.equal(page1.summary.total_retail_valuation_cents, 174000);
   assert.equal(page1.summary.low_stock_count, 2);
 
-  const alertsPage = svc.listInventoryStock(db, { alertsOnly: true, page: 1, pageSize: 50 });
+  const alertsPage = await svc.listInventoryStock(db, { alertsOnly: true, page: 1, pageSize: 50 });
   assert.equal(alertsPage.total, 2);
 
   // Search by extra barcode finds p1
-  const barcodeMatch = svc.listInventoryStock(db, { search: '613111099', page: 1, pageSize: 50 });
+  const barcodeMatch = await svc.listInventoryStock(db, { search: '613111099', page: 1, pageSize: 50 });
   assert.equal(barcodeMatch.total, 1);
   assert.equal(barcodeMatch.items[0].id, p1.id);
 
   // Paginated stock movements
-  svc.adjustStock(db, admin, { product_id: p1.id, movement_type: 'addition', quantity: 5, notes: 'Restock' });
-  const movesPage1 = svc.listStockMovementsPage(db, { page: 1, pageSize: 2 });
+  await svc.adjustStock(db, admin, { product_id: p1.id, movement_type: 'addition', quantity: 5, notes: 'Restock' });
+  const movesPage1 = await svc.listStockMovementsPage(db, { page: 1, pageSize: 2 });
   assert.equal(movesPage1.total, 3); // 2 initial movements (>0 qty) + 1 adjustment
   assert.equal(movesPage1.totalPages, 2);
   assert.equal(movesPage1.items.length, 2);
 
-  const movesSearch = svc.listStockMovementsPage(db, { search: 'Restock', page: 1, pageSize: 50 });
+  const movesSearch = await svc.listStockMovementsPage(db, { search: 'Restock', page: 1, pageSize: 50 });
   assert.equal(movesSearch.total, 1);
 });
 
@@ -1732,30 +1741,30 @@ test('OmniPOS admin-only data management: reset negative stock, reset all stock,
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-datamanagement-'));
   const dbPath = path.join(tmpDir, 'dm.db');
   const db = createDatabase(dbPath);
-  t.after(() => {
+  t.after(async () => {
     try {
-      db.close();
+      await db.close();
     } catch {
       // ignore
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const admin = svc.bootstrapAdmin(db, {
+  const admin = await svc.bootstrapAdmin(db, {
     username: 'admin',
     full_name: 'Admin DM',
     password: 'StrongPassword123',
     seed_catalog: false,
   });
-  const manager = svc.createUser(db, admin, {
+  const manager = await svc.createUser(db, admin, {
     username: 'mgr1',
     full_name: 'Manager One',
     password: 'ManagerPass123',
     role: 'manager',
   });
-  svc.updateSettings(db, admin, { allow_negative_stock: 'true' });
+  await svc.updateSettings(db, admin, { allow_negative_stock: 'true' });
 
-  const pPos = svc.createProduct(db, admin, {
+  const pPos = await svc.createProduct(db, admin, {
     name_fr: 'Produit Positif',
     name_ar: 'منتج موجب',
     unit_barcode: '6139001',
@@ -1765,7 +1774,7 @@ test('OmniPOS admin-only data management: reset negative stock, reset all stock,
     min_stock_qty: 2,
     initial_stock_qty: 10,
   });
-  const pNeg = svc.createProduct(db, admin, {
+  const pNeg = await svc.createProduct(db, admin, {
     name_fr: 'Produit Negatif',
     name_ar: 'منتج سالب',
     unit_barcode: '6139002',
@@ -1774,7 +1783,7 @@ test('OmniPOS admin-only data management: reset negative stock, reset all stock,
     min_stock_qty: 2,
     initial_stock_qty: 1,
   });
-  const pZero = svc.createProduct(db, admin, {
+  const pZero = await svc.createProduct(db, admin, {
     name_fr: 'Produit Zero',
     name_ar: 'منتج صفر',
     unit_barcode: '6139003',
@@ -1785,56 +1794,56 @@ test('OmniPOS admin-only data management: reset negative stock, reset all stock,
   });
 
   // Open cash session and record real sale (which drives pNeg negative), return, and purchase
-  svc.openCashSession(db, admin, { opening_cash_cents: 50000 });
-  const sale = svc.createSale(db, admin, {
+  await svc.openCashSession(db, admin, { opening_cash_cents: 50000 });
+  const sale = (await svc.createSale(db, admin, {
     items: [
       { product_id: pPos.id, qty: 2, is_pack: false },
       { product_id: pNeg.id, qty: 5, is_pack: false }, // 1 - 5 = -4
     ],
     amount_received_cents: 100000,
-  }) as unknown as { id: number; invoice_number: string };
+  })) as unknown as { id: number; invoice_number: string };
 
-  const sup = svc.createSupplier(db, admin, { name: 'Fournisseur Test' }) as { id: number };
-  const purchase = svc.createPurchaseInvoice(db, admin, {
+  const sup = (await svc.createSupplier(db, admin, { name: 'Fournisseur Test' })) as { id: number };
+  const purchase = (await svc.createPurchaseInvoice(db, admin, {
     supplier_id: sup.id,
     items: [{ product_id: pPos.id, qty: 2, unit_cost_cents: 10000 }],
     paid_cents: 20000,
-  }) as unknown as { id: number };
-  const ret = svc.createReturn(db, admin, {
+  })) as unknown as { id: number };
+  const ret = (await svc.createReturn(db, admin, {
     items: [{ product_id: pPos.id, qty: 1, condition: 'sellable' }],
-  }) as unknown as { id: number };
+  })) as unknown as { id: number };
 
-  assert.equal(svc.getProductById(db, pNeg.id)?.stock_qty, -4);
-  assert.equal(svc.getProductById(db, pPos.id)?.stock_qty, 11); // 10 - 2 + 2 + 1
+  assert.equal((await svc.getProductById(db, pNeg.id))?.stock_qty, -4);
+  assert.equal((await svc.getProductById(db, pPos.id))?.stock_qty, 11); // 10 - 2 + 2 + 1
 
   // Non-admin must be rejected on all 3 data management operations
-  assert.throws(() => svc.resetNegativeStockToZero(db, manager), /Administrator access required/);
-  assert.throws(() => svc.resetAllStockToZero(db, manager), /Administrator access required/);
-  assert.throws(() => svc.deleteAllProducts(db, manager), /Administrator access required/);
+  await assert.rejects(() => svc.resetNegativeStockToZero(db, manager), /Administrator access required/);
+  await assert.rejects(() => svc.resetAllStockToZero(db, manager), /Administrator access required/);
+  await assert.rejects(() => svc.deleteAllProducts(db, manager), /Administrator access required/);
 
   // 1) Reset ONLY negative stock -> 0
-  const negRes = svc.resetNegativeStockToZero(db, admin);
+  const negRes = await svc.resetNegativeStockToZero(db, admin);
   assert.equal(negRes.affectedCount, 1);
-  assert.equal(svc.getProductById(db, pNeg.id)?.stock_qty, 0);
-  assert.equal(svc.getProductById(db, pPos.id)?.stock_qty, 11);
-  assert.equal(svc.getProductById(db, pZero.id)?.stock_qty, 0);
+  assert.equal((await svc.getProductById(db, pNeg.id))?.stock_qty, 0);
+  assert.equal((await svc.getProductById(db, pPos.id))?.stock_qty, 11);
+  assert.equal((await svc.getProductById(db, pZero.id))?.stock_qty, 0);
 
   // 2) Reset ALL stock -> 0
-  const allRes = svc.resetAllStockToZero(db, admin);
+  const allRes = await svc.resetAllStockToZero(db, admin);
   assert.equal(allRes.affectedCount, 1); // Only pPos was non-zero
-  assert.equal(svc.getProductById(db, pPos.id)?.stock_qty, 0);
-  assert.equal(svc.getProductById(db, pNeg.id)?.stock_qty, 0);
-  assert.equal(svc.getProductById(db, pZero.id)?.stock_qty, 0);
+  assert.equal((await svc.getProductById(db, pPos.id))?.stock_qty, 0);
+  assert.equal((await svc.getProductById(db, pNeg.id))?.stock_qty, 0);
+  assert.equal((await svc.getProductById(db, pZero.id))?.stock_qty, 0);
 
   // 3) Delete ALL products physically while preserving historical invoices
-  const delRes = svc.deleteAllProducts(db, admin);
+  const delRes = await svc.deleteAllProducts(db, admin);
   assert.equal(delRes.deletedCount, 3);
-  assert.equal(svc.listProducts(db, true).length, 0);
-  assert.equal((db.prepare('SELECT COUNT(*) as c FROM product_barcodes').get() as { c: number }).c, 0);
-  assert.equal((db.prepare('SELECT COUNT(*) as c FROM stock_movements').get() as { c: number }).c, 0);
+  assert.equal((await svc.listProducts(db, true)).length, 0);
+  assert.equal((await db.get<{ c: number }>('SELECT COUNT(*) as c FROM product_barcodes'))?.c, 0);
+  assert.equal((await db.get<{ c: number }>('SELECT COUNT(*) as c FROM stock_movements'))?.c, 0);
 
   // Previous sale, purchase, and return invoices remain completely intact with snapshot lines
-  const preservedSale = svc.getSaleById(db, sale.id) as {
+  const preservedSale = (await svc.getSaleById(db, sale.id)) as {
     id: number;
     invoice_number: string;
     items: Array<{ product_id: number | null; product_name_snapshot: string; qty: number }>;
@@ -1844,22 +1853,22 @@ test('OmniPOS admin-only data management: reset negative stock, reset all stock,
   assert.equal(preservedSale.items[0].product_id, null);
   assert.ok(preservedSale.items[0].product_name_snapshot.length > 0);
 
-  const preservedPurchase = svc.getPurchaseById(db, purchase.id) as {
+  const preservedPurchase = (await svc.getPurchaseById(db, purchase.id)) as {
     items: Array<{ product_id: number | null; product_name_snapshot: string }>;
   };
   assert.equal(preservedPurchase.items.length, 1);
   assert.equal(preservedPurchase.items[0].product_id, null);
 
-  const preservedReturn = svc.getReturnById(db, ret.id) as {
+  const preservedReturn = (await svc.getReturnById(db, ret.id)) as {
     items: Array<{ product_id: number | null; product_name_snapshot: string }>;
   };
   assert.equal(preservedReturn.items.length, 1);
   assert.equal(preservedReturn.items[0].product_id, null);
 
   // Dashboard and reports still execute cleanly with deleted products
-  const dash = svc.getDashboardMetrics(db);
+  const dash = await svc.getDashboardMetrics(db);
   assert.ok(dash.bestSelling.length >= 1);
-  const reports = svc.getReports(db, {});
+  const reports = await svc.getReports(db, {});
   assert.ok(reports.salesByProduct.length >= 1);
 
   // Legacy DB migration check: pre-existing NOT NULL FK on sale_items gets migrated cleanly
@@ -1886,11 +1895,11 @@ test('OmniPOS admin-only data management: reset negative stock, reset all stock,
 
   const migratedDb = createDatabase(legacyPath);
   const legacyAdmin = { ...admin, id: 1 };
-  const migDel = svc.deleteAllProducts(migratedDb, legacyAdmin);
+  const migDel = await svc.deleteAllProducts(migratedDb, legacyAdmin);
   assert.equal(migDel.deletedCount, 1);
-  assert.equal(svc.listSales(migratedDb).length, 1);
-  assert.equal((svc.getSaleById(migratedDb, 1) as { items: unknown[] }).items.length, 1);
-  migratedDb.close();
+  assert.equal((await svc.listSales(migratedDb)).length, 1);
+  assert.equal(((await svc.getSaleById(migratedDb, 1)) as { items: unknown[] }).items.length, 1);
+  await migratedDb.close();
 });
 
 test('OmniPOS Electron userData isolation and clean full-uninstall cleanup preserve updates and license keys unless confirmed', async (t) => {
@@ -1925,13 +1934,13 @@ test('OmniPOS Electron userData isolation and clean full-uninstall cleanup prese
 
   // Populate realistic DB, WAL, backups, Local Storage, Cache, tour progress, and a license file
   const db = createDatabase(storageCfg.dbPath);
-  svc.bootstrapAdmin(db, {
+  await svc.bootstrapAdmin(db, {
     username: 'admin',
     full_name: 'Desktop Owner',
     password: 'DesktopPassword123',
     seed_catalog: true,
   });
-  db.close();
+  await db.close();
 
   fs.mkdirSync(storageCfg.backupDir, { recursive: true });
   fs.writeFileSync(path.join(storageCfg.backupDir, 'omnipos-backup.db'), 'backup-data');
@@ -1962,10 +1971,10 @@ test('OmniPOS Electron userData isolation and clean full-uninstall cleanup prese
 
   // Reinstall starts completely clean with needsSetup === true and zero products/invoices
   const freshDb = createDatabase(storageCfg.dbPath);
-  assert.equal(svc.getSetupStatus(freshDb).needsSetup, true);
-  assert.equal(svc.listProducts(freshDb, true).length, 0);
-  assert.equal(svc.listSales(freshDb).length, 0);
-  freshDb.close();
+  assert.equal((await svc.getSetupStatus(freshDb)).needsSetup, true);
+  assert.equal((await svc.listProducts(freshDb, true)).length, 0);
+  assert.equal((await svc.listSales(freshDb)).length, 0);
+  await freshDb.close();
 
   // 4) Full uninstall WITH independent license deletion confirmation wipes everything cleanly
   const fullWipe = cleanupElectronUserData(userDataDir, { isUpdate: false, deleteLicense: true });
@@ -1998,14 +2007,14 @@ test('OmniPOS Dashboard Today/Session modes reset on close & Reports include enr
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await cache.close();
     try {
-      db.close();
+      await db.close();
     } catch {
       // ignore
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const admin = svc.bootstrapAdmin(db, {
+  const admin = await svc.bootstrapAdmin(db, {
     username: 'admin',
     full_name: 'Admin Sessions',
     password: 'StrongPassword123',
@@ -2027,7 +2036,7 @@ test('OmniPOS Dashboard Today/Session modes reset on close & Reports include enr
     return json;
   };
 
-  const prod = svc.createProduct(db, admin, {
+  const prod = await svc.createProduct(db, admin, {
     name_fr: 'Huile 1L',
     name_ar: 'زيت 1 لتر',
     unit_barcode: '613444001',
@@ -2227,14 +2236,14 @@ test('OmniPOS importDatabaseFromBuffer & POST /api/backups/import validate SQLit
 
   // 1) Create a realistic source backup containing products and settings
   const sourceDb = createDatabase(sourceDbPath);
-  const sourceAdmin = svc.bootstrapAdmin(sourceDb, {
+  const sourceAdmin = await svc.bootstrapAdmin(sourceDb, {
     username: 'admin',
     full_name: 'Old Install Admin',
     password: 'StrongPassword123',
     seed_catalog: false,
   });
-  svc.updateSettings(sourceDb, sourceAdmin, { store_name: 'Magasin Restaure' });
-  svc.createProduct(sourceDb, sourceAdmin, {
+  await svc.updateSettings(sourceDb, sourceAdmin, { store_name: 'Magasin Restaure' });
+  await svc.createProduct(sourceDb, sourceAdmin, {
     name_fr: 'Couscous 1kg',
     name_ar: 'كسكس 1 كغ',
     unit_barcode: '613999111',
@@ -2242,11 +2251,11 @@ test('OmniPOS importDatabaseFromBuffer & POST /api/backups/import validate SQLit
     unit_selling_price_cents: 15000,
     initial_stock_qty: 30,
   });
-  const sourceBackup = svc.createDatabaseBackup(sourceDb, sourceBackupDir, sourceAdmin, 'manual') as {
+  const sourceBackup = (await svc.createDatabaseBackup(sourceDb, sourceBackupDir, sourceAdmin, 'manual')) as {
     file_path: string;
   };
   const backupBytes = fs.readFileSync(sourceBackup.file_path);
-  sourceDb.close();
+  await sourceDb.close();
 
   // 2) Boot a fresh "new installation" target DB + HTTP API
   const ctx = {
@@ -2266,20 +2275,20 @@ test('OmniPOS importDatabaseFromBuffer & POST /api/backups/import validate SQLit
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await ctx.cache.close();
     try {
-      ctx.db.close();
+      await ctx.db.close();
     } catch {
       // ignore
     }
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
-  const targetAdmin = svc.bootstrapAdmin(ctx.db, {
+  const targetAdmin = await svc.bootstrapAdmin(ctx.db, {
     username: 'admin',
     full_name: 'Fresh Admin',
     password: 'FreshPassword123',
     seed_catalog: false,
   });
-  const cashier = svc.createUser(ctx.db, targetAdmin, {
+  const cashier = await svc.createUser(ctx.db, targetAdmin, {
     username: 'cashier_imp',
     full_name: 'Cashier',
     password: 'CashierPassword123',
@@ -2350,8 +2359,8 @@ test('OmniPOS importDatabaseFromBuffer & POST /api/backups/import validate SQLit
   const restoredProducts = await ctx.cache.getProducts(false, () => svc.listProducts(ctx.db, true));
   assert.equal(restoredProducts.length, 1);
   assert.equal(restoredProducts[0].name_fr, 'Couscous 1kg');
-  assert.equal(svc.getSettings(ctx.db).store_name, 'Magasin Restaure');
-  assert.ok(svc.listBackups(ctx.db).length >= 1);
+  assert.equal((await svc.getSettings(ctx.db)).store_name, 'Magasin Restaure');
+  assert.ok((await svc.listBackups(ctx.db)).length >= 1);
 
   assert.ok(translations.ar.set.importBackup.length > 0);
   assert.ok(translations.fr.set.importBackup.length > 0);
@@ -2544,20 +2553,20 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await cache.close();
     try {
-      db.close();
+      await db.close();
     } catch {
       // ignore
     }
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
-  const admin = svc.bootstrapAdmin(db, {
+  const admin = await svc.bootstrapAdmin(db, {
     username: 'admin',
     full_name: 'Admin Updates',
     password: 'StrongPassword123',
     seed_catalog: false,
   });
-  const cashier = svc.createUser(db, admin, {
+  const cashier = await svc.createUser(db, admin, {
     username: 'cashier_upd',
     full_name: 'Cashier',
     password: 'CashierPassword123',
@@ -3010,7 +3019,7 @@ test('OmniPOS floating missing-products list enforces auth, saves customer reque
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await cache.close();
     try {
-      ctx.db.close();
+      await ctx.db.close();
     } catch {
       // ignore
     }
@@ -3132,3 +3141,468 @@ test('OmniPOS floating missing-products list enforces auth, saves customer reque
   assert.ok(translations.ar.requests.purchasedBtn.length > 0);
   assert.ok(translations.fr.requests.purchasedBtn.length > 0);
 });
+
+test('OmniPOS PostgreSQL SQL translator, config persistence, and DbClient dialect helpers', async (t) => {
+  const { convertPlaceholdersToPg } = await import('../server/dbClient.ts');
+  const { readStoredDbConfig, sanitizeDbConfigForApi, writeStoredDbConfig } = await import('../server/dbConfig.ts');
+  const { OMNIPOS_TABLES_IN_ORDER, SERIAL_TABLES } = await import('../server/dbPostgres.ts');
+
+  // 1) Positional ? -> $N translation ignores string & quoted literals cleanly
+  const translated = convertPlaceholdersToPg(
+    `SELECT * FROM products WHERE name_fr = ? AND note = 'is it ok? yes' AND "col?" = ? AND status IN (?, ?)`
+  );
+  assert.equal(
+    translated,
+    `SELECT * FROM products WHERE name_fr = $1 AND note = 'is it ok? yes' AND "col?" = $2 AND status IN ($3, $4)`
+  );
+
+  // Escaped single quotes inside SQL literals do not prematurely exit quotes
+  assert.equal(
+    convertPlaceholdersToPg(`INSERT INTO logs (msg, code) VALUES ('don''t ask?', ?)`),
+    `INSERT INTO logs (msg, code) VALUES ('don''t ask?', $1)`
+  );
+
+  // 2) Stored DB config read/write/sanitize strips secrets
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-dbcfg-test-'));
+  const dbPath = path.join(tmpDir, 'omnipos.db');
+  const db = createDatabase(dbPath);
+  t.after(async () => {
+    await db.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const initialCfg = readStoredDbConfig(dbPath);
+  assert.equal(initialCfg.engine, 'sqlite');
+  assert.equal(initialCfg.postgres.host, '127.0.0.1');
+  assert.equal(initialCfg.postgres.port, 5432);
+
+  writeStoredDbConfig(dbPath, {
+    engine: 'postgres',
+    postgres: {
+      host: '192.168.1.50',
+      port: 5432,
+      database: 'omnipos_store',
+      user: 'omnipos',
+      password: 'SuperSecretLanPassword',
+      ssl: false,
+    },
+  });
+
+  const reloaded = readStoredDbConfig(dbPath);
+  assert.equal(reloaded.engine, 'postgres');
+  assert.equal(reloaded.postgres.host, '192.168.1.50');
+  assert.equal(reloaded.postgres.database, 'omnipos_store');
+
+  const sanitized = sanitizeDbConfigForApi(reloaded);
+  assert.equal(sanitized.engine, 'postgres');
+  assert.equal(sanitized.postgres.hasPassword, true);
+  assert.equal('password' in sanitized.postgres, false);
+
+  // 3) Table list for SQLite -> Postgres migration includes terminals & core tables
+  assert.ok(OMNIPOS_TABLES_IN_ORDER.includes('terminals'));
+  assert.ok(OMNIPOS_TABLES_IN_ORDER.includes('sales'));
+  assert.ok(OMNIPOS_TABLES_IN_ORDER.includes('product_requests'));
+  assert.ok(SERIAL_TABLES.includes('terminals'));
+
+  // 4) DbClient dialect expression helpers return valid SQL snippets
+  assert.equal(db.dialect, 'sqlite');
+  assert.ok(db.nowExpr().length > 0);
+  assert.ok(db.tsExpr('created_at').length > 0);
+  assert.equal(db.tsParam(), 'datetime(?)');
+  assert.ok(db.dateTruncDay('created_at').includes('created_at'));
+  assert.ok(db.dateTruncMonth('created_at').includes('created_at'));
+  assert.ok(db.roundIntExpr('total').includes('total'));
+  assert.ok(db.ilikeExpr('name_fr').includes('LOWER'));
+});
+
+test('OmniPOS offline LAN multi-terminal isolation: separate cash drawers, shared stock, active-all, and terminal disabling', async (t) => {
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createAuthToken } = await import('../server/security.ts');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-multiterm-'));
+  const dbPath = path.join(tmpDir, 'multiterm.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const cache = new PosCache();
+  const db = createDatabase(dbPath);
+
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache }));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await cache.close();
+    await db.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const admin = await svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin LAN',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  const cashier2 = await svc.createUser(db, admin, {
+    username: 'cashier2',
+    full_name: 'Cashier Two',
+    password: 'CashierPassword123',
+    role: 'cashier',
+  });
+  const adminToken = createAuthToken(admin);
+  const c2Token = createAuthToken(cashier2);
+
+  const prod = await svc.createProduct(db, admin, {
+    name_fr: 'Sucre 1kg',
+    name_ar: 'سكر 1 كغ',
+    unit_barcode: '613700001',
+    purchase_price_cents: 9000,
+    unit_selling_price_cents: 12000, // 120 DA
+    min_stock_qty: 2,
+    initial_stock_qty: 20,
+  });
+
+  const termCall = async <T = unknown>(
+    token: string,
+    terminalId: string,
+    terminalName: string,
+    method: string,
+    route: string,
+    body?: unknown
+  ): Promise<{ status: number; data: T }> => {
+    const res = await fetch(`http://127.0.0.1:${port}/api${route}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+        'X-Terminal-Id': terminalId,
+        'X-Terminal-Name': encodeURIComponent(terminalName),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = (await res.json()) as T;
+    return { status: res.status, data };
+  };
+
+  // Open concurrent drawers on POS-MAIN and POS-02
+  const open1 = await termCall<{ id: number; terminal_id: string }>(
+    adminToken,
+    'POS-MAIN',
+    'Caisse 1',
+    'POST',
+    '/cash-sessions/open',
+    { opening_cash_cents: 10000 }
+  );
+  assert.equal(open1.status, 201);
+  assert.equal(open1.data.terminal_id, 'POS-MAIN');
+
+  const open2 = await termCall<{ id: number; terminal_id: string }>(
+    c2Token,
+    'POS-02',
+    'Caisse 2',
+    'POST',
+    '/cash-sessions/open',
+    { opening_cash_cents: 25000 }
+  );
+  assert.equal(open2.status, 201);
+  assert.equal(open2.data.terminal_id, 'POS-02');
+  assert.notEqual(open1.data.id, open2.data.id);
+
+  // Active-all shows both open registers simultaneously
+  const activeAll = await termCall<Array<{ id: number; terminal_id: string }>>(
+    adminToken,
+    'POS-MAIN',
+    'Caisse 1',
+    'GET',
+    '/cash-sessions/active-all'
+  );
+  assert.equal(activeAll.status, 200);
+  assert.equal(activeAll.data.length, 2);
+
+  // Sale on POS-MAIN (3 units = 360 DA) & Sale on POS-02 (2 units = 240 DA) + Return on POS-02 (1 unit = -120 DA)
+  const s1 = await termCall(adminToken, 'POS-MAIN', 'Caisse 1', 'POST', '/sales', {
+    items: [{ product_id: prod.id, qty: 3, is_pack: false }],
+    amount_received_cents: 36000,
+  });
+  assert.equal(s1.status, 201);
+
+  const s2 = await termCall(c2Token, 'POS-02', 'Caisse 2', 'POST', '/sales', {
+    items: [{ product_id: prod.id, qty: 2, is_pack: false }],
+    amount_received_cents: 24000,
+  });
+  assert.equal(s2.status, 201);
+
+  const r2 = await termCall(c2Token, 'POS-02', 'Caisse 2', 'POST', '/returns', {
+    items: [{ product_id: prod.id, qty: 1, condition: 'sellable' }],
+  });
+  assert.equal(r2.status, 201);
+
+  // Shared stock accurately reflects 20 - 3 - 2 + 1 = 16
+  assert.equal((await svc.getProductById(db, prod.id))?.stock_qty, 16);
+
+  // Expected cash is strictly isolated per terminal drawer
+  const active1 = await termCall<{ session: { expected_cash_cents: number } }>(
+    adminToken,
+    'POS-MAIN',
+    'Caisse 1',
+    'GET',
+    '/cash-sessions/active'
+  );
+  assert.equal(active1.data.session.expected_cash_cents, 10000 + 36000);
+
+  const active2 = await termCall<{ session: { expected_cash_cents: number } }>(
+    c2Token,
+    'POS-02',
+    'Caisse 2',
+    'GET',
+    '/cash-sessions/active'
+  );
+  assert.equal(active2.data.session.expected_cash_cents, 25000 + 24000 - 12000);
+
+  // Terminals list contains both POS-MAIN and POS-02; admin disabling POS-02 blocks future POS-02 requests with 403
+  const termsRes = await termCall<Array<{ id: number; terminal_code: string; is_active: number }>>(
+    adminToken,
+    'POS-MAIN',
+    'Caisse 1',
+    'GET',
+    '/terminals'
+  );
+  assert.equal(termsRes.status, 200);
+  const pos02Term = termsRes.data.find((x) => x.terminal_code === 'POS-02');
+  assert.ok(pos02Term);
+
+  const disableRes = await termCall<{ is_active: number }>(
+    adminToken,
+    'POS-MAIN',
+    'Caisse 1',
+    'PUT',
+    `/terminals/${pos02Term.id}`,
+    { is_active: false }
+  );
+  assert.equal(disableRes.status, 200);
+  assert.equal(disableRes.data.is_active, 0);
+
+  const blockedRes = await termCall<{ code: string }>(
+    c2Token,
+    'POS-02',
+    'Caisse 2',
+    'GET',
+    '/cash-sessions/active'
+  );
+  assert.equal(blockedRes.status, 403);
+  assert.equal(blockedRes.data.code, 'TERMINAL_DISABLED');
+});
+
+test('OmniPOS WebSocket /ws real-time LAN sync & LAN CORS origin whitelist', async (t) => {
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { WebSocket } = await import('ws');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createRealtimeHub } = await import('../server/realtime.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createAuthToken } = await import('../server/security.ts');
+  const { isAllowedLanOrigin } = await import('../server.ts');
+
+  // 1) LAN CORS origin checks
+  assert.equal(isAllowedLanOrigin('http://192.168.1.50:3000'), true);
+  assert.equal(isAllowedLanOrigin('http://10.0.0.15:3000'), true);
+  assert.equal(isAllowedLanOrigin('http://172.16.4.10:3000'), true);
+  assert.equal(isAllowedLanOrigin('http://caisse-serveur.local:3000'), true);
+  assert.equal(isAllowedLanOrigin('http://localhost:3000'), true);
+  assert.equal(isAllowedLanOrigin('https://evil.example.com'), false);
+
+  // 2) Live WebSocket hub + Express broadcast test
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-ws-test-'));
+  const dbPath = path.join(tmpDir, 'ws.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const cache = new PosCache();
+  const db = createDatabase(dbPath);
+  const app = express();
+  app.use(express.json());
+  const server = http.createServer(app);
+  const realtime = createRealtimeHub(server);
+  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache, realtime }));
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  const sockets: InstanceType<typeof WebSocket>[] = [];
+  t.after(async () => {
+    for (const ws of sockets) {
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    await realtime.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await cache.close();
+    await db.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const admin = await svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin WS',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  const token = createAuthToken(admin);
+
+  // Unauthenticated WS upgrade must be rejected
+  await assert.rejects(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const badWs = new WebSocket(`ws://127.0.0.1:${port}/ws?terminalId=POS-BAD`);
+        sockets.push(badWs);
+        badWs.on('open', () => resolve());
+        badWs.on('error', (err) => reject(err));
+        badWs.on('close', () => reject(new Error('Closed')));
+      })
+  );
+
+  // Connect POS-MAIN and POS-02 authenticated WebSockets
+  const connectClient = async (terminalId: string, terminalName: string) => {
+    const messages: Array<{ event: string; terminalId?: string }> = [];
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}&terminalId=${terminalId}&terminalName=${encodeURIComponent(terminalName)}`
+    );
+    sockets.push(ws);
+    ws.on('message', (raw) => {
+      try {
+        messages.push(JSON.parse(raw.toString()) as { event: string; terminalId?: string });
+      } catch {
+        // ignore
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    return { ws, messages };
+  };
+
+  const c1 = await connectClient('POS-MAIN', 'Caisse 1');
+  const c2 = await connectClient('POS-02', 'Caisse 2');
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(c2.messages.some((m) => m.event === 'connected' && m.terminalId === 'POS-02'));
+  assert.ok(realtime.getOnlineTerminalIds().has('POS-MAIN'));
+  assert.ok(realtime.getOnlineTerminalIds().has('POS-02'));
+
+  // Trigger a sale from POS-MAIN and verify POS-02 receives live sale:created event
+  const prod = await svc.createProduct(db, admin, {
+    name_fr: 'Eau 1.5L',
+    name_ar: 'ماء 1.5 لتر',
+    unit_barcode: '613555001',
+    purchase_price_cents: 2500,
+    unit_selling_price_cents: 4000,
+    initial_stock_qty: 10,
+  });
+  await svc.openCashSession(db, admin, { opening_cash_cents: 5000 }, { terminalId: 'POS-MAIN', terminalName: 'Caisse 1' });
+
+  const saleRes = await fetch(`http://127.0.0.1:${port}/api/sales`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+      'X-Terminal-Id': 'POS-MAIN',
+      'X-Terminal-Name': 'Caisse 1',
+    },
+    body: JSON.stringify({
+      items: [{ product_id: prod.id, qty: 1, is_pack: false }],
+      amount_received_cents: 4000,
+    }),
+  });
+  assert.equal(saleRes.status, 201);
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(c2.messages.some((m) => m.event === 'sale:created' && m.terminalId === 'POS-MAIN'));
+});
+
+test('OmniPOS /api/database/config and /api/database/test enforce setup-or-admin RBAC and input validation', async (t) => {
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createAuthToken } = await import('../server/security.ts');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-dbroutes-'));
+  const dbPath = path.join(tmpDir, 'dbroutes.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const cache = new PosCache();
+  const db = createDatabase(dbPath);
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache }));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await cache.close();
+    await db.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1) Before initial setup, /database/config is accessible without auth so admin can link existing LAN PostgreSQL on install
+  const preSetupRes = await fetch(`http://127.0.0.1:${port}/api/database/config`);
+  assert.equal(preSetupRes.status, 200);
+  const preSetupJson = (await preSetupRes.json()) as { activeEngine: string; config: { engine: string } };
+  assert.equal(preSetupJson.activeEngine, 'sqlite');
+  assert.equal(preSetupJson.config.engine, 'sqlite');
+
+  // 2) Once admin is bootstrapped, unauthenticated -> 401, cashier -> 403, admin -> 200
+  const admin = await svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin DB',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  const cashier = await svc.createUser(db, admin, {
+    username: 'cashier_db',
+    full_name: 'Cashier DB',
+    password: 'CashierPassword123',
+    role: 'cashier',
+  });
+  const adminToken = createAuthToken(admin);
+  const cashierToken = createAuthToken(cashier);
+
+  const unauthAfter = await fetch(`http://127.0.0.1:${port}/api/database/config`);
+  assert.equal(unauthAfter.status, 401);
+
+  const cashierRes = await fetch(`http://127.0.0.1:${port}/api/database/config`, {
+    headers: { Authorization: `Bearer ${cashierToken}` },
+  });
+  assert.equal(cashierRes.status, 403);
+
+  const adminRes = await fetch(`http://127.0.0.1:${port}/api/database/config`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(adminRes.status, 200);
+
+  // Invalid port validation returns 400
+  const badPortRes = await fetch(`http://127.0.0.1:${port}/api/database/test`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${adminToken}`,
+    },
+    body: JSON.stringify({ host: '192.168.1.50', port: 99999, database: 'omnipos', user: 'postgres' }),
+  });
+  assert.equal(badPortRes.status, 400);
+
+  // Translations completeness for Postgres + LAN network UI
+  assert.ok(translations.ar.database.title.length > 0);
+  assert.ok(translations.fr.database.title.length > 0);
+  assert.ok(translations.ar.network.title.length > 0);
+  assert.ok(translations.fr.network.title.length > 0);
+});
+

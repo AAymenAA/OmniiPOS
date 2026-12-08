@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type {
   ApplicationSettings,
@@ -9,18 +10,22 @@ import type {
   ExpenseCategory,
   InventoryStockItem,
   InventoryStockSummary,
+  NetworkAddressEntry,
   PaginatedInventoryStock,
   PaginatedStockMovements,
   Product,
   ProductRequest,
   StockMovement,
   StockMovementType,
+  TerminalInfo,
   User,
   UserRole,
 } from '../../src/types/omnipos.ts';
 import { parseProductCsv } from '../../src/utils/csvProducts.ts';
 import { calculateTieredLinePricing } from '../../src/utils/posCart.ts';
-import { createDatabase, runTransaction, verifyDatabaseIntegrity } from '../db.ts';
+import { createDatabase, verifyDatabaseIntegrity } from '../db.ts';
+import { createSqliteClient, type DbClient } from '../dbClient.ts';
+import { copyDatabaseContents, OMNIPOS_TABLES_IN_ORDER, SERIAL_TABLES } from '../dbPostgres.ts';
 import { hashPassword, resolveSafeBackupPath, verifyPassword } from '../security.ts';
 
 export class AppError extends Error {
@@ -31,6 +36,33 @@ export class AppError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+export interface TerminalContext {
+  terminalId: string;
+  terminalName: string;
+  ipAddress?: string | null;
+}
+
+export const DEFAULT_TERMINAL: TerminalContext = {
+  terminalId: 'POS-MAIN',
+  terminalName: 'Caisse Principale',
+  ipAddress: null,
+};
+
+export function normalizeTerminalContext(ctx?: Partial<TerminalContext>): TerminalContext {
+  const rawId = String(ctx?.terminalId || DEFAULT_TERMINAL.terminalId)
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 40);
+  const rawName = String(ctx?.terminalName || DEFAULT_TERMINAL.terminalName)
+    .trim()
+    .slice(0, 60);
+  return {
+    terminalId: rawId || DEFAULT_TERMINAL.terminalId,
+    terminalName: rawName || DEFAULT_TERMINAL.terminalName,
+    ipAddress: ctx?.ipAddress ?? null,
+  };
 }
 
 export function roundQty(val: number): number {
@@ -46,12 +78,13 @@ function formatDateTag(dateStr?: string): string {
   return d.replace(/-/g, '');
 }
 
-function nextSequenceNumber(db: DatabaseSync, table: string, col: string, prefix: string): string {
+async function nextSequenceNumber(db: DbClient, table: string, col: string, prefix: string): Promise<string> {
   const tag = formatDateTag();
   const pattern = `${prefix}-${tag}-%`;
-  const row = db
-    .prepare(`SELECT ${col} as val FROM ${table} WHERE ${col} LIKE ? ORDER BY id DESC LIMIT 1`)
-    .get(pattern) as { val?: string } | undefined;
+  const row = await db.get<{ val?: string }>(
+    `SELECT ${col} as val FROM ${table} WHERE ${col} LIKE ? ORDER BY id DESC LIMIT 1`,
+    pattern
+  );
 
   let seq = 1;
   if (row?.val) {
@@ -62,18 +95,17 @@ function nextSequenceNumber(db: DatabaseSync, table: string, col: string, prefix
   return `${prefix}-${tag}-${String(seq).padStart(4, '0')}`;
 }
 
-export function logAudit(
-  db: DatabaseSync,
+export async function logAudit(
+  db: DbClient,
   user: { id: number | null; username: string },
   action: string,
   entityType: string,
   entityId: string | number | null,
   details?: unknown
-): void {
-  db.prepare(
+): Promise<void> {
+  await db.run(
     `INSERT INTO audit_logs (user_id, username_snapshot, action, entity_type, entity_id, details_json)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(
+     VALUES (?, ?, ?, ?, ?, ?)`,
     user.id,
     user.username,
     action,
@@ -83,21 +115,18 @@ export function logAudit(
   );
 }
 
-export function getSettings(db: DatabaseSync): ApplicationSettings {
-  const rows = db.prepare('SELECT key, value FROM application_settings').all() as Array<{
-    key: string;
-    value: string;
-  }>;
+export async function getSettings(db: DbClient): Promise<ApplicationSettings> {
+  const rows = await db.all<{ key: string; value: string }>('SELECT key, value FROM application_settings');
   const map: Record<string, string> = {};
   for (const r of rows) map[r.key] = r.value;
   return map as unknown as ApplicationSettings;
 }
 
-export function updateSettings(
-  db: DatabaseSync,
+export async function updateSettings(
+  db: DbClient,
   actor: User,
   updates: Partial<ApplicationSettings>
-): ApplicationSettings {
+): Promise<ApplicationSettings> {
   const allowedKeys = new Set([
     'store_name',
     'store_address',
@@ -122,36 +151,157 @@ export function updateSettings(
     'github_last_checked_at',
   ]);
 
-  runTransaction(db, () => {
-    const stmt = db.prepare(
-      'INSERT INTO application_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-    );
+  await db.transaction(async (tx) => {
     for (const [k, v] of Object.entries(updates)) {
       if (allowedKeys.has(k) && v !== undefined && v !== null) {
-        stmt.run(k, String(v));
+        await tx.run(
+          'INSERT INTO application_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+          k,
+          String(v)
+        );
       }
     }
-    logAudit(db, actor, 'UPDATE_SETTINGS', 'settings', 'global', updates);
+    await logAudit(tx, actor, 'UPDATE_SETTINGS', 'settings', 'global', updates);
   });
 
   return getSettings(db);
 }
 
 // ============================================================================
+// NETWORK & POS TERMINALS
+// ============================================================================
+
+export function getLanNetworkAddresses(port: number): {
+  hostname: string;
+  urls: NetworkAddressEntry[];
+} {
+  const hostname = os.hostname();
+  const interfaces = os.networkInterfaces();
+  const urls: NetworkAddressEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const [ifaceName, addrs] of Object.entries(interfaces)) {
+    if (!addrs) continue;
+    for (const info of addrs) {
+      if (info.family === 'IPv4' && !info.internal && info.address && !seen.has(info.address)) {
+        seen.add(info.address);
+        urls.push({
+          interfaceName: ifaceName,
+          address: info.address,
+          url: `http://${info.address}:${port}`,
+        });
+      }
+    }
+  }
+
+  urls.sort((a, b) => {
+    const score = (ip: string) =>
+      ip.startsWith('192.168.') ? 0 : ip.startsWith('10.') ? 1 : ip.startsWith('172.') ? 2 : 3;
+    return score(a.address) - score(b.address);
+  });
+
+  return { hostname, urls };
+}
+
+export async function upsertTerminalActivity(
+  db: DbClient,
+  terminal: TerminalContext,
+  user?: User,
+  ipAddress?: string | null
+): Promise<TerminalInfo> {
+  const clean = normalizeTerminalContext(terminal);
+  const existing = await db.get<TerminalInfo>(
+    'SELECT * FROM terminals WHERE terminal_code = ?',
+    clean.terminalId
+  );
+
+  if (!existing) {
+    const id = await db.insertReturningId(
+      `INSERT INTO terminals (
+        terminal_code, name, ip_address, last_user_id, last_user_name, is_active, last_seen_at
+      ) VALUES (?, ?, ?, ?, ?, 1, ${db.nowExpr()})`,
+      clean.terminalId,
+      clean.terminalName,
+      ipAddress ?? clean.ipAddress ?? null,
+      user?.id ?? null,
+      user?.full_name ?? null
+    );
+    return (await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', id))!;
+  }
+
+  await db.run(
+    `UPDATE terminals SET
+      name = ?,
+      ip_address = COALESCE(?, ip_address),
+      last_user_id = COALESCE(?, last_user_id),
+      last_user_name = COALESCE(?, last_user_name),
+      last_seen_at = ${db.nowExpr()}
+     WHERE id = ?`,
+    clean.terminalName || existing.name,
+    ipAddress ?? clean.ipAddress ?? null,
+    user?.id ?? null,
+    user?.full_name ?? null,
+    existing.id
+  );
+  return (await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', existing.id))!;
+}
+
+export async function listTerminals(db: DbClient, onlineTerminalIds?: Set<string>): Promise<TerminalInfo[]> {
+  const rows = await db.all<TerminalInfo>('SELECT * FROM terminals ORDER BY id ASC');
+  const openSessions = await db.all<{ terminal_id: string }>(
+    "SELECT DISTINCT terminal_id FROM cash_sessions WHERE status = 'open'"
+  );
+  const openSet = new Set(openSessions.map((r) => r.terminal_id));
+
+  return rows.map((t) => ({
+    ...t,
+    online: onlineTerminalIds ? onlineTerminalIds.has(t.terminal_code) : false,
+    has_open_session: openSet.has(t.terminal_code),
+  }));
+}
+
+export async function updateTerminal(
+  db: DbClient,
+  actor: User,
+  id: number,
+  input: { name?: string; is_active?: number }
+): Promise<TerminalInfo> {
+  const existing = await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', id);
+  if (!existing) throw new AppError(404, 'Terminal not found');
+
+  const nextName = input.name?.trim().slice(0, 60) || existing.name;
+  const nextActive = input.is_active !== undefined ? (input.is_active ? 1 : 0) : existing.is_active;
+
+  await db.run(
+    'UPDATE terminals SET name = ?, is_active = ? WHERE id = ?',
+    nextName,
+    nextActive,
+    id
+  );
+  await logAudit(db, actor, 'UPDATE_TERMINAL', 'terminal', id, {
+    terminal_code: existing.terminal_code,
+    name: nextName,
+    is_active: nextActive,
+  });
+
+  return (await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', id))!;
+}
+
+// ============================================================================
 // AUTHENTICATION & USERS
 // ============================================================================
 
-export function getSetupStatus(db: DatabaseSync): { needsSetup: boolean; storeName: string } {
-  const row = db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
-  const settings = getSettings(db);
+export async function getSetupStatus(db: DbClient): Promise<{ needsSetup: boolean; storeName: string }> {
+  const row = await db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM users');
+  const settings = await getSettings(db);
   return {
-    needsSetup: row.cnt === 0,
+    needsSetup: Number(row?.cnt || 0) === 0,
     storeName: settings.store_name || 'OmniPOS Market',
   };
 }
 
-export function bootstrapAdmin(
-  db: DatabaseSync,
+export async function bootstrapAdmin(
+  db: DbClient,
   input: {
     username: string;
     full_name: string;
@@ -160,7 +310,7 @@ export function bootstrapAdmin(
     default_language?: 'fr' | 'ar';
     seed_catalog?: boolean;
   }
-): User {
+): Promise<User> {
   const username = input.username.trim();
   const fullName = input.full_name.trim();
   if (!username || username.length < 3) {
@@ -173,55 +323,71 @@ export function bootstrapAdmin(
     throw new AppError(400, 'Password must be at least 6 characters');
   }
 
-  return runTransaction(db, () => {
-    const existing = db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
-    if (existing.cnt > 0) {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM users');
+    if (Number(existing?.cnt || 0) > 0) {
       throw new AppError(409, 'Store is already initialized');
     }
 
     const passwordHash = hashPassword(input.password);
-    const res = db
-      .prepare(
-        `INSERT INTO users (username, full_name, password_hash, role, is_active)
-         VALUES (?, ?, ?, 'admin', 1)`
-      )
-      .run(username, fullName, passwordHash);
+    const userId = await tx.insertReturningId(
+      `INSERT INTO users (username, full_name, password_hash, role, is_active)
+       VALUES (?, ?, ?, 'admin', 1)`,
+      username,
+      fullName,
+      passwordHash
+    );
 
-    const userId = Number(res.lastInsertRowid);
-    const admin = db
-      .prepare('SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?')
-      .get(userId) as unknown as User;
+    const admin = (await tx.get<User>(
+      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+      userId
+    ))!;
 
     if (input.store_name?.trim()) {
-      db.prepare(
-        'INSERT INTO application_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-      ).run('store_name', input.store_name.trim());
+      await tx.run(
+        'INSERT INTO application_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'store_name',
+        input.store_name.trim()
+      );
     }
     if (input.default_language) {
-      db.prepare(
-        'INSERT INTO application_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-      ).run('default_language', input.default_language);
+      await tx.run(
+        'INSERT INTO application_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+        'default_language',
+        input.default_language
+      );
     }
 
     if (input.seed_catalog) {
-      seedStarterGroceryCatalog(db, admin);
+      await seedStarterGroceryCatalog(tx, admin);
     }
 
-    logAudit(db, admin, 'BOOTSTRAP_ADMIN', 'user', userId, { username, seed_catalog: !!input.seed_catalog });
+    await logAudit(tx, admin, 'BOOTSTRAP_ADMIN', 'user', userId, {
+      username,
+      seed_catalog: !!input.seed_catalog,
+    });
     return admin;
   });
 }
 
-export function seedStarterGroceryCatalog(db: DatabaseSync, actor: User): void {
-  const catCount = (db.prepare('SELECT COUNT(*) as cnt FROM categories').get() as { cnt: number }).cnt;
-  if (catCount > 0) return;
+export async function seedStarterGroceryCatalog(db: DbClient, actor: User): Promise<void> {
+  const catRow = await db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM categories');
+  if (Number(catRow?.cnt || 0) > 0) return;
 
-  const insertCat = db.prepare('INSERT INTO categories (name_fr, name_ar) VALUES (?, ?)');
-  const catDairy = Number(insertCat.run('Produits Laitiers', 'منتجات الألبان').lastInsertRowid);
-  const catBeverages = Number(insertCat.run('Boissons & Eaux', 'المشروبات والمياه').lastInsertRowid);
-  const catGrocery = Number(insertCat.run('Épicerie Sèche', 'البقالة الجافة').lastInsertRowid);
-  const catProduce = Number(insertCat.run('Fruits & Légumes (Vrac)', 'فواكه وخضروات (بالوزن)').lastInsertRowid);
-  const catBakery = Number(insertCat.run('Boulangerie (Sans code-barres)', 'المخبوزات (بدون باركود)').lastInsertRowid);
+  const insertCatSql = 'INSERT INTO categories (name_fr, name_ar) VALUES (?, ?)';
+  const catDairy = await db.insertReturningId(insertCatSql, 'Produits Laitiers', 'منتجات الألبان');
+  const catBeverages = await db.insertReturningId(insertCatSql, 'Boissons & Eaux', 'المشروبات والمياه');
+  const catGrocery = await db.insertReturningId(insertCatSql, 'Épicerie Sèche', 'البقالة الجافة');
+  const catProduce = await db.insertReturningId(
+    insertCatSql,
+    'Fruits & Légumes (Vrac)',
+    'فواكه وخضروات (بالوزن)'
+  );
+  const catBakery = await db.insertReturningId(
+    insertCatSql,
+    'Boulangerie (Sans code-barres)',
+    'المخبوزات (بدون باركود)'
+  );
 
   const productsSeed = [
     {
@@ -322,23 +488,24 @@ export function seedStarterGroceryCatalog(db: DatabaseSync, actor: User): void {
     },
   ];
 
-  const insertProd = db.prepare(`
+  const insertProdSql = `
     INSERT INTO products (
       name_fr, name_ar, category_id, unit_barcode, purchase_price_cents,
       unit_selling_price_cents, has_pack, pack_barcode, pack_selling_price_cents,
       units_per_pack, min_stock_qty, stock_qty, allow_decimal, expiration_date
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
+  `;
 
-  const insertMove = db.prepare(`
+  const insertMoveSql = `
     INSERT INTO stock_movements (
       product_id, movement_type, quantity_delta, previous_stock, new_stock,
       reference_type, reference_id, user_id, user_name_snapshot, notes
     ) VALUES (?, 'initial', ?, 0, ?, 'seed', NULL, ?, ?, 'Initial starter catalog')
-  `);
+  `;
 
   for (const p of productsSeed) {
-    const res = insertProd.run(
+    const pid = await db.insertReturningId(
+      insertProdSql,
       p.name_fr,
       p.name_ar,
       p.category_id,
@@ -354,25 +521,33 @@ export function seedStarterGroceryCatalog(db: DatabaseSync, actor: User): void {
       p.allow_decimal,
       p.expiration_date
     );
-    const pid = Number(res.lastInsertRowid);
-    insertMove.run(pid, p.stock_qty, p.stock_qty, actor.id, actor.full_name);
+    await db.run(insertMoveSql, pid, p.stock_qty, p.stock_qty, actor.id, actor.full_name);
   }
 
-  db.prepare(
+  await db.run(
     `INSERT INTO suppliers (name, phone, address, notes, opening_balance_cents, current_balance_cents)
-     VALUES (?, ?, ?, ?, 0, 0)`
-  ).run('SARL Distribution Nord', '+213 21 44 55 66', 'Zone Industrielle Rouiba, Alger', 'Boissons & Épicerie');
+     VALUES (?, ?, ?, ?, 0, 0)`,
+    'SARL Distribution Nord',
+    '+213 21 44 55 66',
+    'Zone Industrielle Rouiba, Alger',
+    'Boissons & Épicerie'
+  );
 
-  db.prepare(
+  await db.run(
     `INSERT INTO suppliers (name, phone, address, notes, opening_balance_cents, current_balance_cents)
-     VALUES (?, ?, ?, ?, 0, 0)`
-  ).run('Laiterie Centrale Mitidja', '+213 25 32 10 98', 'Blida, Algérie', 'Produits laitiers frais');
+     VALUES (?, ?, ?, ?, 0, 0)`,
+    'Laiterie Centrale Mitidja',
+    '+213 25 32 10 98',
+    'Blida, Algérie',
+    'Produits laitiers frais'
+  );
 }
 
-export function authenticateUser(db: DatabaseSync, username: string, password: string): User {
-  const row = db
-    .prepare('SELECT * FROM users WHERE username = ? COLLATE NOCASE')
-    .get(username.trim()) as (User & { password_hash: string }) | undefined;
+export async function authenticateUser(db: DbClient, username: string, password: string): Promise<User> {
+  const row = await db.get<User & { password_hash: string }>(
+    'SELECT * FROM users WHERE LOWER(username) = LOWER(?)',
+    username.trim()
+  );
 
   if (!row || !verifyPassword(password, row.password_hash)) {
     throw new AppError(401, 'Invalid username or password', 'INVALID_CREDENTIALS');
@@ -382,23 +557,21 @@ export function authenticateUser(db: DatabaseSync, username: string, password: s
   }
 
   const { password_hash: _ignored, ...safeUser } = row;
-  logAudit(db, safeUser, 'LOGIN', 'user', safeUser.id);
+  await logAudit(db, safeUser, 'LOGIN', 'user', safeUser.id);
   return safeUser;
 }
 
-export function listUsers(db: DatabaseSync): User[] {
-  return db
-    .prepare(
-      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users ORDER BY id ASC'
-    )
-    .all() as unknown as User[];
+export async function listUsers(db: DbClient): Promise<User[]> {
+  return db.all<User>(
+    'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users ORDER BY id ASC'
+  );
 }
 
-export function createUser(
-  db: DatabaseSync,
+export async function createUser(
+  db: DbClient,
   actor: User,
   input: { username: string; full_name: string; password: string; role: UserRole }
-): User {
+): Promise<User> {
   const username = input.username.trim();
   const fullName = input.full_name.trim();
   if (!username || username.length < 3) throw new AppError(400, 'Username must be at least 3 characters');
@@ -410,32 +583,34 @@ export function createUser(
     throw new AppError(400, 'Invalid user role');
   }
 
-  return runTransaction(db, () => {
-    const dup = db.prepare('SELECT id FROM users WHERE username = ? COLLATE NOCASE').get(username);
+  return db.transaction(async (tx) => {
+    const dup = await tx.get('SELECT id FROM users WHERE LOWER(username) = LOWER(?)', username);
     if (dup) throw new AppError(409, 'Username already exists');
 
-    const res = db
-      .prepare(
-        `INSERT INTO users (username, full_name, password_hash, role, is_active)
-         VALUES (?, ?, ?, ?, 1)`
-      )
-      .run(username, fullName, hashPassword(input.password), input.role);
-    const id = Number(res.lastInsertRowid);
-    logAudit(db, actor, 'CREATE_USER', 'user', id, { username, role: input.role });
-    return db
-      .prepare('SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?')
-      .get(id) as unknown as User;
+    const id = await tx.insertReturningId(
+      `INSERT INTO users (username, full_name, password_hash, role, is_active)
+       VALUES (?, ?, ?, ?, 1)`,
+      username,
+      fullName,
+      hashPassword(input.password),
+      input.role
+    );
+    await logAudit(tx, actor, 'CREATE_USER', 'user', id, { username, role: input.role });
+    return (await tx.get<User>(
+      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+      id
+    ))!;
   });
 }
 
-export function updateUser(
-  db: DatabaseSync,
+export async function updateUser(
+  db: DbClient,
   actor: User,
   userId: number,
   input: { full_name?: string; role?: UserRole; is_active?: number; password?: string }
-): User {
-  return runTransaction(db, () => {
-    const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as unknown as User | undefined;
+): Promise<User> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<User>('SELECT * FROM users WHERE id = ?', userId);
     if (!existing) throw new AppError(404, 'User not found');
 
     if (
@@ -443,10 +618,11 @@ export function updateUser(
       existing.is_active === 1 &&
       ((input.role && input.role !== 'admin') || input.is_active === 0)
     ) {
-      const activeAdmins = db
-        .prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?")
-        .get(userId) as { cnt: number };
-      if (activeAdmins.cnt === 0) {
+      const activeAdmins = await tx.get<{ cnt: number }>(
+        "SELECT COUNT(*) as cnt FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
+        userId
+      );
+      if (Number(activeAdmins?.cnt || 0) === 0) {
         throw new AppError(400, 'Cannot deactivate or demote the last active administrator');
       }
     }
@@ -459,25 +635,35 @@ export function updateUser(
       if (input.password.length < 6) {
         throw new AppError(400, 'Password must be at least 6 characters');
       }
-      db.prepare(
-        `UPDATE users SET full_name = ?, role = ?, is_active = ?, password_hash = ?, updated_at = datetime('now') WHERE id = ?`
-      ).run(nextFullName, nextRole, nextActive, hashPassword(input.password), userId);
+      await tx.run(
+        `UPDATE users SET full_name = ?, role = ?, is_active = ?, password_hash = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
+        nextFullName,
+        nextRole,
+        nextActive,
+        hashPassword(input.password),
+        userId
+      );
     } else {
-      db.prepare(
-        `UPDATE users SET full_name = ?, role = ?, is_active = ?, updated_at = datetime('now') WHERE id = ?`
-      ).run(nextFullName, nextRole, nextActive, userId);
+      await tx.run(
+        `UPDATE users SET full_name = ?, role = ?, is_active = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
+        nextFullName,
+        nextRole,
+        nextActive,
+        userId
+      );
     }
 
-    logAudit(db, actor, 'UPDATE_USER', 'user', userId, {
+    await logAudit(tx, actor, 'UPDATE_USER', 'user', userId, {
       full_name: nextFullName,
       role: nextRole,
       is_active: nextActive,
       password_reset: !!input.password,
     });
 
-    return db
-      .prepare('SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?')
-      .get(userId) as unknown as User;
+    return (await tx.get<User>(
+      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+      userId
+    ))!;
   });
 }
 
@@ -485,27 +671,30 @@ export function updateUser(
 // CATEGORIES & PRODUCTS
 // ============================================================================
 
-export function listCategories(db: DatabaseSync) {
-  return db.prepare('SELECT * FROM categories ORDER BY id ASC').all();
+export async function listCategories(db: DbClient) {
+  return db.all('SELECT * FROM categories ORDER BY id ASC');
 }
 
-export function createCategory(db: DatabaseSync, actor: User, input: { name_fr: string; name_ar: string }) {
+export async function createCategory(
+  db: DbClient,
+  actor: User,
+  input: { name_fr: string; name_ar: string }
+) {
   const fr = input.name_fr.trim();
   const ar = input.name_ar.trim() || fr;
   if (!fr) throw new AppError(400, 'Category name is required');
-  return runTransaction(db, () => {
-    const res = db.prepare('INSERT INTO categories (name_fr, name_ar) VALUES (?, ?)').run(fr, ar);
-    const id = Number(res.lastInsertRowid);
-    logAudit(db, actor, 'CREATE_CATEGORY', 'category', id, { fr, ar });
-    return db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
+  return db.transaction(async (tx) => {
+    const id = await tx.insertReturningId('INSERT INTO categories (name_fr, name_ar) VALUES (?, ?)', fr, ar);
+    await logAudit(tx, actor, 'CREATE_CATEGORY', 'category', id, { fr, ar });
+    return tx.get('SELECT * FROM categories WHERE id = ?', id);
   });
 }
 
-export function deleteCategory(db: DatabaseSync, actor: User, id: number) {
-  return runTransaction(db, () => {
-    const res = db.prepare('DELETE FROM categories WHERE id = ?').run(id);
+export async function deleteCategory(db: DbClient, actor: User, id: number) {
+  return db.transaction(async (tx) => {
+    const res = await tx.run('DELETE FROM categories WHERE id = ?', id);
     if (res.changes === 0) throw new AppError(404, 'Category not found');
-    logAudit(db, actor, 'DELETE_CATEGORY', 'category', id);
+    await logAudit(tx, actor, 'DELETE_CATEGORY', 'category', id);
     return { deleted: true };
   });
 }
@@ -524,11 +713,11 @@ function normalizeExtraBarcodes(input: string[] | string | null | undefined): st
   return result;
 }
 
-function attachExtraBarcodes(db: DatabaseSync, products: Product[]): Product[] {
+async function attachExtraBarcodes(db: DbClient, products: Product[]): Promise<Product[]> {
   if (products.length === 0) return products;
-  const rows = db
-    .prepare('SELECT product_id, barcode FROM product_barcodes ORDER BY id ASC')
-    .all() as Array<{ product_id: number; barcode: string }>;
+  const rows = await db.all<{ product_id: number; barcode: string }>(
+    'SELECT product_id, barcode FROM product_barcodes ORDER BY id ASC'
+  );
   const map = new Map<number, string[]>();
   for (const r of rows) {
     let list = map.get(r.product_id);
@@ -544,136 +733,152 @@ function attachExtraBarcodes(db: DatabaseSync, products: Product[]): Product[] {
   }));
 }
 
-function getExtraBarcodesForProduct(db: DatabaseSync, productId: number): string[] {
-  const rows = db
-    .prepare('SELECT barcode FROM product_barcodes WHERE product_id = ? ORDER BY id ASC')
-    .all(productId) as Array<{ barcode: string }>;
+async function getExtraBarcodesForProduct(db: DbClient, productId: number): Promise<string[]> {
+  const rows = await db.all<{ barcode: string }>(
+    'SELECT barcode FROM product_barcodes WHERE product_id = ? ORDER BY id ASC',
+    productId
+  );
   return rows.map((r) => r.barcode);
 }
 
-function replaceExtraBarcodes(db: DatabaseSync, productId: number, extraBarcodes: string[]): void {
-  db.prepare('DELETE FROM product_barcodes WHERE product_id = ?').run(productId);
+async function replaceExtraBarcodes(db: DbClient, productId: number, extraBarcodes: string[]): Promise<void> {
+  await db.run('DELETE FROM product_barcodes WHERE product_id = ?', productId);
   if (extraBarcodes.length === 0) return;
-  const insertStmt = db.prepare('INSERT INTO product_barcodes (product_id, barcode) VALUES (?, ?)');
   for (const code of extraBarcodes) {
-    insertStmt.run(productId, code);
+    await db.run('INSERT INTO product_barcodes (product_id, barcode) VALUES (?, ?)', productId, code);
   }
 }
 
-function validateUniqueBarcodes(
-  db: DatabaseSync,
+async function validateUniqueBarcodes(
+  db: DbClient,
   unitBarcode: string | null,
   packBarcode: string | null,
   extraBarcodes: string[] = [],
   excludeProductId?: number
-): void {
+): Promise<void> {
   if (unitBarcode && packBarcode && unitBarcode === packBarcode) {
     throw new AppError(400, 'Unit barcode and pack barcode must be different', 'DUPLICATE_BARCODE');
   }
   for (const extra of extraBarcodes) {
     if ((unitBarcode && extra === unitBarcode) || (packBarcode && extra === packBarcode)) {
-      throw new AppError(400, `Barcode "${extra}" is already set as primary or pack barcode`, 'DUPLICATE_BARCODE');
+      throw new AppError(
+        400,
+        `Barcode "${extra}" is already set as primary or pack barcode`,
+        'DUPLICATE_BARCODE'
+      );
     }
   }
   const codes = [unitBarcode, packBarcode, ...extraBarcodes].filter((c): c is string => !!c);
   for (const code of codes) {
-    const conflict = db
-      .prepare(
-        `SELECT id, name_fr FROM products
-         WHERE (unit_barcode = ? OR pack_barcode = ?)
-           AND (? IS NULL OR id != ?)`
-      )
-      .get(code, code, excludeProductId ?? null, excludeProductId ?? null) as
-      | { id: number; name_fr: string }
-      | undefined;
+    const conflict =
+      excludeProductId !== undefined
+        ? await db.get<{ id: number; name_fr: string }>(
+            `SELECT id, name_fr FROM products
+             WHERE (unit_barcode = ? OR pack_barcode = ?) AND id != ?`,
+            code,
+            code,
+            excludeProductId
+          )
+        : await db.get<{ id: number; name_fr: string }>(
+            `SELECT id, name_fr FROM products
+             WHERE (unit_barcode = ? OR pack_barcode = ?)`,
+            code,
+            code
+          );
     if (conflict) {
       throw new AppError(409, `Barcode "${code}" already assigned to ${conflict.name_fr}`, 'DUPLICATE_BARCODE');
     }
 
-    const extraConflict = db
-      .prepare(
-        `SELECT p.id, p.name_fr
-         FROM product_barcodes pb
-         JOIN products p ON p.id = pb.product_id
-         WHERE pb.barcode = ?
-           AND (? IS NULL OR pb.product_id != ?)`
-      )
-      .get(code, excludeProductId ?? null, excludeProductId ?? null) as
-      | { id: number; name_fr: string }
-      | undefined;
+    const extraConflict =
+      excludeProductId !== undefined
+        ? await db.get<{ id: number; name_fr: string }>(
+            `SELECT p.id, p.name_fr
+             FROM product_barcodes pb
+             JOIN products p ON p.id = pb.product_id
+             WHERE pb.barcode = ? AND pb.product_id != ?`,
+            code,
+            excludeProductId
+          )
+        : await db.get<{ id: number; name_fr: string }>(
+            `SELECT p.id, p.name_fr
+             FROM product_barcodes pb
+             JOIN products p ON p.id = pb.product_id
+             WHERE pb.barcode = ?`,
+            code
+          );
     if (extraConflict) {
-      throw new AppError(409, `Barcode "${code}" already assigned to ${extraConflict.name_fr}`, 'DUPLICATE_BARCODE');
+      throw new AppError(
+        409,
+        `Barcode "${code}" already assigned to ${extraConflict.name_fr}`,
+        'DUPLICATE_BARCODE'
+      );
     }
   }
 }
 
-export function listProducts(db: DatabaseSync, includeInactive = true): Product[] {
+export async function listProducts(db: DbClient, includeInactive = true): Promise<Product[]> {
   const where = includeInactive ? '' : 'WHERE p.is_active = 1';
-  const rows = db
-    .prepare(
-      `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
-       FROM products p
-       LEFT JOIN categories c ON c.id = p.category_id
-       ${where}
-       ORDER BY p.id DESC`
-    )
-    .all() as unknown as Product[];
+  const rows = await db.all<Product>(
+    `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
+     FROM products p
+     LEFT JOIN categories c ON c.id = p.category_id
+     ${where}
+     ORDER BY p.id DESC`
+  );
   return attachExtraBarcodes(db, rows);
 }
 
-export function findProductByBarcode(
-  db: DatabaseSync,
+export async function findProductByBarcode(
+  db: DbClient,
   barcode: string
-): { product: Product; matchedAs: 'unit' | 'pack' } | null {
+): Promise<{ product: Product; matchedAs: 'unit' | 'pack' } | null> {
   const code = barcode.trim();
   if (!code) return null;
-  let row = db
-    .prepare(
-      `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
-       FROM products p
-       LEFT JOIN categories c ON c.id = p.category_id
-       WHERE p.is_active = 1 AND (p.unit_barcode = ? OR p.pack_barcode = ?)
-       LIMIT 1`
-    )
-    .get(code, code) as unknown as Product | undefined;
+  let row = await db.get<Product>(
+    `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
+     FROM products p
+     LEFT JOIN categories c ON c.id = p.category_id
+     WHERE p.is_active = 1 AND (p.unit_barcode = ? OR p.pack_barcode = ?)
+     LIMIT 1`,
+    code,
+    code
+  );
   let matchedAs: 'unit' | 'pack' = 'unit';
   if (row) {
     matchedAs = row.has_pack && row.pack_barcode === code ? 'pack' : 'unit';
   } else {
-    row = db
-      .prepare(
-        `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
-         FROM product_barcodes pb
-         JOIN products p ON p.id = pb.product_id
-         LEFT JOIN categories c ON c.id = p.category_id
-         WHERE p.is_active = 1 AND pb.barcode = ?
-         LIMIT 1`
-      )
-      .get(code) as unknown as Product | undefined;
+    row = await db.get<Product>(
+      `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
+       FROM product_barcodes pb
+       JOIN products p ON p.id = pb.product_id
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE p.is_active = 1 AND pb.barcode = ?
+       LIMIT 1`,
+      code
+    );
   }
   if (!row) return null;
   return {
     product: {
       ...row,
-      extra_barcodes: getExtraBarcodesForProduct(db, row.id),
+      extra_barcodes: await getExtraBarcodesForProduct(db, row.id),
     },
     matchedAs,
   };
 }
 
-export function getProductById(db: DatabaseSync, productId: number): Product | undefined {
-  const row = db
-    .prepare(
-      `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
-       FROM products p
-       LEFT JOIN categories c ON c.id = p.category_id
-       WHERE p.id = ?`
-    )
-    .get(productId) as unknown as Product | undefined;
+export async function getProductById(db: DbClient, productId: number): Promise<Product | undefined> {
+  const row = await db.get<Product>(
+    `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
+     FROM products p
+     LEFT JOIN categories c ON c.id = p.category_id
+     WHERE p.id = ?`,
+    productId
+  );
   if (!row) return undefined;
   return {
     ...row,
-    extra_barcodes: getExtraBarcodesForProduct(db, row.id),
+    extra_barcodes: await getExtraBarcodesForProduct(db, row.id),
   };
 }
 
@@ -698,7 +903,7 @@ export interface ProductInput {
   is_favorite?: boolean | number;
 }
 
-export function createProduct(db: DatabaseSync, actor: User, input: ProductInput): Product {
+export async function createProduct(db: DbClient, actor: User, input: ProductInput): Promise<Product> {
   const nameFr = input.name_fr.trim();
   const nameAr = (input.name_ar || input.name_fr).trim();
   if (!nameFr) throw new AppError(400, 'Product name is required');
@@ -723,69 +928,71 @@ export function createProduct(db: DatabaseSync, actor: User, input: ProductInput
     throw new AppError(400, 'Initial stock cannot be negative');
   }
 
-  return runTransaction(db, () => {
-    validateUniqueBarcodes(db, unitBarcode, packBarcode, extraBarcodes);
+  return db.transaction(async (tx) => {
+    await validateUniqueBarcodes(tx, unitBarcode, packBarcode, extraBarcodes);
 
-    const res = db
-      .prepare(
-        `INSERT INTO products (
-          name_fr, name_ar, category_id, description, unit_barcode,
-          purchase_price_cents, unit_selling_price_cents, has_pack,
-          pack_barcode, pack_selling_price_cents, units_per_pack,
-          min_stock_qty, stock_qty, allow_decimal, expiration_date, is_active, is_favorite
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        nameFr,
-        nameAr,
-        input.category_id ?? null,
-        input.description?.trim() || null,
-        unitBarcode,
-        Math.round(input.purchase_price_cents),
-        Math.round(input.unit_selling_price_cents),
-        hasPack,
-        packBarcode,
-        packSellingPrice,
-        unitsPerPack,
-        minStock,
-        initialStock,
-        allowDecimal,
-        input.expiration_date?.trim() || null,
-        input.is_active === false || input.is_active === 0 ? 0 : 1,
-        input.is_favorite === true || input.is_favorite === 1 ? 1 : 0
-      );
+    const productId = await tx.insertReturningId(
+      `INSERT INTO products (
+        name_fr, name_ar, category_id, description, unit_barcode,
+        purchase_price_cents, unit_selling_price_cents, has_pack,
+        pack_barcode, pack_selling_price_cents, units_per_pack,
+        min_stock_qty, stock_qty, allow_decimal, expiration_date, is_active, is_favorite
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      nameFr,
+      nameAr,
+      input.category_id ?? null,
+      input.description?.trim() || null,
+      unitBarcode,
+      Math.round(input.purchase_price_cents),
+      Math.round(input.unit_selling_price_cents),
+      hasPack,
+      packBarcode,
+      packSellingPrice,
+      unitsPerPack,
+      minStock,
+      initialStock,
+      allowDecimal,
+      input.expiration_date?.trim() || null,
+      input.is_active === false || input.is_active === 0 ? 0 : 1,
+      input.is_favorite === true || input.is_favorite === 1 ? 1 : 0
+    );
 
-    const productId = Number(res.lastInsertRowid);
-    replaceExtraBarcodes(db, productId, extraBarcodes);
+    await replaceExtraBarcodes(tx, productId, extraBarcodes);
 
     if (initialStock > 0) {
-      db.prepare(
+      await tx.run(
         `INSERT INTO stock_movements (
           product_id, movement_type, quantity_delta, previous_stock, new_stock,
           reference_type, reference_id, user_id, user_name_snapshot, notes
-        ) VALUES (?, 'initial', ?, 0, ?, 'product', ?, ?, ?, 'Initial stock registration')`
-      ).run(productId, initialStock, initialStock, productId, actor.id, actor.full_name);
+        ) VALUES (?, 'initial', ?, 0, ?, 'product', ?, ?, ?, 'Initial stock registration')`,
+        productId,
+        initialStock,
+        initialStock,
+        productId,
+        actor.id,
+        actor.full_name
+      );
     }
 
-    logAudit(db, actor, 'CREATE_PRODUCT', 'product', productId, {
+    await logAudit(tx, actor, 'CREATE_PRODUCT', 'product', productId, {
       nameFr,
       unitBarcode,
       extraBarcodes,
       initialStock,
     });
-    return getProductById(db, productId)!;
+    return (await getProductById(tx, productId))!;
   });
 }
 
-export function updateProduct(
-  db: DatabaseSync,
+export async function updateProduct(
+  db: DbClient,
   actor: User,
   productId: number,
   input: Partial<ProductInput>,
   canEditPrice: boolean
-): Product {
-  return runTransaction(db, () => {
-    const existing = db.prepare('SELECT * FROM products WHERE id = ?').get(productId) as unknown as Product | undefined;
+): Promise<Product> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<Product>('SELECT * FROM products WHERE id = ?', productId);
     if (!existing) throw new AppError(404, 'Product not found');
 
     if (
@@ -831,23 +1038,20 @@ export function updateProduct(
       throw new AppError(400, 'Prices cannot be negative');
     }
 
-    const existingExtraBarcodes = getExtraBarcodesForProduct(db, productId);
+    const existingExtraBarcodes = await getExtraBarcodesForProduct(tx, productId);
     const extraBarcodes =
-      input.extra_barcodes !== undefined
-        ? normalizeExtraBarcodes(input.extra_barcodes)
-        : existingExtraBarcodes;
+      input.extra_barcodes !== undefined ? normalizeExtraBarcodes(input.extra_barcodes) : existingExtraBarcodes;
 
-    validateUniqueBarcodes(db, unitBarcode, packBarcode, extraBarcodes, productId);
+    await validateUniqueBarcodes(tx, unitBarcode, packBarcode, extraBarcodes, productId);
 
-    db.prepare(
+    await tx.run(
       `UPDATE products SET
         name_fr = ?, name_ar = ?, category_id = ?, description = ?, unit_barcode = ?,
         purchase_price_cents = ?, unit_selling_price_cents = ?, has_pack = ?,
         pack_barcode = ?, pack_selling_price_cents = ?, units_per_pack = ?,
         min_stock_qty = ?, allow_decimal = ?, expiration_date = ?, is_active = ?,
-        is_favorite = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(
+        is_favorite = ?, updated_at = ${tx.nowExpr()}
+       WHERE id = ?`,
       nameFr,
       nameAr || nameFr,
       input.category_id !== undefined ? input.category_id : existing.category_id,
@@ -868,33 +1072,36 @@ export function updateProduct(
     );
 
     if (input.extra_barcodes !== undefined) {
-      replaceExtraBarcodes(db, productId, extraBarcodes);
+      await replaceExtraBarcodes(tx, productId, extraBarcodes);
     }
 
-    logAudit(db, actor, 'UPDATE_PRODUCT', 'product', productId, { nameFr, extraBarcodes });
-    return getProductById(db, productId)!;
+    await logAudit(tx, actor, 'UPDATE_PRODUCT', 'product', productId, { nameFr, extraBarcodes });
+    return (await getProductById(tx, productId))!;
   });
 }
 
-export function deleteProduct(db: DatabaseSync, actor: User, productId: number): { deleted: true; id: number } {
-  return runTransaction(db, () => {
-    const existing = db
-      .prepare('SELECT id, name_fr, name_ar FROM products WHERE id = ?')
-      .get(productId) as { id: number; name_fr: string; name_ar: string } | undefined;
+export async function deleteProduct(
+  db: DbClient,
+  actor: User,
+  productId: number
+): Promise<{ deleted: true; id: number }> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<{ id: number; name_fr: string; name_ar: string }>(
+      'SELECT id, name_fr, name_ar FROM products WHERE id = ?',
+      productId
+    );
     if (!existing) {
       throw new AppError(404, 'Product not found', 'PRODUCT_NOT_FOUND');
     }
 
-    // Remove stock movement & barcode rows; historical sale_items, purchase_items, and return_items
-    // keep their stored snapshots while SQLite sets product_id to NULL via ON DELETE SET NULL.
-    db.prepare('DELETE FROM stock_movements WHERE product_id = ?').run(productId);
-    db.prepare('DELETE FROM product_barcodes WHERE product_id = ?').run(productId);
-    const res = db.prepare('DELETE FROM products WHERE id = ?').run(productId);
+    await tx.run('DELETE FROM stock_movements WHERE product_id = ?', productId);
+    await tx.run('DELETE FROM product_barcodes WHERE product_id = ?', productId);
+    const res = await tx.run('DELETE FROM products WHERE id = ?', productId);
     if (res.changes === 0) {
       throw new AppError(404, 'Product not found', 'PRODUCT_NOT_FOUND');
     }
 
-    logAudit(db, actor, 'DELETE_PRODUCT', 'product', productId, {
+    await logAudit(tx, actor, 'DELETE_PRODUCT', 'product', productId, {
       name_fr: existing.name_fr,
       name_ar: existing.name_ar,
       invoicesPreserved: true,
@@ -925,12 +1132,12 @@ interface ExistingProdLite {
   allow_decimal: number;
 }
 
-export function importProductsFromCsv(
-  db: DatabaseSync,
+export async function importProductsFromCsv(
+  db: DbClient,
   actor: User,
   input: CsvImportInput,
   canEditPrice: boolean
-): CsvImportResult {
+): Promise<CsvImportResult> {
   if (typeof input.csvText !== 'string' || !input.csvText.trim()) {
     throw new AppError(400, 'CSV content is required');
   }
@@ -950,13 +1157,11 @@ export function importProductsFromCsv(
     throw new AppError(400, 'CSV file contains no product rows');
   }
 
-  return runTransaction(db, () => {
+  return db.transaction(async (tx) => {
     const categoryMap = new Map<string, number>();
-    const existingCats = db.prepare('SELECT id, name_fr, name_ar FROM categories').all() as Array<{
-      id: number;
-      name_fr: string;
-      name_ar: string;
-    }>;
+    const existingCats = await tx.all<{ id: number; name_fr: string; name_ar: string }>(
+      'SELECT id, name_fr, name_ar FROM categories'
+    );
     let validDefaultCatId: number | null = null;
     for (const c of existingCats) {
       if (c.name_fr.trim()) categoryMap.set(c.name_fr.trim().toLowerCase(), c.id);
@@ -969,46 +1174,36 @@ export function importProductsFromCsv(
     const unitBarcodeMap = new Map<string, ExistingProdLite>();
     const packBarcodeMap = new Map<string, ExistingProdLite>();
     const extraBarcodeSet = new Set<string>();
-    const existingProds = db
-      .prepare(
-        `SELECT id, category_id, description, unit_barcode, pack_barcode,
-                purchase_price_cents, unit_selling_price_cents, stock_qty, allow_decimal
-         FROM products`
-      )
-      .all() as unknown as ExistingProdLite[];
+    const existingProds = await tx.all<ExistingProdLite>(
+      `SELECT id, category_id, description, unit_barcode, pack_barcode,
+              purchase_price_cents, unit_selling_price_cents, stock_qty, allow_decimal
+       FROM products`
+    );
     for (const p of existingProds) {
       if (p.unit_barcode) unitBarcodeMap.set(p.unit_barcode, p);
       if (p.pack_barcode) packBarcodeMap.set(p.pack_barcode, p);
     }
-    const existingExtraRows = db
-      .prepare('SELECT barcode FROM product_barcodes')
-      .all() as Array<{ barcode: string }>;
+    const existingExtraRows = await tx.all<{ barcode: string }>('SELECT barcode FROM product_barcodes');
     for (const r of existingExtraRows) {
       extraBarcodeSet.add(r.barcode);
     }
 
-    const insertCategoryStmt = db.prepare('INSERT INTO categories (name_fr, name_ar) VALUES (?, ?)');
-    const insertProductStmt = db.prepare(
-      `INSERT INTO products (
-        name_fr, name_ar, category_id, description, unit_barcode,
-        purchase_price_cents, unit_selling_price_cents, has_pack,
-        pack_barcode, pack_selling_price_cents, units_per_pack,
-        min_stock_qty, stock_qty, allow_decimal, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
-    );
-    const updateProductStmt = db.prepare(
-      `UPDATE products SET
-        name_fr = ?, name_ar = ?, category_id = ?, description = ?,
-        purchase_price_cents = ?, unit_selling_price_cents = ?,
-        stock_qty = ?, allow_decimal = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    );
-    const insertMovementStmt = db.prepare(
-      `INSERT INTO stock_movements (
-        product_id, movement_type, quantity_delta, previous_stock, new_stock,
-        reference_type, reference_id, user_id, user_name_snapshot, notes
-      ) VALUES (?, ?, ?, ?, ?, 'product', ?, ?, ?, ?)`
-    );
+    const insertCategorySql = 'INSERT INTO categories (name_fr, name_ar) VALUES (?, ?)';
+    const insertProductSql = `INSERT INTO products (
+      name_fr, name_ar, category_id, description, unit_barcode,
+      purchase_price_cents, unit_selling_price_cents, has_pack,
+      pack_barcode, pack_selling_price_cents, units_per_pack,
+      min_stock_qty, stock_qty, allow_decimal, is_active
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`;
+    const updateProductSql = `UPDATE products SET
+      name_fr = ?, name_ar = ?, category_id = ?, description = ?,
+      purchase_price_cents = ?, unit_selling_price_cents = ?,
+      stock_qty = ?, allow_decimal = ?, updated_at = ${tx.nowExpr()}
+     WHERE id = ?`;
+    const insertMovementSql = `INSERT INTO stock_movements (
+      product_id, movement_type, quantity_delta, previous_stock, new_stock,
+      reference_type, reference_id, user_id, user_name_snapshot, notes
+    ) VALUES (?, ?, ?, ?, ?, 'product', ?, ?, ?, ?)`;
 
     let created = 0;
     let updated = 0;
@@ -1035,8 +1230,7 @@ export function importProductsFromCsv(
         if (foundCatId !== undefined) {
           resolvedCatId = foundCatId;
         } else if (autoCreateCategories) {
-          const catRes = insertCategoryStmt.run(row.family, row.family);
-          const newCatId = Number(catRes.lastInsertRowid);
+          const newCatId = await tx.insertReturningId(insertCategorySql, row.family, row.family);
           categoryMap.set(key, newCatId);
           resolvedCatId = newCatId;
           categoriesCreated++;
@@ -1071,7 +1265,8 @@ export function importProductsFromCsv(
         const nextAllowDecimal =
           existing.allow_decimal || row.allow_decimal || !Number.isInteger(Math.abs(nextStock)) ? 1 : 0;
 
-        updateProductStmt.run(
+        await tx.run(
+          updateProductSql,
           row.name_fr,
           row.name_ar || row.name_fr,
           nextCatId,
@@ -1085,7 +1280,8 @@ export function importProductsFromCsv(
 
         if (importStock && nextStock !== existing.stock_qty) {
           const delta = roundQty(nextStock - existing.stock_qty);
-          insertMovementStmt.run(
+          await tx.run(
+            insertMovementSql,
             existing.id,
             'adjustment',
             delta,
@@ -1132,7 +1328,8 @@ export function importProductsFromCsv(
         const allowDecimal = row.allow_decimal || !Number.isInteger(Math.abs(initialStock)) ? 1 : 0;
         const minStock = row.min_stock_qty ?? 5;
 
-        const insertRes = insertProductStmt.run(
+        const newId = await tx.insertReturningId(
+          insertProductSql,
           row.name_fr,
           row.name_ar || row.name_fr,
           resolvedCatId,
@@ -1148,10 +1345,10 @@ export function importProductsFromCsv(
           initialStock,
           allowDecimal
         );
-        const newId = Number(insertRes.lastInsertRowid);
 
         if (initialStock !== 0) {
-          insertMovementStmt.run(
+          await tx.run(
+            insertMovementSql,
             newId,
             'initial',
             initialStock,
@@ -1181,7 +1378,7 @@ export function importProductsFromCsv(
       }
     }
 
-    logAudit(db, actor, 'IMPORT_PRODUCTS_CSV', 'product', null, {
+    await logAudit(tx, actor, 'IMPORT_PRODUCTS_CSV', 'product', null, {
       totalRows: parsed.rows.length,
       created,
       updated,
@@ -1206,8 +1403,8 @@ export function importProductsFromCsv(
 // INVENTORY & STOCK MOVEMENTS LEDGER (IMMUTABLE)
 // ============================================================================
 
-export function adjustStock(
-  db: DatabaseSync,
+export async function adjustStock(
+  db: DbClient,
   actor: User,
   input: {
     product_id: number;
@@ -1224,17 +1421,15 @@ export function adjustStock(
     throw new AppError(400, 'Invalid quantity');
   }
 
-  return runTransaction(db, () => {
-    const product = db.prepare('SELECT * FROM products WHERE id = ?').get(input.product_id) as unknown as
-      | Product
-      | undefined;
+  return db.transaction(async (tx) => {
+    const product = await tx.get<Product>('SELECT * FROM products WHERE id = ?', input.product_id);
     if (!product) throw new AppError(404, 'Product not found');
 
     if (!product.allow_decimal && !Number.isInteger(qty)) {
       throw new AppError(400, 'Decimal quantities are disabled for this product');
     }
 
-    const settings = getSettings(db);
+    const settings = await getSettings(tx);
     const allowNegative = settings.allow_negative_stock === 'true';
 
     let delta = 0;
@@ -1251,7 +1446,6 @@ export function adjustStock(
       delta = -qty;
       damagedDelta = qty;
     } else if (input.movement_type === 'adjustment') {
-      // For adjustment, quantity represents the target new stock level
       if (qty < 0 && !allowNegative) {
         throw new AppError(400, 'Target stock cannot be negative');
       }
@@ -1265,29 +1459,29 @@ export function adjustStock(
       throw new AppError(400, 'Insufficient stock for this operation', 'INSUFFICIENT_STOCK');
     }
 
-    db.prepare(
-      `UPDATE products SET stock_qty = ?, damaged_qty = damaged_qty + ?, updated_at = datetime('now') WHERE id = ?`
-    ).run(newStock, damagedDelta, product.id);
+    await tx.run(
+      `UPDATE products SET stock_qty = ?, damaged_qty = damaged_qty + ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
+      newStock,
+      damagedDelta,
+      product.id
+    );
 
-    const moveRes = db
-      .prepare(
-        `INSERT INTO stock_movements (
-          product_id, movement_type, quantity_delta, previous_stock, new_stock,
-          reference_type, reference_id, user_id, user_name_snapshot, notes
-        ) VALUES (?, ?, ?, ?, ?, 'manual', NULL, ?, ?, ?)`
-      )
-      .run(
-        product.id,
-        input.movement_type,
-        delta,
-        prevStock,
-        newStock,
-        actor.id,
-        actor.full_name,
-        input.notes?.trim() || null
-      );
+    const movementId = await tx.insertReturningId(
+      `INSERT INTO stock_movements (
+        product_id, movement_type, quantity_delta, previous_stock, new_stock,
+        reference_type, reference_id, user_id, user_name_snapshot, notes
+      ) VALUES (?, ?, ?, ?, ?, 'manual', NULL, ?, ?, ?)`,
+      product.id,
+      input.movement_type,
+      delta,
+      prevStock,
+      newStock,
+      actor.id,
+      actor.full_name,
+      input.notes?.trim() || null
+    );
 
-    logAudit(db, actor, 'STOCK_ADJUSTMENT', 'product', product.id, {
+    await logAudit(tx, actor, 'STOCK_ADJUSTMENT', 'product', product.id, {
       movement_type: input.movement_type,
       delta,
       prevStock,
@@ -1295,7 +1489,7 @@ export function adjustStock(
     });
 
     return {
-      movement_id: Number(moveRes.lastInsertRowid),
+      movement_id: movementId,
       product_id: product.id,
       previous_stock: prevStock,
       new_stock: newStock,
@@ -1304,24 +1498,23 @@ export function adjustStock(
   });
 }
 
-export function deleteAllProducts(
-  db: DatabaseSync,
+export async function deleteAllProducts(
+  db: DbClient,
   actor: User
-): { deletedCount: number } {
+): Promise<{ deletedCount: number }> {
   if (actor.role !== 'admin') {
     throw new AppError(403, 'Administrator access required', 'FORBIDDEN');
   }
 
-  return runTransaction(db, () => {
-    const countRow = db.prepare('SELECT COUNT(*) as cnt FROM products').get() as { cnt: number };
+  return db.transaction(async (tx) => {
+    const countRow = await tx.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM products');
     const deletedCount = Number(countRow?.cnt || 0);
 
-    // Clear inventory movement and barcode records, then delete products while preserving historical invoices via ON DELETE SET NULL
-    db.prepare('DELETE FROM stock_movements').run();
-    db.prepare('DELETE FROM product_barcodes').run();
-    db.prepare('DELETE FROM products').run();
+    await tx.run('DELETE FROM stock_movements');
+    await tx.run('DELETE FROM product_barcodes');
+    await tx.run('DELETE FROM products');
 
-    logAudit(db, actor, 'DELETE_ALL_PRODUCTS', 'product', 'ALL', {
+    await logAudit(tx, actor, 'DELETE_ALL_PRODUCTS', 'product', 'ALL', {
       deletedCount,
       invoicesPreserved: true,
     });
@@ -1330,37 +1523,33 @@ export function deleteAllProducts(
   });
 }
 
-export function resetAllStockToZero(
-  db: DatabaseSync,
+export async function resetAllStockToZero(
+  db: DbClient,
   actor: User
-): { affectedCount: number } {
+): Promise<{ affectedCount: number }> {
   if (actor.role !== 'admin') {
     throw new AppError(403, 'Administrator access required', 'FORBIDDEN');
   }
 
-  return runTransaction(db, () => {
-    const rows = db
-      .prepare('SELECT id, stock_qty FROM products WHERE stock_qty != 0')
-      .all() as Array<{ id: number; stock_qty: number }>;
+  return db.transaction(async (tx) => {
+    const rows = await tx.all<{ id: number; stock_qty: number }>(
+      'SELECT id, stock_qty FROM products WHERE stock_qty != 0'
+    );
 
-    const updateStmt = db.prepare(
-      `UPDATE products SET stock_qty = 0, updated_at = datetime('now') WHERE id = ?`
-    );
-    const insertMoveStmt = db.prepare(
-      `INSERT INTO stock_movements (
-        product_id, movement_type, quantity_delta, previous_stock, new_stock,
-        reference_type, reference_id, user_id, user_name_snapshot, notes
-      ) VALUES (?, 'adjustment', ?, ?, 0, 'system_reset', NULL, ?, ?, 'Reset all stock to 0')`
-    );
+    const updateSql = `UPDATE products SET stock_qty = 0, updated_at = ${tx.nowExpr()} WHERE id = ?`;
+    const insertMoveSql = `INSERT INTO stock_movements (
+      product_id, movement_type, quantity_delta, previous_stock, new_stock,
+      reference_type, reference_id, user_id, user_name_snapshot, notes
+    ) VALUES (?, 'adjustment', ?, ?, 0, 'system_reset', NULL, ?, ?, 'Reset all stock to 0')`;
 
     for (const row of rows) {
       const prevStock = roundQty(row.stock_qty);
       const delta = roundQty(-prevStock);
-      updateStmt.run(row.id);
-      insertMoveStmt.run(row.id, delta, prevStock, actor.id, actor.full_name);
+      await tx.run(updateSql, row.id);
+      await tx.run(insertMoveSql, row.id, delta, prevStock, actor.id, actor.full_name);
     }
 
-    logAudit(db, actor, 'RESET_ALL_STOCK', 'product', 'ALL', {
+    await logAudit(tx, actor, 'RESET_ALL_STOCK', 'product', 'ALL', {
       affectedCount: rows.length,
     });
 
@@ -1368,37 +1557,33 @@ export function resetAllStockToZero(
   });
 }
 
-export function resetNegativeStockToZero(
-  db: DatabaseSync,
+export async function resetNegativeStockToZero(
+  db: DbClient,
   actor: User
-): { affectedCount: number } {
+): Promise<{ affectedCount: number }> {
   if (actor.role !== 'admin') {
     throw new AppError(403, 'Administrator access required', 'FORBIDDEN');
   }
 
-  return runTransaction(db, () => {
-    const rows = db
-      .prepare('SELECT id, stock_qty FROM products WHERE stock_qty < 0')
-      .all() as Array<{ id: number; stock_qty: number }>;
+  return db.transaction(async (tx) => {
+    const rows = await tx.all<{ id: number; stock_qty: number }>(
+      'SELECT id, stock_qty FROM products WHERE stock_qty < 0'
+    );
 
-    const updateStmt = db.prepare(
-      `UPDATE products SET stock_qty = 0, updated_at = datetime('now') WHERE id = ?`
-    );
-    const insertMoveStmt = db.prepare(
-      `INSERT INTO stock_movements (
-        product_id, movement_type, quantity_delta, previous_stock, new_stock,
-        reference_type, reference_id, user_id, user_name_snapshot, notes
-      ) VALUES (?, 'adjustment', ?, ?, 0, 'system_reset', NULL, ?, ?, 'Reset negative stock to 0')`
-    );
+    const updateSql = `UPDATE products SET stock_qty = 0, updated_at = ${tx.nowExpr()} WHERE id = ?`;
+    const insertMoveSql = `INSERT INTO stock_movements (
+      product_id, movement_type, quantity_delta, previous_stock, new_stock,
+      reference_type, reference_id, user_id, user_name_snapshot, notes
+    ) VALUES (?, 'adjustment', ?, ?, 0, 'system_reset', NULL, ?, ?, 'Reset negative stock to 0')`;
 
     for (const row of rows) {
       const prevStock = roundQty(row.stock_qty);
       const delta = roundQty(-prevStock);
-      updateStmt.run(row.id);
-      insertMoveStmt.run(row.id, delta, prevStock, actor.id, actor.full_name);
+      await tx.run(updateSql, row.id);
+      await tx.run(insertMoveSql, row.id, delta, prevStock, actor.id, actor.full_name);
     }
 
-    logAudit(db, actor, 'RESET_NEGATIVE_STOCK', 'product', 'NEGATIVE', {
+    await logAudit(tx, actor, 'RESET_NEGATIVE_STOCK', 'product', 'NEGATIVE', {
       affectedCount: rows.length,
     });
 
@@ -1406,49 +1591,46 @@ export function resetNegativeStockToZero(
   });
 }
 
-export function listStockMovements(db: DatabaseSync, productId?: number, limit = 200) {
+export async function listStockMovements(db: DbClient, productId?: number, limit = 200) {
   if (productId) {
-    return db
-      .prepare(
-        `SELECT sm.*, p.name_fr as product_name_fr, p.name_ar as product_name_ar
-         FROM stock_movements sm
-         JOIN products p ON p.id = sm.product_id
-         WHERE sm.product_id = ?
-         ORDER BY sm.id DESC LIMIT ?`
-      )
-      .all(productId, limit);
-  }
-  return db
-    .prepare(
+    return db.all(
       `SELECT sm.*, p.name_fr as product_name_fr, p.name_ar as product_name_ar
        FROM stock_movements sm
        JOIN products p ON p.id = sm.product_id
-       ORDER BY sm.id DESC LIMIT ?`
-    )
-    .all(limit);
+       WHERE sm.product_id = ?
+       ORDER BY sm.id DESC LIMIT ?`,
+      productId,
+      limit
+    );
+  }
+  return db.all(
+    `SELECT sm.*, p.name_fr as product_name_fr, p.name_ar as product_name_ar
+     FROM stock_movements sm
+     JOIN products p ON p.id = sm.product_id
+     ORDER BY sm.id DESC LIMIT ?`,
+    limit
+  );
 }
 
 function escapeLikePattern(term: string): string {
   return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
-export function listInventoryStock(
-  db: DatabaseSync,
+export async function listInventoryStock(
+  db: DbClient,
   options: { search?: string; alertsOnly?: boolean; page?: number; pageSize?: number } = {}
-): PaginatedInventoryStock {
+): Promise<PaginatedInventoryStock> {
   const pageSize = Math.min(200, Math.max(1, Math.floor(Number(options.pageSize) || 50)));
   const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
 
-  const summary = db
-    .prepare(
-      `SELECT
-         COALESCE(SUM(CASE WHEN stock_qty > 0 THEN ROUND(stock_qty * purchase_price_cents) ELSE 0 END), 0) AS total_cost_valuation_cents,
-         COALESCE(SUM(CASE WHEN stock_qty > 0 THEN ROUND(stock_qty * unit_selling_price_cents) ELSE 0 END), 0) AS total_retail_valuation_cents,
-         COALESCE(SUM(CASE WHEN stock_qty <= min_stock_qty THEN 1 ELSE 0 END), 0) AS low_stock_count,
-         COUNT(*) AS total_products
-       FROM products`
-    )
-    .get() as unknown as InventoryStockSummary;
+  const summary = await db.get<InventoryStockSummary>(
+    `SELECT
+       COALESCE(SUM(CASE WHEN stock_qty > 0 THEN ${db.roundIntExpr('stock_qty * purchase_price_cents')} ELSE 0 END), 0) AS total_cost_valuation_cents,
+       COALESCE(SUM(CASE WHEN stock_qty > 0 THEN ${db.roundIntExpr('stock_qty * unit_selling_price_cents')} ELSE 0 END), 0) AS total_retail_valuation_cents,
+       COALESCE(SUM(CASE WHEN stock_qty <= min_stock_qty THEN 1 ELSE 0 END), 0) AS low_stock_count,
+       COUNT(*) AS total_products
+     FROM products`
+  );
 
   const clauses: string[] = [];
   const params: Array<string | number> = [];
@@ -1461,31 +1643,33 @@ export function listInventoryStock(
   if (rawSearch) {
     const likePattern = `%${escapeLikePattern(rawSearch)}%`;
     clauses.push(
-      `(LOWER(p.name_fr) LIKE ? ESCAPE '\\' OR LOWER(p.name_ar) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(p.unit_barcode, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(p.pack_barcode, '')) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM product_barcodes pb WHERE pb.product_id = p.id AND LOWER(pb.barcode) LIKE ? ESCAPE '\\'))`
+      `(${db.ilikeExpr('p.name_fr')} OR ${db.ilikeExpr('p.name_ar')} OR ${db.ilikeExpr('p.unit_barcode')} OR ${db.ilikeExpr('p.pack_barcode')} OR EXISTS (SELECT 1 FROM product_barcodes pb WHERE pb.product_id = p.id AND ${db.ilikeExpr('pb.barcode')}))`
     );
     params.push(likePattern, likePattern, likePattern, likePattern, likePattern);
   }
 
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const countRow = db
-    .prepare(`SELECT COUNT(*) AS total FROM products p ${whereSql}`)
-    .get(...params) as { total: number };
+  const countRow = await db.get<{ total: number }>(
+    `SELECT COUNT(*) AS total FROM products p ${whereSql}`,
+    ...params
+  );
   const total = Number(countRow?.total || 0);
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, totalPages);
   const offset = (page - 1) * pageSize;
 
-  const items = db
-    .prepare(
-      `SELECT p.id, p.name_fr, p.name_ar, p.unit_barcode, p.pack_barcode,
-              p.purchase_price_cents, p.unit_selling_price_cents, p.min_stock_qty,
-              p.stock_qty, p.damaged_qty, p.allow_decimal, p.expiration_date
-       FROM products p
-       ${whereSql}
-       ORDER BY p.id DESC
-       LIMIT ? OFFSET ?`
-    )
-    .all(...params, pageSize, offset) as unknown as InventoryStockItem[];
+  const items = await db.all<InventoryStockItem>(
+    `SELECT p.id, p.name_fr, p.name_ar, p.unit_barcode, p.pack_barcode,
+            p.purchase_price_cents, p.unit_selling_price_cents, p.min_stock_qty,
+            p.stock_qty, p.damaged_qty, p.allow_decimal, p.expiration_date
+     FROM products p
+     ${whereSql}
+     ORDER BY p.id DESC
+     LIMIT ? OFFSET ?`,
+    ...params,
+    pageSize,
+    offset
+  );
 
   return {
     summary: {
@@ -1502,10 +1686,10 @@ export function listInventoryStock(
   };
 }
 
-export function listStockMovementsPage(
-  db: DatabaseSync,
+export async function listStockMovementsPage(
+  db: DbClient,
   options: { productId?: number; search?: string; page?: number; pageSize?: number } = {}
-): PaginatedStockMovements {
+): Promise<PaginatedStockMovements> {
   const pageSize = Math.min(200, Math.max(1, Math.floor(Number(options.pageSize) || 50)));
   const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
 
@@ -1521,36 +1705,36 @@ export function listStockMovementsPage(
   if (rawSearch) {
     const likePattern = `%${escapeLikePattern(rawSearch)}%`;
     clauses.push(
-      `(LOWER(p.name_fr) LIKE ? ESCAPE '\\' OR LOWER(p.name_ar) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(sm.user_name_snapshot, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(sm.notes, '')) LIKE ? ESCAPE '\\')`
+      `(${db.ilikeExpr('p.name_fr')} OR ${db.ilikeExpr('p.name_ar')} OR ${db.ilikeExpr('sm.user_name_snapshot')} OR ${db.ilikeExpr('sm.notes')})`
     );
     params.push(likePattern, likePattern, likePattern, likePattern);
   }
 
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const countRow = db
-    .prepare(
-      `SELECT COUNT(*) AS total
-       FROM stock_movements sm
-       JOIN products p ON p.id = sm.product_id
-       ${whereSql}`
-    )
-    .get(...params) as { total: number };
+  const countRow = await db.get<{ total: number }>(
+    `SELECT COUNT(*) AS total
+     FROM stock_movements sm
+     JOIN products p ON p.id = sm.product_id
+     ${whereSql}`,
+    ...params
+  );
 
   const total = Number(countRow?.total || 0);
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(requestedPage, totalPages);
   const offset = (page - 1) * pageSize;
 
-  const items = db
-    .prepare(
-      `SELECT sm.*, p.name_fr as product_name_fr, p.name_ar as product_name_ar
-       FROM stock_movements sm
-       JOIN products p ON p.id = sm.product_id
-       ${whereSql}
-       ORDER BY sm.id DESC
-       LIMIT ? OFFSET ?`
-    )
-    .all(...params, pageSize, offset) as unknown as StockMovement[];
+  const items = await db.all<StockMovement>(
+    `SELECT sm.*, p.name_fr as product_name_fr, p.name_ar as product_name_ar
+     FROM stock_movements sm
+     JOIN products p ON p.id = sm.product_id
+     ${whereSql}
+     ORDER BY sm.id DESC
+     LIMIT ? OFFSET ?`,
+    ...params,
+    pageSize,
+    offset
+  );
 
   return {
     items,
@@ -1573,7 +1757,6 @@ export function computeExpectedCash(s: {
   cash_expenses_cents: number;
   supplier_payments_cents: number;
 }): number {
-  // Exact formula: Opening Cash (+ Float) + Cash Sales - Cash Returns - Cash Expenses - Supplier Payments
   return (
     s.opening_cash_cents +
     s.opening_float_cents +
@@ -1584,103 +1767,147 @@ export function computeExpectedCash(s: {
   );
 }
 
-export function getActiveCashSession(db: DatabaseSync): CashSession | null {
-  const row = db
-    .prepare("SELECT * FROM cash_sessions WHERE status = 'open' ORDER BY id DESC LIMIT 1")
-    .get() as unknown as CashSession | undefined;
+export async function getActiveCashSession(
+  db: DbClient,
+  terminalId = DEFAULT_TERMINAL.terminalId
+): Promise<CashSession | null> {
+  const cleanId = normalizeTerminalContext({ terminalId }).terminalId;
+  const row = await db.get<CashSession>(
+    "SELECT * FROM cash_sessions WHERE status = 'open' AND terminal_id = ? ORDER BY id DESC LIMIT 1",
+    cleanId
+  );
   if (!row) return null;
   row.expected_cash_cents = computeExpectedCash(row);
   return row;
 }
 
-export function listCashSessions(db: DatabaseSync, limit = 100): CashSession[] {
-  return db
-    .prepare('SELECT * FROM cash_sessions ORDER BY id DESC LIMIT ?')
-    .all(limit) as unknown as CashSession[];
+export async function listActiveCashSessions(db: DbClient): Promise<CashSession[]> {
+  const rows = await db.all<CashSession>(
+    "SELECT * FROM cash_sessions WHERE status = 'open' ORDER BY id DESC"
+  );
+  return rows.map((row) => ({
+    ...row,
+    expected_cash_cents: computeExpectedCash(row),
+  }));
 }
 
-export function openCashSession(
-  db: DatabaseSync,
+export async function listCashSessions(db: DbClient, limit = 100): Promise<CashSession[]> {
+  return db.all<CashSession>('SELECT * FROM cash_sessions ORDER BY id DESC LIMIT ?', limit);
+}
+
+export async function openCashSession(
+  db: DbClient,
   actor: User,
-  input: { opening_cash_cents: number; opening_float_cents?: number; notes?: string }
-): CashSession {
+  input: { opening_cash_cents: number; opening_float_cents?: number; notes?: string },
+  terminalCtx?: Partial<TerminalContext>
+): Promise<CashSession> {
   const openingCash = Math.round(Number(input.opening_cash_cents || 0));
   const openingFloat = Math.round(Number(input.opening_float_cents || 0));
   if (openingCash < 0 || openingFloat < 0) {
     throw new AppError(400, 'Opening balances cannot be negative');
   }
 
-  return runTransaction(db, () => {
-    const active = db.prepare("SELECT id FROM cash_sessions WHERE status = 'open'").get();
+  const terminal = normalizeTerminalContext(terminalCtx);
+
+  return db.transaction(async (tx) => {
+    const active = await tx.get(
+      "SELECT id FROM cash_sessions WHERE status = 'open' AND terminal_id = ?",
+      terminal.terminalId
+    );
     if (active) {
-      throw new AppError(409, 'A cash register session is already open', 'SESSION_ALREADY_OPEN');
+      throw new AppError(409, 'A cash register session is already open on this terminal', 'SESSION_ALREADY_OPEN');
     }
 
+    await upsertTerminalActivity(tx, terminal, actor, terminal.ipAddress);
+
     const expected = openingCash + openingFloat;
-    const res = db
-      .prepare(
-        `INSERT INTO cash_sessions (
-          user_id, user_name_snapshot, opening_cash_cents, opening_float_cents,
-          expected_cash_cents, status, notes
-        ) VALUES (?, ?, ?, ?, ?, 'open', ?)`
-      )
-      .run(actor.id, actor.full_name, openingCash, openingFloat, expected, input.notes?.trim() || null);
+    const sessionId = await tx.insertReturningId(
+      `INSERT INTO cash_sessions (
+        user_id, user_name_snapshot, terminal_id, terminal_name_snapshot,
+        opening_cash_cents, opening_float_cents, expected_cash_cents, status, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+      actor.id,
+      actor.full_name,
+      terminal.terminalId,
+      terminal.terminalName,
+      openingCash,
+      openingFloat,
+      expected,
+      input.notes?.trim() || null
+    );
 
-    const sessionId = Number(res.lastInsertRowid);
-    db.prepare(
+    await tx.run(
       `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
-       VALUES (?, 'opening', ?, 'cash_session', ?, ?, ?)`
-    ).run(sessionId, expected, sessionId, actor.id, input.notes?.trim() || 'Opening session');
+       VALUES (?, 'opening', ?, 'cash_session', ?, ?, ?)`,
+      sessionId,
+      expected,
+      sessionId,
+      actor.id,
+      input.notes?.trim() || 'Opening session'
+    );
 
-    logAudit(db, actor, 'OPEN_CASH_SESSION', 'cash_session', sessionId, { openingCash, openingFloat });
-    return db.prepare('SELECT * FROM cash_sessions WHERE id = ?').get(sessionId) as unknown as CashSession;
+    await logAudit(tx, actor, 'OPEN_CASH_SESSION', 'cash_session', sessionId, {
+      openingCash,
+      openingFloat,
+      terminalId: terminal.terminalId,
+    });
+    return (await tx.get<CashSession>('SELECT * FROM cash_sessions WHERE id = ?', sessionId))!;
   });
 }
 
-export function closeCashSession(
-  db: DatabaseSync,
+export async function closeCashSession(
+  db: DbClient,
   actor: User,
   sessionId: number,
   input: { actual_cash_cents: number; notes?: string }
-): CashSession {
+): Promise<CashSession> {
   const actualCash = Math.round(Number(input.actual_cash_cents));
   if (Number.isNaN(actualCash) || actualCash < 0) {
     throw new AppError(400, 'Actual counted cash must be zero or positive');
   }
 
-  return runTransaction(db, () => {
-    const session = db
-      .prepare('SELECT * FROM cash_sessions WHERE id = ?')
-      .get(sessionId) as unknown as CashSession | undefined;
+  return db.transaction(async (tx) => {
+    const session = await tx.get<CashSession>('SELECT * FROM cash_sessions WHERE id = ?', sessionId);
     if (!session) throw new AppError(404, 'Cash session not found');
     if (session.status !== 'open') throw new AppError(400, 'Cash session is already closed');
 
     const expected = computeExpectedCash(session);
     const difference = actualCash - expected;
 
-    db.prepare(
+    await tx.run(
       `UPDATE cash_sessions SET
         expected_cash_cents = ?,
         actual_cash_cents = ?,
         difference_cents = ?,
         status = 'closed',
-        closed_at = datetime('now'),
+        closed_at = ${tx.nowExpr()},
         notes = COALESCE(?, notes)
-       WHERE id = ?`
-    ).run(expected, actualCash, difference, input.notes?.trim() || null, sessionId);
-
-    db.prepare(
-      `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
-       VALUES (?, 'closing', ?, 'cash_session', ?, ?, ?)`
-    ).run(sessionId, actualCash, sessionId, actor.id, `Expected ${expected}, Actual ${actualCash}, Diff ${difference}`);
-
-    logAudit(db, actor, 'CLOSE_CASH_SESSION', 'cash_session', sessionId, {
+       WHERE id = ?`,
       expected,
       actualCash,
       difference,
+      input.notes?.trim() || null,
+      sessionId
+    );
+
+    await tx.run(
+      `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
+       VALUES (?, 'closing', ?, 'cash_session', ?, ?, ?)`,
+      sessionId,
+      actualCash,
+      sessionId,
+      actor.id,
+      `Expected ${expected}, Actual ${actualCash}, Diff ${difference}`
+    );
+
+    await logAudit(tx, actor, 'CLOSE_CASH_SESSION', 'cash_session', sessionId, {
+      expected,
+      actualCash,
+      difference,
+      terminalId: session.terminal_id,
     });
 
-    return db.prepare('SELECT * FROM cash_sessions WHERE id = ?').get(sessionId) as unknown as CashSession;
+    return (await tx.get<CashSession>('SELECT * FROM cash_sessions WHERE id = ?', sessionId))!;
   });
 }
 
@@ -1695,27 +1922,29 @@ export interface SaleLineInput {
   barcode_scanned?: string | null;
 }
 
-export function createSale(
-  db: DatabaseSync,
+export async function createSale(
+  db: DbClient,
   actor: User,
   input: { items: SaleLineInput[]; amount_received_cents: number },
-  lang: 'fr' | 'ar' = 'fr'
+  lang: 'fr' | 'ar' = 'fr',
+  terminalCtx?: Partial<TerminalContext>
 ) {
   if (!Array.isArray(input.items) || input.items.length === 0) {
     throw new AppError(400, 'Cart is empty');
   }
 
-  return runTransaction(db, () => {
-    const activeSession = getActiveCashSession(db);
+  const terminal = normalizeTerminalContext(terminalCtx);
+
+  return db.transaction(async (tx) => {
+    const activeSession = await getActiveCashSession(tx, terminal.terminalId);
     if (!activeSession) {
       throw new AppError(400, 'Open a cash register session before completing sales', 'NO_OPEN_CASH_SESSION');
     }
 
-    const settings = getSettings(db);
+    const settings = await getSettings(tx);
     const allowNegative = settings.allow_negative_stock === 'true';
     const prefix = settings.invoice_prefix || 'FAC';
 
-    // Validate all lines & accumulate base units required per product
     const requiredByProduct = new Map<number, number>();
     const preparedLines: Array<{
       product: Product;
@@ -1736,9 +1965,10 @@ export function createSale(
         throw new AppError(400, 'Quantity must be positive');
       }
 
-      const product = db
-        .prepare('SELECT * FROM products WHERE id = ? AND is_active = 1')
-        .get(item.product_id) as unknown as Product | undefined;
+      const product = await tx.get<Product>(
+        'SELECT * FROM products WHERE id = ? AND is_active = 1',
+        item.product_id
+      );
       if (!product) {
         throw new AppError(404, `Product #${item.product_id} not found or inactive`);
       }
@@ -1755,9 +1985,7 @@ export function createSale(
       }
 
       const unitsPerPackSnapshot = product.has_pack ? Math.max(1, product.units_per_pack) : 1;
-      const baseUnits = item.is_pack
-        ? roundQty(qty * Math.max(1, product.units_per_pack))
-        : qty;
+      const baseUnits = item.is_pack ? roundQty(qty * Math.max(1, product.units_per_pack)) : qty;
 
       let unitPrice = product.unit_selling_price_cents;
       let lineTotal = 0;
@@ -1787,13 +2015,12 @@ export function createSale(
       });
     }
 
-    // Stock consistency check across aggregated base units
     if (!allowNegative) {
       for (const [productId, needed] of requiredByProduct.entries()) {
-        const prod = db.prepare('SELECT name_fr, stock_qty FROM products WHERE id = ?').get(productId) as {
-          name_fr: string;
-          stock_qty: number;
-        };
+        const prod = (await tx.get<{ name_fr: string; stock_qty: number }>(
+          'SELECT name_fr, stock_qty FROM products WHERE id = ?',
+          productId
+        ))!;
         if (roundQty(prod.stock_qty) < needed) {
           throw new AppError(
             400,
@@ -1810,53 +2037,48 @@ export function createSale(
     }
     const changeCents = amountReceived - totalCents;
 
-    const invoiceNumber = nextSequenceNumber(db, 'sales', 'invoice_number', prefix);
-    const saleRes = db
-      .prepare(
-        `INSERT INTO sales (
-          invoice_number, user_id, cashier_name_snapshot, cash_session_id,
-          total_cents, amount_received_cents, change_cents, payment_method
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'cash')`
-      )
-      .run(
-        invoiceNumber,
-        actor.id,
-        actor.full_name,
-        activeSession.id,
-        totalCents,
-        amountReceived,
-        changeCents
-      );
-    const saleId = Number(saleRes.lastInsertRowid);
-
-    const insertItem = db.prepare(
-      `INSERT INTO sale_items (
-        sale_id, product_id, product_name_snapshot, barcode_scanned, is_pack,
-        units_per_pack_snapshot, qty, base_units_deducted, unit_price_cents,
-        unit_cost_cents_snapshot, line_total_cents
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    const invoiceNumber = await nextSequenceNumber(tx, 'sales', 'invoice_number', prefix);
+    const saleId = await tx.insertReturningId(
+      `INSERT INTO sales (
+        invoice_number, user_id, cashier_name_snapshot, cash_session_id,
+        terminal_id, terminal_name_snapshot, total_cents, amount_received_cents,
+        change_cents, payment_method
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'cash')`,
+      invoiceNumber,
+      actor.id,
+      actor.full_name,
+      activeSession.id,
+      terminal.terminalId,
+      terminal.terminalName,
+      totalCents,
+      amountReceived,
+      changeCents
     );
 
-    const updateStock = db.prepare(
-      `UPDATE products SET stock_qty = ?, updated_at = datetime('now') WHERE id = ?`
-    );
+    const insertItemSql = `INSERT INTO sale_items (
+      sale_id, product_id, product_name_snapshot, barcode_scanned, is_pack,
+      units_per_pack_snapshot, qty, base_units_deducted, unit_price_cents,
+      unit_cost_cents_snapshot, line_total_cents
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
-    const insertMove = db.prepare(
-      `INSERT INTO stock_movements (
-        product_id, movement_type, quantity_delta, previous_stock, new_stock,
-        reference_type, reference_id, user_id, user_name_snapshot, notes
-      ) VALUES (?, 'sale', ?, ?, ?, 'sale', ?, ?, ?, ?)`
-    );
+    const updateStockSql = `UPDATE products SET stock_qty = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`;
+
+    const insertMoveSql = `INSERT INTO stock_movements (
+      product_id, movement_type, quantity_delta, previous_stock, new_stock,
+      reference_type, reference_id, user_id, user_name_snapshot, notes
+    ) VALUES (?, 'sale', ?, ?, ?, 'sale', ?, ?, ?, ?)`;
 
     for (const line of preparedLines) {
-      const currentRow = db.prepare('SELECT stock_qty FROM products WHERE id = ?').get(line.product.id) as {
-        stock_qty: number;
-      };
+      const currentRow = (await tx.get<{ stock_qty: number }>(
+        'SELECT stock_qty FROM products WHERE id = ?',
+        line.product.id
+      ))!;
       const prevStock = roundQty(currentRow.stock_qty);
       const newStock = roundQty(prevStock - line.baseUnitsDeducted);
 
       const snapshotName = lang === 'ar' ? line.product.name_ar : line.product.name_fr;
-      insertItem.run(
+      await tx.run(
+        insertItemSql,
         saleId,
         line.product.id,
         snapshotName,
@@ -1870,8 +2092,9 @@ export function createSale(
         line.lineTotalCents
       );
 
-      updateStock.run(newStock, line.product.id);
-      insertMove.run(
+      await tx.run(updateStockSql, newStock, line.product.id);
+      await tx.run(
+        insertMoveSql,
         line.product.id,
         -line.baseUnitsDeducted,
         prevStock,
@@ -1883,37 +2106,46 @@ export function createSale(
       );
     }
 
-    // Update cash session totals
     const nextSales = activeSession.cash_sales_cents + totalCents;
     const nextExpected = computeExpectedCash({
       ...activeSession,
       cash_sales_cents: nextSales,
     });
-    db.prepare(
-      'UPDATE cash_sessions SET cash_sales_cents = ?, expected_cash_cents = ? WHERE id = ?'
-    ).run(nextSales, nextExpected, activeSession.id);
+    await tx.run(
+      'UPDATE cash_sessions SET cash_sales_cents = ?, expected_cash_cents = ? WHERE id = ?',
+      nextSales,
+      nextExpected,
+      activeSession.id
+    );
 
-    db.prepare(
+    await tx.run(
       `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
-       VALUES (?, 'sale', ?, 'sale', ?, ?, ?)`
-    ).run(activeSession.id, totalCents, saleId, actor.id, invoiceNumber);
+       VALUES (?, 'sale', ?, 'sale', ?, ?, ?)`,
+      activeSession.id,
+      totalCents,
+      saleId,
+      actor.id,
+      invoiceNumber
+    );
 
-    logAudit(db, actor, 'CREATE_SALE', 'sale', saleId, { invoiceNumber, totalCents });
+    await logAudit(tx, actor, 'CREATE_SALE', 'sale', saleId, {
+      invoiceNumber,
+      totalCents,
+      terminalId: terminal.terminalId,
+    });
 
-    return getSaleById(db, saleId);
+    return getSaleById(tx, saleId);
   });
 }
 
-export function listSales(db: DatabaseSync, limit = 150) {
-  return db
-    .prepare('SELECT * FROM sales ORDER BY id DESC LIMIT ?')
-    .all(limit);
+export async function listSales(db: DbClient, limit = 150) {
+  return db.all('SELECT * FROM sales ORDER BY id DESC LIMIT ?', limit);
 }
 
-export function getSaleById(db: DatabaseSync, saleId: number) {
-  const sale = db.prepare('SELECT * FROM sales WHERE id = ?').get(saleId);
+export async function getSaleById(db: DbClient, saleId: number) {
+  const sale = await db.get<Record<string, unknown>>('SELECT * FROM sales WHERE id = ?', saleId);
   if (!sale) throw new AppError(404, 'Sale invoice not found');
-  const items = db.prepare('SELECT * FROM sale_items WHERE sale_id = ?').all(saleId);
+  const items = await db.all('SELECT * FROM sale_items WHERE sale_id = ?', saleId);
   return { ...sale, items };
 }
 
@@ -1921,28 +2153,31 @@ export function getSaleById(db: DatabaseSync, saleId: number) {
 // RETURNS MANAGEMENT
 // ============================================================================
 
-export function createReturn(
-  db: DatabaseSync,
+export async function createReturn(
+  db: DbClient,
   actor: User,
   input: {
     items: Array<{ product_id: number; qty: number; condition: 'sellable' | 'damaged' }>;
     notes?: string;
   },
-  lang: 'fr' | 'ar' = 'fr'
+  lang: 'fr' | 'ar' = 'fr',
+  terminalCtx?: Partial<TerminalContext>
 ) {
   if (!Array.isArray(input.items) || input.items.length === 0) {
     throw new AppError(400, 'Return items list cannot be empty');
   }
 
-  return runTransaction(db, () => {
-    const activeSession = getActiveCashSession(db);
+  const terminal = normalizeTerminalContext(terminalCtx);
+
+  return db.transaction(async (tx) => {
+    const activeSession = await getActiveCashSession(tx, terminal.terminalId);
     if (!activeSession) {
       throw new AppError(400, 'Open a cash register session before processing returns', 'NO_OPEN_CASH_SESSION');
     }
 
-    const settings = getSettings(db);
+    const settings = await getSettings(tx);
     const prefix = settings.return_prefix || 'RET';
-    const returnNumber = nextSequenceNumber(db, 'return_invoices', 'return_number', prefix);
+    const returnNumber = await nextSequenceNumber(tx, 'return_invoices', 'return_number', prefix);
 
     let totalCents = 0;
     const prepared: Array<{
@@ -1960,9 +2195,7 @@ export function createReturn(
         throw new AppError(400, 'Invalid return condition');
       }
 
-      const product = db.prepare('SELECT * FROM products WHERE id = ?').get(item.product_id) as unknown as
-        | Product
-        | undefined;
+      const product = await tx.get<Product>('SELECT * FROM products WHERE id = ?', item.product_id);
       if (!product) throw new AppError(404, `Product #${item.product_id} not found`);
 
       if (!product.allow_decimal && !Number.isInteger(qty)) {
@@ -1980,36 +2213,40 @@ export function createReturn(
       });
     }
 
-    const retRes = db
-      .prepare(
-        `INSERT INTO return_invoices (
-          return_number, user_id, user_name_snapshot, cash_session_id, total_cents, notes
-        ) VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(returnNumber, actor.id, actor.full_name, activeSession.id, totalCents, input.notes?.trim() || null);
-    const returnId = Number(retRes.lastInsertRowid);
-
-    const insertItem = db.prepare(
-      `INSERT INTO return_items (
-        return_invoice_id, product_id, product_name_snapshot, qty, unit_price_cents, line_total_cents, condition
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+    const returnId = await tx.insertReturningId(
+      `INSERT INTO return_invoices (
+        return_number, user_id, user_name_snapshot, cash_session_id,
+        terminal_id, terminal_name_snapshot, total_cents, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      returnNumber,
+      actor.id,
+      actor.full_name,
+      activeSession.id,
+      terminal.terminalId,
+      terminal.terminalName,
+      totalCents,
+      input.notes?.trim() || null
     );
 
-    const insertMove = db.prepare(
-      `INSERT INTO stock_movements (
-        product_id, movement_type, quantity_delta, previous_stock, new_stock,
-        reference_type, reference_id, user_id, user_name_snapshot, notes
-      ) VALUES (?, ?, ?, ?, ?, 'return', ?, ?, ?, ?)`
-    );
+    const insertItemSql = `INSERT INTO return_items (
+      return_invoice_id, product_id, product_name_snapshot, qty, unit_price_cents, line_total_cents, condition
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+
+    const insertMoveSql = `INSERT INTO stock_movements (
+      product_id, movement_type, quantity_delta, previous_stock, new_stock,
+      reference_type, reference_id, user_id, user_name_snapshot, notes
+    ) VALUES (?, ?, ?, ?, ?, 'return', ?, ?, ?, ?)`;
 
     for (const line of prepared) {
-      const currentRow = db
-        .prepare('SELECT stock_qty, damaged_qty FROM products WHERE id = ?')
-        .get(line.product.id) as { stock_qty: number; damaged_qty: number };
+      const currentRow = (await tx.get<{ stock_qty: number; damaged_qty: number }>(
+        'SELECT stock_qty, damaged_qty FROM products WHERE id = ?',
+        line.product.id
+      ))!;
       const prevStock = roundQty(currentRow.stock_qty);
       const snapshotName = lang === 'ar' ? line.product.name_ar : line.product.name_fr;
 
-      insertItem.run(
+      await tx.run(
+        insertItemSql,
         returnId,
         line.product.id,
         snapshotName,
@@ -2021,11 +2258,13 @@ export function createReturn(
 
       if (line.condition === 'sellable') {
         const newStock = roundQty(prevStock + line.qty);
-        db.prepare(`UPDATE products SET stock_qty = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        await tx.run(
+          `UPDATE products SET stock_qty = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
           newStock,
           line.product.id
         );
-        insertMove.run(
+        await tx.run(
+          insertMoveSql,
           line.product.id,
           'return_sellable',
           line.qty,
@@ -2038,11 +2277,13 @@ export function createReturn(
         );
       } else {
         const newDamaged = roundQty(currentRow.damaged_qty + line.qty);
-        db.prepare(`UPDATE products SET damaged_qty = ?, updated_at = datetime('now') WHERE id = ?`).run(
+        await tx.run(
+          `UPDATE products SET damaged_qty = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
           newDamaged,
           line.product.id
         );
-        insertMove.run(
+        await tx.run(
+          insertMoveSql,
           line.product.id,
           'return_damaged',
           0,
@@ -2061,28 +2302,40 @@ export function createReturn(
       ...activeSession,
       cash_returns_cents: nextReturns,
     });
-    db.prepare(
-      'UPDATE cash_sessions SET cash_returns_cents = ?, expected_cash_cents = ? WHERE id = ?'
-    ).run(nextReturns, nextExpected, activeSession.id);
+    await tx.run(
+      'UPDATE cash_sessions SET cash_returns_cents = ?, expected_cash_cents = ? WHERE id = ?',
+      nextReturns,
+      nextExpected,
+      activeSession.id
+    );
 
-    db.prepare(
+    await tx.run(
       `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
-       VALUES (?, 'return', ?, 'return', ?, ?, ?)`
-    ).run(activeSession.id, -totalCents, returnId, actor.id, returnNumber);
+       VALUES (?, 'return', ?, 'return', ?, ?, ?)`,
+      activeSession.id,
+      -totalCents,
+      returnId,
+      actor.id,
+      returnNumber
+    );
 
-    logAudit(db, actor, 'CREATE_RETURN', 'return', returnId, { returnNumber, totalCents });
-    return getReturnById(db, returnId);
+    await logAudit(tx, actor, 'CREATE_RETURN', 'return', returnId, {
+      returnNumber,
+      totalCents,
+      terminalId: terminal.terminalId,
+    });
+    return getReturnById(tx, returnId);
   });
 }
 
-export function listReturns(db: DatabaseSync, limit = 150) {
-  return db.prepare('SELECT * FROM return_invoices ORDER BY id DESC LIMIT ?').all(limit);
+export async function listReturns(db: DbClient, limit = 150) {
+  return db.all('SELECT * FROM return_invoices ORDER BY id DESC LIMIT ?', limit);
 }
 
-export function getReturnById(db: DatabaseSync, id: number) {
-  const ret = db.prepare('SELECT * FROM return_invoices WHERE id = ?').get(id);
+export async function getReturnById(db: DbClient, id: number) {
+  const ret = await db.get<Record<string, unknown>>('SELECT * FROM return_invoices WHERE id = ?', id);
   if (!ret) throw new AppError(404, 'Return invoice not found');
-  const items = db.prepare('SELECT * FROM return_items WHERE return_invoice_id = ?').all(id);
+  const items = await db.all('SELECT * FROM return_items WHERE return_invoice_id = ?', id);
   return { ...ret, items };
 }
 
@@ -2090,12 +2343,12 @@ export function getReturnById(db: DatabaseSync, id: number) {
 // SUPPLIERS & PURCHASES
 // ============================================================================
 
-export function listSuppliers(db: DatabaseSync) {
-  return db.prepare('SELECT * FROM suppliers ORDER BY id DESC').all();
+export async function listSuppliers(db: DbClient) {
+  return db.all('SELECT * FROM suppliers ORDER BY id DESC');
 }
 
-export function createSupplier(
-  db: DatabaseSync,
+export async function createSupplier(
+  db: DbClient,
   actor: User,
   input: {
     name: string;
@@ -2110,43 +2363,43 @@ export function createSupplier(
   if (!name) throw new AppError(400, 'Supplier name is required');
   const opening = Math.round(Number(input.opening_balance_cents || 0));
 
-  return runTransaction(db, () => {
-    const res = db
-      .prepare(
-        `INSERT INTO suppliers (name, phone, address, email, notes, opening_balance_cents, current_balance_cents)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        name,
-        input.phone?.trim() || null,
-        input.address?.trim() || null,
-        input.email?.trim() || null,
-        input.notes?.trim() || null,
-        opening,
-        opening
-      );
-    const id = Number(res.lastInsertRowid);
-    logAudit(db, actor, 'CREATE_SUPPLIER', 'supplier', id, { name });
-    return db.prepare('SELECT * FROM suppliers WHERE id = ?').get(id);
+  return db.transaction(async (tx) => {
+    const id = await tx.insertReturningId(
+      `INSERT INTO suppliers (name, phone, address, email, notes, opening_balance_cents, current_balance_cents)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      name,
+      input.phone?.trim() || null,
+      input.address?.trim() || null,
+      input.email?.trim() || null,
+      input.notes?.trim() || null,
+      opening,
+      opening
+    );
+    await logAudit(tx, actor, 'CREATE_SUPPLIER', 'supplier', id, { name });
+    return tx.get('SELECT * FROM suppliers WHERE id = ?', id);
   });
 }
 
-export function updateSupplier(
-  db: DatabaseSync,
+export async function updateSupplier(
+  db: DbClient,
   actor: User,
   supplierId: number,
   input: { name?: string; phone?: string; address?: string; email?: string; notes?: string; is_active?: number }
 ) {
-  return runTransaction(db, () => {
-    const existing = db.prepare('SELECT * FROM suppliers WHERE id = ?').get(supplierId) as
-      | { name: string; phone: string | null; address: string | null; email: string | null; notes: string | null; is_active: number }
-      | undefined;
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<{
+      name: string;
+      phone: string | null;
+      address: string | null;
+      email: string | null;
+      notes: string | null;
+      is_active: number;
+    }>('SELECT * FROM suppliers WHERE id = ?', supplierId);
     if (!existing) throw new AppError(404, 'Supplier not found');
 
     const name = input.name?.trim() || existing.name;
-    db.prepare(
-      `UPDATE suppliers SET name = ?, phone = ?, address = ?, email = ?, notes = ?, is_active = ? WHERE id = ?`
-    ).run(
+    await tx.run(
+      `UPDATE suppliers SET name = ?, phone = ?, address = ?, email = ?, notes = ?, is_active = ? WHERE id = ?`,
       name,
       input.phone !== undefined ? input.phone?.trim() || null : existing.phone,
       input.address !== undefined ? input.address?.trim() || null : existing.address,
@@ -2155,25 +2408,27 @@ export function updateSupplier(
       input.is_active !== undefined ? (input.is_active ? 1 : 0) : existing.is_active,
       supplierId
     );
-    logAudit(db, actor, 'UPDATE_SUPPLIER', 'supplier', supplierId, { name });
-    return db.prepare('SELECT * FROM suppliers WHERE id = ?').get(supplierId);
+    await logAudit(tx, actor, 'UPDATE_SUPPLIER', 'supplier', supplierId, { name });
+    return tx.get('SELECT * FROM suppliers WHERE id = ?', supplierId);
   });
 }
 
-export function getSupplierStatement(db: DatabaseSync, supplierId: number) {
-  const supplier = db.prepare('SELECT * FROM suppliers WHERE id = ?').get(supplierId);
+export async function getSupplierStatement(db: DbClient, supplierId: number) {
+  const supplier = await db.get('SELECT * FROM suppliers WHERE id = ?', supplierId);
   if (!supplier) throw new AppError(404, 'Supplier not found');
-  const invoices = db
-    .prepare('SELECT * FROM purchase_invoices WHERE supplier_id = ? ORDER BY invoice_date DESC, id DESC')
-    .all(supplierId);
-  const payments = db
-    .prepare('SELECT * FROM supplier_payments WHERE supplier_id = ? ORDER BY payment_date DESC, id DESC')
-    .all(supplierId);
+  const invoices = await db.all(
+    'SELECT * FROM purchase_invoices WHERE supplier_id = ? ORDER BY invoice_date DESC, id DESC',
+    supplierId
+  );
+  const payments = await db.all(
+    'SELECT * FROM supplier_payments WHERE supplier_id = ? ORDER BY payment_date DESC, id DESC',
+    supplierId
+  );
   return { supplier, invoices, payments };
 }
 
-export function createPurchaseInvoice(
-  db: DatabaseSync,
+export async function createPurchaseInvoice(
+  db: DbClient,
   actor: User,
   input: {
     supplier_id: number;
@@ -2183,32 +2438,38 @@ export function createPurchaseInvoice(
     pay_from_cash_register?: boolean;
     notes?: string;
     items: Array<{ product_id: number; qty: number; unit_cost_cents: number }>;
-  }
+  },
+  terminalCtx?: Partial<TerminalContext>
 ) {
   if (!Array.isArray(input.items) || input.items.length === 0) {
     throw new AppError(400, 'Purchase invoice must contain at least one item');
   }
 
-  return runTransaction(db, () => {
-    const supplier = db.prepare('SELECT * FROM suppliers WHERE id = ?').get(input.supplier_id) as
-      | { id: number; name: string; current_balance_cents: number }
-      | undefined;
+  const terminal = normalizeTerminalContext(terminalCtx);
+
+  return db.transaction(async (tx) => {
+    const supplier = await tx.get<{ id: number; name: string; current_balance_cents: number }>(
+      'SELECT * FROM suppliers WHERE id = ?',
+      input.supplier_id
+    );
     if (!supplier) throw new AppError(404, 'Supplier not found');
 
     const supplierRef = input.supplier_ref?.trim() || null;
     if (supplierRef) {
-      const dupRef = db
-        .prepare('SELECT id FROM purchase_invoices WHERE supplier_id = ? AND supplier_ref = ?')
-        .get(supplier.id, supplierRef);
+      const dupRef = await tx.get(
+        'SELECT id FROM purchase_invoices WHERE supplier_id = ? AND supplier_ref = ?',
+        supplier.id,
+        supplierRef
+      );
       if (dupRef) {
         throw new AppError(409, 'Duplicate supplier invoice reference', 'DUPLICATE_PURCHASE_REF');
       }
     }
 
-    const settings = getSettings(db);
+    const settings = await getSettings(tx);
     const prefix = settings.purchase_prefix || 'ACH';
     const costingPolicy = settings.costing_policy || 'last_cost';
-    const invoiceNumber = nextSequenceNumber(db, 'purchase_invoices', 'invoice_number', prefix);
+    const invoiceNumber = await nextSequenceNumber(tx, 'purchase_invoices', 'invoice_number', prefix);
     const invoiceDate = input.invoice_date?.slice(0, 10) || todayISO();
 
     let totalCents = 0;
@@ -2225,9 +2486,7 @@ export function createPurchaseInvoice(
       if (Number.isNaN(qty) || qty <= 0) throw new AppError(400, 'Purchase quantity must be positive');
       if (Number.isNaN(unitCost) || unitCost < 0) throw new AppError(400, 'Purchase cost cannot be negative');
 
-      const product = db.prepare('SELECT * FROM products WHERE id = ?').get(item.product_id) as unknown as
-        | Product
-        | undefined;
+      const product = await tx.get<Product>('SELECT * FROM products WHERE id = ?', item.product_id);
       if (!product) throw new AppError(404, `Product #${item.product_id} not found`);
 
       const lineTotal = Math.round(qty * unitCost);
@@ -2242,46 +2501,42 @@ export function createPurchaseInvoice(
     const remainingCents = totalCents - paidCents;
     const status = remainingCents === 0 ? 'paid' : paidCents > 0 ? 'partial' : 'unpaid';
 
-    const activeSession = paidCents > 0 && input.pay_from_cash_register !== false ? getActiveCashSession(db) : null;
+    const activeSession =
+      paidCents > 0 && input.pay_from_cash_register !== false
+        ? await getActiveCashSession(tx, terminal.terminalId)
+        : null;
 
-    const invRes = db
-      .prepare(
-        `INSERT INTO purchase_invoices (
-          invoice_number, supplier_id, supplier_ref, user_id, total_cents,
-          paid_cents, remaining_cents, costing_policy, status, invoice_date, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        invoiceNumber,
-        supplier.id,
-        supplierRef,
-        actor.id,
-        totalCents,
-        paidCents,
-        remainingCents,
-        costingPolicy,
-        status,
-        invoiceDate,
-        input.notes?.trim() || null
-      );
-    const purchaseId = Number(invRes.lastInsertRowid);
+    const purchaseId = await tx.insertReturningId(
+      `INSERT INTO purchase_invoices (
+        invoice_number, supplier_id, supplier_ref, user_id, total_cents,
+        paid_cents, remaining_cents, costing_policy, status, invoice_date, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      invoiceNumber,
+      supplier.id,
+      supplierRef,
+      actor.id,
+      totalCents,
+      paidCents,
+      remainingCents,
+      costingPolicy,
+      status,
+      invoiceDate,
+      input.notes?.trim() || null
+    );
 
-    const insertItem = db.prepare(
-      `INSERT INTO purchase_items (
-        purchase_invoice_id, product_id, product_name_snapshot, qty, unit_cost_cents, line_total_cents
-      ) VALUES (?, ?, ?, ?, ?, ?)`
-    );
-    const insertMove = db.prepare(
-      `INSERT INTO stock_movements (
-        product_id, movement_type, quantity_delta, previous_stock, new_stock,
-        reference_type, reference_id, user_id, user_name_snapshot, notes
-      ) VALUES (?, 'purchase', ?, ?, ?, 'purchase', ?, ?, ?, ?)`
-    );
+    const insertItemSql = `INSERT INTO purchase_items (
+      purchase_invoice_id, product_id, product_name_snapshot, qty, unit_cost_cents, line_total_cents
+    ) VALUES (?, ?, ?, ?, ?, ?)`;
+    const insertMoveSql = `INSERT INTO stock_movements (
+      product_id, movement_type, quantity_delta, previous_stock, new_stock,
+      reference_type, reference_id, user_id, user_name_snapshot, notes
+    ) VALUES (?, 'purchase', ?, ?, ?, 'purchase', ?, ?, ?, ?)`;
 
     for (const line of prepared) {
-      const current = db
-        .prepare('SELECT stock_qty, purchase_price_cents FROM products WHERE id = ?')
-        .get(line.product.id) as { stock_qty: number; purchase_price_cents: number };
+      const current = (await tx.get<{ stock_qty: number; purchase_price_cents: number }>(
+        'SELECT stock_qty, purchase_price_cents FROM products WHERE id = ?',
+        line.product.id
+      ))!;
       const prevStock = roundQty(current.stock_qty);
       const newStock = roundQty(prevStock + line.qty);
 
@@ -2300,7 +2555,8 @@ export function createPurchaseInvoice(
         }
       }
 
-      insertItem.run(
+      await tx.run(
+        insertItemSql,
         purchaseId,
         line.product.id,
         line.product.name_fr,
@@ -2308,11 +2564,15 @@ export function createPurchaseInvoice(
         line.unitCostCents,
         line.lineTotalCents
       );
-      db.prepare(
-        `UPDATE products SET stock_qty = ?, purchase_price_cents = ?, updated_at = datetime('now') WHERE id = ?`
-      ).run(newStock, nextCost, line.product.id);
+      await tx.run(
+        `UPDATE products SET stock_qty = ?, purchase_price_cents = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
+        newStock,
+        nextCost,
+        line.product.id
+      );
 
-      insertMove.run(
+      await tx.run(
+        insertMoveSql,
         line.product.id,
         line.qty,
         prevStock,
@@ -2324,30 +2584,27 @@ export function createPurchaseInvoice(
       );
     }
 
-    // Add unpaid debt to supplier balance
     if (remainingCents > 0) {
-      db.prepare('UPDATE suppliers SET current_balance_cents = current_balance_cents + ? WHERE id = ?').run(
+      await tx.run(
+        'UPDATE suppliers SET current_balance_cents = current_balance_cents + ? WHERE id = ?',
         remainingCents,
         supplier.id
       );
     }
 
     if (paidCents > 0) {
-      const payRes = db
-        .prepare(
-          `INSERT INTO supplier_payments (
-            supplier_id, purchase_invoice_id, user_id, cash_session_id, amount_cents, payment_date, notes
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          supplier.id,
-          purchaseId,
-          actor.id,
-          activeSession?.id ?? null,
-          paidCents,
-          invoiceDate,
-          `Initial payment for ${invoiceNumber}`
-        );
+      const payId = await tx.insertReturningId(
+        `INSERT INTO supplier_payments (
+          supplier_id, purchase_invoice_id, user_id, cash_session_id, amount_cents, payment_date, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        supplier.id,
+        purchaseId,
+        actor.id,
+        activeSession?.id ?? null,
+        paidCents,
+        invoiceDate,
+        `Initial payment for ${invoiceNumber}`
+      );
 
       if (activeSession) {
         const nextSupPay = activeSession.supplier_payments_cents + paidCents;
@@ -2355,18 +2612,26 @@ export function createPurchaseInvoice(
           ...activeSession,
           supplier_payments_cents: nextSupPay,
         });
-        db.prepare(
-          'UPDATE cash_sessions SET supplier_payments_cents = ?, expected_cash_cents = ? WHERE id = ?'
-        ).run(nextSupPay, nextExpected, activeSession.id);
+        await tx.run(
+          'UPDATE cash_sessions SET supplier_payments_cents = ?, expected_cash_cents = ? WHERE id = ?',
+          nextSupPay,
+          nextExpected,
+          activeSession.id
+        );
 
-        db.prepare(
+        await tx.run(
           `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
-           VALUES (?, 'supplier_payment', ?, 'supplier_payment', ?, ?, ?)`
-        ).run(activeSession.id, -paidCents, Number(payRes.lastInsertRowid), actor.id, `${invoiceNumber} (${supplier.name})`);
+           VALUES (?, 'supplier_payment', ?, 'supplier_payment', ?, ?, ?)`,
+          activeSession.id,
+          -paidCents,
+          payId,
+          actor.id,
+          `${invoiceNumber} (${supplier.name})`
+        );
       }
     }
 
-    logAudit(db, actor, 'CREATE_PURCHASE', 'purchase_invoice', purchaseId, {
+    await logAudit(tx, actor, 'CREATE_PURCHASE', 'purchase_invoice', purchaseId, {
       invoiceNumber,
       supplierId: supplier.id,
       totalCents,
@@ -2374,39 +2639,37 @@ export function createPurchaseInvoice(
       remainingCents,
     });
 
-    return getPurchaseById(db, purchaseId);
+    return getPurchaseById(tx, purchaseId);
   });
 }
 
-export function listPurchases(db: DatabaseSync, limit = 150) {
-  return db
-    .prepare(
-      `SELECT pi.*, s.name as supplier_name, u.full_name as user_name
-       FROM purchase_invoices pi
-       JOIN suppliers s ON s.id = pi.supplier_id
-       JOIN users u ON u.id = pi.user_id
-       ORDER BY pi.id DESC LIMIT ?`
-    )
-    .all(limit);
+export async function listPurchases(db: DbClient, limit = 150) {
+  return db.all(
+    `SELECT pi.*, s.name as supplier_name, u.full_name as user_name
+     FROM purchase_invoices pi
+     JOIN suppliers s ON s.id = pi.supplier_id
+     JOIN users u ON u.id = pi.user_id
+     ORDER BY pi.id DESC LIMIT ?`,
+    limit
+  );
 }
 
-export function getPurchaseById(db: DatabaseSync, id: number) {
-  const inv = db
-    .prepare(
-      `SELECT pi.*, s.name as supplier_name, u.full_name as user_name
-       FROM purchase_invoices pi
-       JOIN suppliers s ON s.id = pi.supplier_id
-       JOIN users u ON u.id = pi.user_id
-       WHERE pi.id = ?`
-    )
-    .get(id);
+export async function getPurchaseById(db: DbClient, id: number) {
+  const inv = await db.get<Record<string, unknown>>(
+    `SELECT pi.*, s.name as supplier_name, u.full_name as user_name
+     FROM purchase_invoices pi
+     JOIN suppliers s ON s.id = pi.supplier_id
+     JOIN users u ON u.id = pi.user_id
+     WHERE pi.id = ?`,
+    id
+  );
   if (!inv) throw new AppError(404, 'Purchase invoice not found');
-  const items = db.prepare('SELECT * FROM purchase_items WHERE purchase_invoice_id = ?').all(id);
+  const items = await db.all('SELECT * FROM purchase_items WHERE purchase_invoice_id = ?', id);
   return { ...inv, items };
 }
 
-export function recordSupplierPayment(
-  db: DatabaseSync,
+export async function recordSupplierPayment(
+  db: DbClient,
   actor: User,
   input: {
     supplier_id: number;
@@ -2415,25 +2678,29 @@ export function recordSupplierPayment(
     payment_date?: string;
     pay_from_cash_register?: boolean;
     notes?: string;
-  }
+  },
+  terminalCtx?: Partial<TerminalContext>
 ) {
   const amount = Math.round(Number(input.amount_cents));
   if (Number.isNaN(amount) || amount <= 0) {
     throw new AppError(400, 'Payment amount must be positive');
   }
 
-  return runTransaction(db, () => {
-    const supplier = db.prepare('SELECT * FROM suppliers WHERE id = ?').get(input.supplier_id) as
-      | { id: number; name: string; current_balance_cents: number }
-      | undefined;
+  const terminal = normalizeTerminalContext(terminalCtx);
+
+  return db.transaction(async (tx) => {
+    const supplier = await tx.get<{ id: number; name: string; current_balance_cents: number }>(
+      'SELECT * FROM suppliers WHERE id = ?',
+      input.supplier_id
+    );
     if (!supplier) throw new AppError(404, 'Supplier not found');
 
     if (input.purchase_invoice_id) {
-      const inv = db
-        .prepare('SELECT * FROM purchase_invoices WHERE id = ? AND supplier_id = ?')
-        .get(input.purchase_invoice_id, supplier.id) as
-        | { id: number; paid_cents: number; remaining_cents: number; total_cents: number }
-        | undefined;
+      const inv = await tx.get<{ id: number; paid_cents: number; remaining_cents: number; total_cents: number }>(
+        'SELECT * FROM purchase_invoices WHERE id = ? AND supplier_id = ?',
+        input.purchase_invoice_id,
+        supplier.id
+      );
       if (!inv) throw new AppError(404, 'Purchase invoice not found for this supplier');
       if (amount > inv.remaining_cents) {
         throw new AppError(400, 'Payment exceeds invoice remaining debt');
@@ -2441,32 +2708,34 @@ export function recordSupplierPayment(
       const nextPaid = inv.paid_cents + amount;
       const nextRem = inv.remaining_cents - amount;
       const nextStatus = nextRem === 0 ? 'paid' : 'partial';
-      db.prepare(
-        'UPDATE purchase_invoices SET paid_cents = ?, remaining_cents = ?, status = ? WHERE id = ?'
-      ).run(nextPaid, nextRem, nextStatus, inv.id);
+      await tx.run(
+        'UPDATE purchase_invoices SET paid_cents = ?, remaining_cents = ?, status = ? WHERE id = ?',
+        nextPaid,
+        nextRem,
+        nextStatus,
+        inv.id
+      );
     }
 
-    const activeSession = input.pay_from_cash_register !== false ? getActiveCashSession(db) : null;
+    const activeSession =
+      input.pay_from_cash_register !== false ? await getActiveCashSession(tx, terminal.terminalId) : null;
     const payDate = input.payment_date?.slice(0, 10) || todayISO();
 
-    const payRes = db
-      .prepare(
-        `INSERT INTO supplier_payments (
-          supplier_id, purchase_invoice_id, user_id, cash_session_id, amount_cents, payment_date, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        supplier.id,
-        input.purchase_invoice_id ?? null,
-        actor.id,
-        activeSession?.id ?? null,
-        amount,
-        payDate,
-        input.notes?.trim() || null
-      );
-    const paymentId = Number(payRes.lastInsertRowid);
+    const paymentId = await tx.insertReturningId(
+      `INSERT INTO supplier_payments (
+        supplier_id, purchase_invoice_id, user_id, cash_session_id, amount_cents, payment_date, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      supplier.id,
+      input.purchase_invoice_id ?? null,
+      actor.id,
+      activeSession?.id ?? null,
+      amount,
+      payDate,
+      input.notes?.trim() || null
+    );
 
-    db.prepare('UPDATE suppliers SET current_balance_cents = current_balance_cents - ? WHERE id = ?').run(
+    await tx.run(
+      'UPDATE suppliers SET current_balance_cents = current_balance_cents - ? WHERE id = ?',
       amount,
       supplier.id
     );
@@ -2477,22 +2746,30 @@ export function recordSupplierPayment(
         ...activeSession,
         supplier_payments_cents: nextSupPay,
       });
-      db.prepare(
-        'UPDATE cash_sessions SET supplier_payments_cents = ?, expected_cash_cents = ? WHERE id = ?'
-      ).run(nextSupPay, nextExpected, activeSession.id);
+      await tx.run(
+        'UPDATE cash_sessions SET supplier_payments_cents = ?, expected_cash_cents = ? WHERE id = ?',
+        nextSupPay,
+        nextExpected,
+        activeSession.id
+      );
 
-      db.prepare(
+      await tx.run(
         `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
-         VALUES (?, 'supplier_payment', ?, 'supplier_payment', ?, ?, ?)`
-      ).run(activeSession.id, -amount, paymentId, actor.id, input.notes?.trim() || `Supplier ${supplier.name}`);
+         VALUES (?, 'supplier_payment', ?, 'supplier_payment', ?, ?, ?)`,
+        activeSession.id,
+        -amount,
+        paymentId,
+        actor.id,
+        input.notes?.trim() || `Supplier ${supplier.name}`
+      );
     }
 
-    logAudit(db, actor, 'SUPPLIER_PAYMENT', 'supplier_payment', paymentId, {
+    await logAudit(tx, actor, 'SUPPLIER_PAYMENT', 'supplier_payment', paymentId, {
       supplierId: supplier.id,
       amount,
     });
 
-    return db.prepare('SELECT * FROM supplier_payments WHERE id = ?').get(paymentId);
+    return tx.get('SELECT * FROM supplier_payments WHERE id = ?', paymentId);
   });
 }
 
@@ -2500,7 +2777,10 @@ export function recordSupplierPayment(
 // EXPENSES
 // ============================================================================
 
-export function listExpenses(db: DatabaseSync, filters?: { startDate?: string; endDate?: string; category?: string }) {
+export async function listExpenses(
+  db: DbClient,
+  filters?: { startDate?: string; endDate?: string; category?: string }
+) {
   const clauses: string[] = [];
   const params: Array<string | number> = [];
 
@@ -2518,19 +2798,18 @@ export function listExpenses(db: DatabaseSync, filters?: { startDate?: string; e
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  return db
-    .prepare(
-      `SELECT e.*, u.full_name as user_name
-       FROM expenses e
-       JOIN users u ON u.id = e.user_id
-       ${where}
-       ORDER BY e.expense_date DESC, e.id DESC`
-    )
-    .all(...params);
+  return db.all(
+    `SELECT e.*, u.full_name as user_name
+     FROM expenses e
+     JOIN users u ON u.id = e.user_id
+     ${where}
+     ORDER BY e.expense_date DESC, e.id DESC`,
+    ...params
+  );
 }
 
-export function createExpense(
-  db: DatabaseSync,
+export async function createExpense(
+  db: DbClient,
   actor: User,
   input: {
     category: ExpenseCategory;
@@ -2539,7 +2818,8 @@ export function createExpense(
     expense_date?: string;
     deduct_from_cash_register?: boolean;
     supplier_id?: number;
-  }
+  },
+  terminalCtx?: Partial<TerminalContext>
 ) {
   const amount = Math.round(Number(input.amount_cents));
   if (Number.isNaN(amount) || amount <= 0) throw new AppError(400, 'Expense amount must be positive');
@@ -2560,44 +2840,50 @@ export function createExpense(
     throw new AppError(400, 'Invalid expense category');
   }
 
-  // If category is supplier_payment and supplier_id is supplied, integrate without double-counting
-  if (input.category === 'supplier_payment' && input.supplier_id) {
-    const payment = recordSupplierPayment(db, actor, {
-      supplier_id: input.supplier_id,
-      amount_cents: amount,
-      payment_date: input.expense_date,
-      pay_from_cash_register: input.deduct_from_cash_register,
-      notes: desc,
-    }) as { id: number; cash_session_id: number | null };
+  const terminal = normalizeTerminalContext(terminalCtx);
 
-    // Record linked reference row in expenses (excluded from general cash_expenses_cents & financial expense double-count)
-    const expRes = db
-      .prepare(
-        `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, supplier_payment_id)
-         VALUES ('supplier_payment', ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        amount,
-        desc,
-        input.expense_date?.slice(0, 10) || todayISO(),
-        actor.id,
-        payment.cash_session_id,
-        payment.id
-      );
-    return db.prepare('SELECT * FROM expenses WHERE id = ?').get(Number(expRes.lastInsertRowid));
+  if (input.category === 'supplier_payment' && input.supplier_id) {
+    const payment = (await recordSupplierPayment(
+      db,
+      actor,
+      {
+        supplier_id: input.supplier_id,
+        amount_cents: amount,
+        payment_date: input.expense_date,
+        pay_from_cash_register: input.deduct_from_cash_register,
+        notes: desc,
+      },
+      terminal
+    )) as { id: number; cash_session_id: number | null };
+
+    const expenseId = await db.insertReturningId(
+      `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, supplier_payment_id)
+       VALUES ('supplier_payment', ?, ?, ?, ?, ?, ?)`,
+      amount,
+      desc,
+      input.expense_date?.slice(0, 10) || todayISO(),
+      actor.id,
+      payment.cash_session_id,
+      payment.id
+    );
+    return db.get('SELECT * FROM expenses WHERE id = ?', expenseId);
   }
 
-  return runTransaction(db, () => {
-    const activeSession = input.deduct_from_cash_register !== false ? getActiveCashSession(db) : null;
+  return db.transaction(async (tx) => {
+    const activeSession =
+      input.deduct_from_cash_register !== false ? await getActiveCashSession(tx, terminal.terminalId) : null;
     const expDate = input.expense_date?.slice(0, 10) || todayISO();
 
-    const res = db
-      .prepare(
-        `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, supplier_payment_id)
-         VALUES (?, ?, ?, ?, ?, ?, NULL)`
-      )
-      .run(input.category, amount, desc, expDate, actor.id, activeSession?.id ?? null);
-    const expenseId = Number(res.lastInsertRowid);
+    const expenseId = await tx.insertReturningId(
+      `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, supplier_payment_id)
+       VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+      input.category,
+      amount,
+      desc,
+      expDate,
+      actor.id,
+      activeSession?.id ?? null
+    );
 
     if (activeSession) {
       const nextExp = activeSession.cash_expenses_cents + amount;
@@ -2605,32 +2891,41 @@ export function createExpense(
         ...activeSession,
         cash_expenses_cents: nextExp,
       });
-      db.prepare(
-        'UPDATE cash_sessions SET cash_expenses_cents = ?, expected_cash_cents = ? WHERE id = ?'
-      ).run(nextExp, nextExpected, activeSession.id);
+      await tx.run(
+        'UPDATE cash_sessions SET cash_expenses_cents = ?, expected_cash_cents = ? WHERE id = ?',
+        nextExp,
+        nextExpected,
+        activeSession.id
+      );
 
-      db.prepare(
+      await tx.run(
         `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
-         VALUES (?, 'expense', ?, 'expense', ?, ?, ?)`
-      ).run(activeSession.id, -amount, expenseId, actor.id, desc);
+         VALUES (?, 'expense', ?, 'expense', ?, ?, ?)`,
+        activeSession.id,
+        -amount,
+        expenseId,
+        actor.id,
+        desc
+      );
     }
 
-    logAudit(db, actor, 'CREATE_EXPENSE', 'expense', expenseId, { category: input.category, amount });
-    return db.prepare('SELECT * FROM expenses WHERE id = ?').get(expenseId);
+    await logAudit(tx, actor, 'CREATE_EXPENSE', 'expense', expenseId, { category: input.category, amount });
+    return tx.get('SELECT * FROM expenses WHERE id = ?', expenseId);
   });
 }
 
 // ============================================================================
-// DASHBOARD & REPORTS (100% CALCULATED FROM SQLITE)
+// DASHBOARD & REPORTS (100% CALCULATED FROM DATABASE)
 // ============================================================================
 
 export type DashboardMode = 'today' | 'session' | 'range';
 
-export function getDashboardMetrics(
-  db: DatabaseSync,
+export async function getDashboardMetrics(
+  db: DbClient,
   startDate?: string,
   endDate?: string,
-  mode?: DashboardMode
+  mode?: DashboardMode,
+  terminalId = DEFAULT_TERMINAL.terminalId
 ) {
   const effectiveMode: DashboardMode = mode || (startDate || endDate ? 'range' : 'today');
   const start = effectiveMode === 'today' ? todayISO() : startDate || todayISO();
@@ -2638,9 +2933,9 @@ export function getDashboardMetrics(
   const startTs = `${start} 00:00:00`;
   const endTs = `${end} 23:59:59`;
 
-  const settings = getSettings(db);
+  const settings = await getSettings(db);
   const expiryDays = Math.max(1, Number.parseInt(settings.expiry_alert_days || '30', 10) || 30);
-  const activeCashSession = getActiveCashSession(db);
+  const activeCashSession = await getActiveCashSession(db, terminalId);
 
   let salesAgg = { total_sales_cents: 0, sales_count: 0 };
   let returnsAgg = { total_returns_cents: 0, returns_count: 0 };
@@ -2657,254 +2952,255 @@ export function getDashboardMetrics(
       const sid = activeCashSession.id;
       const openedAt = activeCashSession.opened_at;
 
-      salesAgg = db
-        .prepare(
-          `SELECT COALESCE(SUM(total_cents), 0) as total_sales_cents,
-                  COUNT(*) as sales_count
-           FROM sales
-           WHERE cash_session_id = ?`
-        )
-        .get(sid) as { total_sales_cents: number; sales_count: number };
-
-      returnsAgg = db
-        .prepare(
-          `SELECT COALESCE(SUM(total_cents), 0) as total_returns_cents,
-                  COUNT(*) as returns_count
-           FROM return_invoices
-           WHERE cash_session_id = ?`
-        )
-        .get(sid) as { total_returns_cents: number; returns_count: number };
-
-      cogsSales = db
-        .prepare(
-          `SELECT COALESCE(SUM(ROUND(si.base_units_deducted * si.unit_cost_cents_snapshot)), 0) as cogs_cents
-           FROM sale_items si
-           JOIN sales s ON s.id = si.sale_id
-           WHERE s.cash_session_id = ?`
-        )
-        .get(sid) as { cogs_cents: number };
-
-      cogsReturns = db
-        .prepare(
-          `SELECT COALESCE(SUM(ROUND(ri.qty * COALESCE(p.purchase_price_cents, 0))), 0) as returned_cost_cents
-           FROM return_items ri
-           JOIN return_invoices r ON r.id = ri.return_invoice_id
-           LEFT JOIN products p ON p.id = ri.product_id
-           WHERE ri.condition = 'sellable'
-             AND r.cash_session_id = ?`
-        )
-        .get(sid) as { returned_cost_cents: number };
-
-      purchasesAgg = db
-        .prepare(
-          `SELECT COALESCE(SUM(total_cents), 0) as total_purchases_cents
-           FROM purchase_invoices
-           WHERE datetime(created_at) >= datetime(?)`
-        )
-        .get(openedAt) as { total_purchases_cents: number };
-
-      supplierPaymentsAgg = db
-        .prepare(
-          `SELECT COALESCE(SUM(amount_cents), 0) as paid_purchases_cents
-           FROM supplier_payments
-           WHERE cash_session_id = ?
-              OR (cash_session_id IS NULL AND datetime(created_at) >= datetime(?))`
-        )
-        .get(sid, openedAt) as { paid_purchases_cents: number };
-
-      expensesAgg = db
-        .prepare(
-          `SELECT COALESCE(SUM(amount_cents), 0) as total_expenses_cents
-           FROM expenses
-           WHERE supplier_payment_id IS NULL
-             AND (cash_session_id = ?
-                  OR (cash_session_id IS NULL AND datetime(created_at) >= datetime(?)))`
-        )
-        .get(sid, openedAt) as { total_expenses_cents: number };
-
-      bestSelling = db
-        .prepare(
-          `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
-                  MAX(si.product_name_snapshot) as product_name,
-                  COALESCE(p.name_fr, MAX(si.product_name_snapshot)) as name_fr,
-                  COALESCE(p.name_ar, MAX(si.product_name_snapshot)) as name_ar,
-                  SUM(si.base_units_deducted) as total_units,
-                  SUM(si.line_total_cents) as total_revenue_cents
-           FROM sale_items si
-           JOIN sales s ON s.id = si.sale_id
-           LEFT JOIN products p ON p.id = si.product_id
-           WHERE s.cash_session_id = ?
-           GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
-           ORDER BY total_revenue_cents DESC LIMIT 8`
-        )
-        .all(sid) as Array<Record<string, unknown>>;
-
-      recentSales = db
-        .prepare('SELECT * FROM sales WHERE cash_session_id = ? ORDER BY id DESC LIMIT 10')
-        .all(sid) as Array<Record<string, unknown>>;
-    }
-  } else {
-    salesAgg = db
-      .prepare(
+      salesAgg = (await db.get<{ total_sales_cents: number; sales_count: number }>(
         `SELECT COALESCE(SUM(total_cents), 0) as total_sales_cents,
                 COUNT(*) as sales_count
          FROM sales
-         WHERE datetime(created_at) >= datetime(?) AND datetime(created_at) <= datetime(?)`
-      )
-      .get(startTs, endTs) as { total_sales_cents: number; sales_count: number };
+         WHERE cash_session_id = ?`,
+        sid
+      )) ?? salesAgg;
 
-    returnsAgg = db
-      .prepare(
+      returnsAgg = (await db.get<{ total_returns_cents: number; returns_count: number }>(
         `SELECT COALESCE(SUM(total_cents), 0) as total_returns_cents,
                 COUNT(*) as returns_count
          FROM return_invoices
-         WHERE datetime(created_at) >= datetime(?) AND datetime(created_at) <= datetime(?)`
-      )
-      .get(startTs, endTs) as { total_returns_cents: number; returns_count: number };
+         WHERE cash_session_id = ?`,
+        sid
+      )) ?? returnsAgg;
 
-    cogsSales = db
-      .prepare(
-        `SELECT COALESCE(SUM(ROUND(si.base_units_deducted * si.unit_cost_cents_snapshot)), 0) as cogs_cents
+      cogsSales = (await db.get<{ cogs_cents: number }>(
+        `SELECT COALESCE(SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}), 0) as cogs_cents
          FROM sale_items si
          JOIN sales s ON s.id = si.sale_id
-         WHERE datetime(s.created_at) >= datetime(?) AND datetime(s.created_at) <= datetime(?)`
-      )
-      .get(startTs, endTs) as { cogs_cents: number };
+         WHERE s.cash_session_id = ?`,
+        sid
+      )) ?? cogsSales;
 
-    cogsReturns = db
-      .prepare(
-        `SELECT COALESCE(SUM(ROUND(ri.qty * COALESCE(p.purchase_price_cents, 0))), 0) as returned_cost_cents
+      cogsReturns = (await db.get<{ returned_cost_cents: number }>(
+        `SELECT COALESCE(SUM(${db.roundIntExpr('ri.qty * COALESCE(p.purchase_price_cents, 0)')}), 0) as returned_cost_cents
          FROM return_items ri
          JOIN return_invoices r ON r.id = ri.return_invoice_id
          LEFT JOIN products p ON p.id = ri.product_id
          WHERE ri.condition = 'sellable'
-           AND datetime(r.created_at) >= datetime(?) AND datetime(r.created_at) <= datetime(?)`
-      )
-      .get(startTs, endTs) as { returned_cost_cents: number };
+           AND r.cash_session_id = ?`,
+        sid
+      )) ?? cogsReturns;
 
-    purchasesAgg = db
-      .prepare(
+      purchasesAgg = (await db.get<{ total_purchases_cents: number }>(
         `SELECT COALESCE(SUM(total_cents), 0) as total_purchases_cents
          FROM purchase_invoices
-         WHERE invoice_date >= ? AND invoice_date <= ?`
-      )
-      .get(start, end) as { total_purchases_cents: number };
+         WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()}`,
+        openedAt
+      )) ?? purchasesAgg;
 
-    supplierPaymentsAgg = db
-      .prepare(
+      supplierPaymentsAgg = (await db.get<{ paid_purchases_cents: number }>(
         `SELECT COALESCE(SUM(amount_cents), 0) as paid_purchases_cents
          FROM supplier_payments
-         WHERE payment_date >= ? AND payment_date <= ?`
-      )
-      .get(start, end) as { paid_purchases_cents: number };
+         WHERE cash_session_id = ?
+            OR (cash_session_id IS NULL AND ${db.tsExpr('created_at')} >= ${db.tsParam()})`,
+        sid,
+        openedAt
+      )) ?? supplierPaymentsAgg;
 
-    expensesAgg = db
-      .prepare(
+      expensesAgg = (await db.get<{ total_expenses_cents: number }>(
         `SELECT COALESCE(SUM(amount_cents), 0) as total_expenses_cents
          FROM expenses
          WHERE supplier_payment_id IS NULL
-           AND expense_date >= ? AND expense_date <= ?`
-      )
-      .get(start, end) as { total_expenses_cents: number };
+           AND (cash_session_id = ?
+                OR (cash_session_id IS NULL AND ${db.tsExpr('created_at')} >= ${db.tsParam()}))`,
+        sid,
+        openedAt
+      )) ?? expensesAgg;
 
-    bestSelling = db
-      .prepare(
+      bestSelling = await db.all<Record<string, unknown>>(
         `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
                 MAX(si.product_name_snapshot) as product_name,
-                COALESCE(p.name_fr, MAX(si.product_name_snapshot)) as name_fr,
-                COALESCE(p.name_ar, MAX(si.product_name_snapshot)) as name_ar,
+                COALESCE(MAX(p.name_fr), MAX(si.product_name_snapshot)) as name_fr,
+                COALESCE(MAX(p.name_ar), MAX(si.product_name_snapshot)) as name_ar,
                 SUM(si.base_units_deducted) as total_units,
                 SUM(si.line_total_cents) as total_revenue_cents
          FROM sale_items si
          JOIN sales s ON s.id = si.sale_id
          LEFT JOIN products p ON p.id = si.product_id
-         WHERE datetime(s.created_at) >= datetime(?) AND datetime(s.created_at) <= datetime(?)
+         WHERE s.cash_session_id = ?
          GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
-         ORDER BY total_revenue_cents DESC LIMIT 8`
-      )
-      .all(startTs, endTs) as Array<Record<string, unknown>>;
+         ORDER BY total_revenue_cents DESC LIMIT 8`,
+        sid
+      );
 
-    recentSales = db
-      .prepare(
-        `SELECT * FROM sales
-         WHERE datetime(created_at) >= datetime(?) AND datetime(created_at) <= datetime(?)
-         ORDER BY id DESC LIMIT 10`
-      )
-      .all(startTs, endTs) as Array<Record<string, unknown>>;
+      recentSales = await db.all<Record<string, unknown>>(
+        'SELECT * FROM sales WHERE cash_session_id = ? ORDER BY id DESC LIMIT 10',
+        sid
+      );
+    }
+  } else {
+    salesAgg = (await db.get<{ total_sales_cents: number; sales_count: number }>(
+      `SELECT COALESCE(SUM(total_cents), 0) as total_sales_cents,
+              COUNT(*) as sales_count
+       FROM sales
+       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}`,
+      startTs,
+      endTs
+    )) ?? salesAgg;
+
+    returnsAgg = (await db.get<{ total_returns_cents: number; returns_count: number }>(
+      `SELECT COALESCE(SUM(total_cents), 0) as total_returns_cents,
+              COUNT(*) as returns_count
+       FROM return_invoices
+       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}`,
+      startTs,
+      endTs
+    )) ?? returnsAgg;
+
+    cogsSales = (await db.get<{ cogs_cents: number }>(
+      `SELECT COALESCE(SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}), 0) as cogs_cents
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       WHERE ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}`,
+      startTs,
+      endTs
+    )) ?? cogsSales;
+
+    cogsReturns = (await db.get<{ returned_cost_cents: number }>(
+      `SELECT COALESCE(SUM(${db.roundIntExpr('ri.qty * COALESCE(p.purchase_price_cents, 0)')}), 0) as returned_cost_cents
+       FROM return_items ri
+       JOIN return_invoices r ON r.id = ri.return_invoice_id
+       LEFT JOIN products p ON p.id = ri.product_id
+       WHERE ri.condition = 'sellable'
+         AND ${db.tsExpr('r.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('r.created_at')} <= ${db.tsParam()}`,
+      startTs,
+      endTs
+    )) ?? cogsReturns;
+
+    purchasesAgg = (await db.get<{ total_purchases_cents: number }>(
+      `SELECT COALESCE(SUM(total_cents), 0) as total_purchases_cents
+       FROM purchase_invoices
+       WHERE invoice_date >= ? AND invoice_date <= ?`,
+      start,
+      end
+    )) ?? purchasesAgg;
+
+    supplierPaymentsAgg = (await db.get<{ paid_purchases_cents: number }>(
+      `SELECT COALESCE(SUM(amount_cents), 0) as paid_purchases_cents
+       FROM supplier_payments
+       WHERE payment_date >= ? AND payment_date <= ?`,
+      start,
+      end
+    )) ?? supplierPaymentsAgg;
+
+    expensesAgg = (await db.get<{ total_expenses_cents: number }>(
+      `SELECT COALESCE(SUM(amount_cents), 0) as total_expenses_cents
+       FROM expenses
+       WHERE supplier_payment_id IS NULL
+         AND expense_date >= ? AND expense_date <= ?`,
+      start,
+      end
+    )) ?? expensesAgg;
+
+    bestSelling = await db.all<Record<string, unknown>>(
+      `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
+              MAX(si.product_name_snapshot) as product_name,
+              COALESCE(MAX(p.name_fr), MAX(si.product_name_snapshot)) as name_fr,
+              COALESCE(MAX(p.name_ar), MAX(si.product_name_snapshot)) as name_ar,
+              SUM(si.base_units_deducted) as total_units,
+              SUM(si.line_total_cents) as total_revenue_cents
+       FROM sale_items si
+       JOIN sales s ON s.id = si.sale_id
+       LEFT JOIN products p ON p.id = si.product_id
+       WHERE ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}
+       GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
+       ORDER BY total_revenue_cents DESC LIMIT 8`,
+      startTs,
+      endTs
+    );
+
+    recentSales = await db.all<Record<string, unknown>>(
+      `SELECT * FROM sales
+       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}
+       ORDER BY id DESC LIMIT 10`,
+      startTs,
+      endTs
+    );
   }
 
-  const netSales = salesAgg.total_sales_cents - returnsAgg.total_returns_cents;
-  const netCogs = Math.max(0, cogsSales.cogs_cents - cogsReturns.returned_cost_cents);
+  const netSales = Number(salesAgg.total_sales_cents) - Number(returnsAgg.total_returns_cents);
+  const netCogs = Math.max(0, Number(cogsSales.cogs_cents) - Number(cogsReturns.returned_cost_cents));
   const grossProfit = netSales - netCogs;
 
-  const productStats = db
-    .prepare(
-      `SELECT COUNT(*) as total_products,
-              SUM(CASE WHEN stock_qty <= 0 THEN 1 ELSE 0 END) as out_of_stock_count,
-              SUM(CASE WHEN stock_qty > 0 AND stock_qty <= min_stock_qty THEN 1 ELSE 0 END) as low_stock_count
-       FROM products WHERE is_active = 1`
-    )
-    .get() as { total_products: number; out_of_stock_count: number; low_stock_count: number };
+  const productStats = (await db.get<{
+    total_products: number;
+    out_of_stock_count: number;
+    low_stock_count: number;
+  }>(
+    `SELECT COUNT(*) as total_products,
+            COALESCE(SUM(CASE WHEN stock_qty <= 0 THEN 1 ELSE 0 END), 0) as out_of_stock_count,
+            COALESCE(SUM(CASE WHEN stock_qty > 0 AND stock_qty <= min_stock_qty THEN 1 ELSE 0 END), 0) as low_stock_count
+     FROM products WHERE is_active = 1`
+  )) ?? { total_products: 0, out_of_stock_count: 0, low_stock_count: 0 };
 
-  const lowStockProducts = db
-    .prepare(
-      `SELECT id, name_fr, name_ar, stock_qty, min_stock_qty
-       FROM products
-       WHERE is_active = 1 AND stock_qty <= min_stock_qty
-       ORDER BY stock_qty ASC LIMIT 12`
-    )
-    .all();
+  const lowStockProducts = await db.all(
+    `SELECT id, name_fr, name_ar, stock_qty, min_stock_qty
+     FROM products
+     WHERE is_active = 1 AND stock_qty <= min_stock_qty
+     ORDER BY stock_qty ASC LIMIT 12`
+  );
 
-  const expiringProducts = db
-    .prepare(
-      `SELECT id, name_fr, name_ar, expiration_date, stock_qty
-       FROM products
-       WHERE is_active = 1 AND expiration_date IS NOT NULL AND expiration_date != ''
-         AND date(expiration_date) <= date('now', '+' || ? || ' days')
-       ORDER BY date(expiration_date) ASC LIMIT 12`
-    )
-    .all(expiryDays);
+  const cutoffDate = new Date(Date.now() + expiryDays * 86_400_000).toISOString().slice(0, 10);
+  const expiringProducts = await db.all(
+    `SELECT id, name_fr, name_ar, expiration_date, stock_qty
+     FROM products
+     WHERE is_active = 1 AND expiration_date IS NOT NULL AND expiration_date != ''
+       AND SUBSTR(expiration_date, 1, 10) <= ?
+     ORDER BY SUBSTR(expiration_date, 1, 10) ASC LIMIT 12`,
+    cutoffDate
+  );
 
-  const dailyChart = db
-    .prepare(
-      `SELECT substr(created_at, 1, 10) as day,
-              SUM(total_cents) as sales_cents,
-              COUNT(*) as invoice_count
-       FROM sales
-       WHERE date(created_at) >= date('now', '-13 days')
-       GROUP BY substr(created_at, 1, 10)
-       ORDER BY day ASC`
-    )
-    .all();
+  const dailySince = new Date(Date.now() - 13 * 86_400_000).toISOString().slice(0, 10) + ' 00:00:00';
+  const dayExpr = db.dateTruncDay('created_at');
+  const dailyChart = await db.all(
+    `SELECT ${dayExpr} as day,
+            SUM(total_cents) as sales_cents,
+            COUNT(*) as invoice_count
+     FROM sales
+     WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()}
+     GROUP BY ${dayExpr}
+     ORDER BY day ASC`,
+    dailySince
+  );
 
-  const monthlyChart = db
-    .prepare(
-      `SELECT substr(created_at, 1, 7) as month,
-              SUM(total_cents) as sales_cents
-       FROM sales
-       WHERE date(created_at) >= date('now', '-11 months')
-       GROUP BY substr(created_at, 1, 7)
-       ORDER BY month ASC`
-    )
-    .all();
+  const monthStart = new Date();
+  monthStart.setUTCDate(1);
+  monthStart.setUTCHours(0, 0, 0, 0);
+  monthStart.setUTCMonth(monthStart.getUTCMonth() - 11);
+  const monthlySince = monthStart.toISOString();
+  const monthExpr = db.dateTruncMonth('created_at');
+  const monthlyChart = await db.all(
+    `SELECT ${monthExpr} as month,
+            SUM(total_cents) as sales_cents
+     FROM sales
+     WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()}
+     GROUP BY ${monthExpr}
+     ORDER BY month ASC`,
+    monthlySince
+  );
 
   return {
     mode: effectiveMode,
     range: { start, end },
     kpis: {
-      total_sales_cents: salesAgg.total_sales_cents,
-      total_returns_cents: returnsAgg.total_returns_cents,
+      total_sales_cents: Number(salesAgg.total_sales_cents || 0),
+      total_returns_cents: Number(returnsAgg.total_returns_cents || 0),
       net_sales_cents: netSales,
-      total_purchase_cost_cents: purchasesAgg.total_purchases_cents,
-      paid_purchase_cost_cents: supplierPaymentsAgg.paid_purchases_cents,
+      total_purchase_cost_cents: Number(purchasesAgg.total_purchases_cents || 0),
+      paid_purchase_cost_cents: Number(supplierPaymentsAgg.paid_purchases_cents || 0),
       cogs_cents: netCogs,
       gross_profit_cents: grossProfit,
-      total_expenses_cents: expensesAgg.total_expenses_cents,
-      sales_count: salesAgg.sales_count,
-      returns_count: returnsAgg.returns_count,
-      total_products: productStats.total_products || 0,
-      low_stock_count: productStats.low_stock_count || 0,
-      out_of_stock_count: productStats.out_of_stock_count || 0,
+      total_expenses_cents: Number(expensesAgg.total_expenses_cents || 0),
+      sales_count: Number(salesAgg.sales_count || 0),
+      returns_count: Number(returnsAgg.returns_count || 0),
+      total_products: Number(productStats.total_products || 0),
+      low_stock_count: Number(productStats.low_stock_count || 0),
+      out_of_stock_count: Number(productStats.out_of_stock_count || 0),
       expiring_count: expiringProducts.length,
     },
     lowStockProducts,
@@ -2917,8 +3213,8 @@ export function getDashboardMetrics(
   };
 }
 
-export function getReports(
-  db: DatabaseSync,
+export async function getReports(
+  db: DbClient,
   filters: {
     startDate?: string;
     endDate?: string;
@@ -2933,8 +3229,10 @@ export function getReports(
   const startTs = `${start} 00:00:00`;
   const endTs = `${end} 23:59:59`;
 
-  // Sales by product & profit by product
-  const prodClauses = [`datetime(s.created_at) >= datetime(?)`, `datetime(s.created_at) <= datetime(?)`];
+  const prodClauses = [
+    `${db.tsExpr('s.created_at')} >= ${db.tsParam()}`,
+    `${db.tsExpr('s.created_at')} <= ${db.tsParam()}`,
+  ];
   const prodParams: Array<string | number> = [startTs, endTs];
   if (filters.categoryId) {
     prodClauses.push('p.category_id = ?');
@@ -2949,73 +3247,71 @@ export function getReports(
     prodParams.push(filters.userId);
   }
 
-  const salesByProduct = db
-    .prepare(
-      `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
-              COALESCE(p.name_fr, MAX(si.product_name_snapshot)) as name_fr,
-              COALESCE(p.name_ar, MAX(si.product_name_snapshot)) as name_ar,
-              c.name_fr as category_fr, c.name_ar as category_ar,
-              SUM(si.base_units_deducted) as units_sold,
-              SUM(si.line_total_cents) as revenue_cents,
-              SUM(ROUND(si.base_units_deducted * si.unit_cost_cents_snapshot)) as cogs_cents,
-              SUM(si.line_total_cents) - SUM(ROUND(si.base_units_deducted * si.unit_cost_cents_snapshot)) as profit_cents
-       FROM sale_items si
-       JOIN sales s ON s.id = si.sale_id
-       LEFT JOIN products p ON p.id = si.product_id
-       LEFT JOIN categories c ON c.id = p.category_id
-       WHERE ${prodClauses.join(' AND ')}
-       GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
-       ORDER BY revenue_cents DESC`
-    )
-    .all(...prodParams);
+  const salesByProduct = await db.all(
+    `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
+            COALESCE(MAX(p.name_fr), MAX(si.product_name_snapshot)) as name_fr,
+            COALESCE(MAX(p.name_ar), MAX(si.product_name_snapshot)) as name_ar,
+            MAX(c.name_fr) as category_fr, MAX(c.name_ar) as category_ar,
+            SUM(si.base_units_deducted) as units_sold,
+            SUM(si.line_total_cents) as revenue_cents,
+            SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}) as cogs_cents,
+            SUM(si.line_total_cents) - SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}) as profit_cents
+     FROM sale_items si
+     JOIN sales s ON s.id = si.sale_id
+     LEFT JOIN products p ON p.id = si.product_id
+     LEFT JOIN categories c ON c.id = p.category_id
+     WHERE ${prodClauses.join(' AND ')}
+     GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
+     ORDER BY revenue_cents DESC`,
+    ...prodParams
+  );
 
-  const salesByCategory = db
-    .prepare(
-      `SELECT COALESCE(c.id, 0) as category_id,
-              COALESCE(c.name_fr, 'Sans catégorie') as category_fr,
-              COALESCE(c.name_ar, 'بدون فئة') as category_ar,
-              SUM(si.base_units_deducted) as units_sold,
-              SUM(si.line_total_cents) as revenue_cents
-       FROM sale_items si
-       JOIN sales s ON s.id = si.sale_id
-       LEFT JOIN products p ON p.id = si.product_id
-       LEFT JOIN categories c ON c.id = p.category_id
-       WHERE ${prodClauses.join(' AND ')}
-       GROUP BY COALESCE(c.id, 0)
-       ORDER BY revenue_cents DESC`
-    )
-    .all(...prodParams);
+  const salesByCategory = await db.all(
+    `SELECT COALESCE(c.id, 0) as category_id,
+            COALESCE(MAX(c.name_fr), 'Sans catégorie') as category_fr,
+            COALESCE(MAX(c.name_ar), 'بدون فئة') as category_ar,
+            SUM(si.base_units_deducted) as units_sold,
+            SUM(si.line_total_cents) as revenue_cents
+     FROM sale_items si
+     JOIN sales s ON s.id = si.sale_id
+     LEFT JOIN products p ON p.id = si.product_id
+     LEFT JOIN categories c ON c.id = p.category_id
+     WHERE ${prodClauses.join(' AND ')}
+     GROUP BY COALESCE(c.id, 0)
+     ORDER BY revenue_cents DESC`,
+    ...prodParams
+  );
 
-  const cashierClauses = [`datetime(s.created_at) >= datetime(?)`, `datetime(s.created_at) <= datetime(?)`];
+  const cashierClauses = [
+    `${db.tsExpr('s.created_at')} >= ${db.tsParam()}`,
+    `${db.tsExpr('s.created_at')} <= ${db.tsParam()}`,
+  ];
   const cashierParams: Array<string | number> = [startTs, endTs];
   if (filters.userId) {
     cashierClauses.push('s.user_id = ?');
     cashierParams.push(filters.userId);
   }
 
-  const salesByCashier = db
-    .prepare(
-      `SELECT s.user_id, s.cashier_name_snapshot as cashier_name,
-              COUNT(*) as invoice_count,
-              SUM(s.total_cents) as revenue_cents
-       FROM sales s
-       WHERE ${cashierClauses.join(' AND ')}
-       GROUP BY s.user_id
-       ORDER BY revenue_cents DESC`
-    )
-    .all(...cashierParams);
+  const salesByCashier = await db.all(
+    `SELECT s.user_id, MAX(s.cashier_name_snapshot) as cashier_name,
+            COUNT(*) as invoice_count,
+            SUM(s.total_cents) as revenue_cents
+     FROM sales s
+     WHERE ${cashierClauses.join(' AND ')}
+     GROUP BY s.user_id
+     ORDER BY revenue_cents DESC`,
+    ...cashierParams
+  );
 
-  const inventoryValuation = db
-    .prepare(
-      `SELECT p.id, p.name_fr, p.name_ar, p.stock_qty, p.damaged_qty, p.min_stock_qty,
-              p.purchase_price_cents, p.unit_selling_price_cents, p.expiration_date,
-              ROUND(p.stock_qty * p.purchase_price_cents) as cost_value_cents,
-              ROUND(p.stock_qty * p.unit_selling_price_cents) as retail_value_cents
-       FROM products p
-       WHERE p.is_active = 1
-       ORDER BY cost_value_cents DESC`
-    )
-    .all();
+  const inventoryValuation = await db.all(
+    `SELECT p.id, p.name_fr, p.name_ar, p.stock_qty, p.damaged_qty, p.min_stock_qty,
+            p.purchase_price_cents, p.unit_selling_price_cents, p.expiration_date,
+            ${db.roundIntExpr('p.stock_qty * p.purchase_price_cents')} as cost_value_cents,
+            ${db.roundIntExpr('p.stock_qty * p.unit_selling_price_cents')} as retail_value_cents
+     FROM products p
+     WHERE p.is_active = 1
+     ORDER BY cost_value_cents DESC`
+  );
 
   const purClauses = ['pi.invoice_date >= ?', 'pi.invoice_date <= ?'];
   const purParams: Array<string | number> = [start, end];
@@ -3024,91 +3320,82 @@ export function getReports(
     purParams.push(filters.supplierId);
   }
 
-  const purchasesReport = db
-    .prepare(
-      `SELECT pi.id, pi.invoice_number, pi.invoice_date, pi.supplier_ref,
-              s.name as supplier_name, pi.total_cents, pi.paid_cents, pi.remaining_cents, pi.status
-       FROM purchase_invoices pi
-       JOIN suppliers s ON s.id = pi.supplier_id
-       WHERE ${purClauses.join(' AND ')}
-       ORDER BY pi.invoice_date DESC, pi.id DESC`
-    )
-    .all(...purParams);
+  const purchasesReport = await db.all(
+    `SELECT pi.id, pi.invoice_number, pi.invoice_date, pi.supplier_ref,
+            s.name as supplier_name, pi.total_cents, pi.paid_cents, pi.remaining_cents, pi.status
+     FROM purchase_invoices pi
+     JOIN suppliers s ON s.id = pi.supplier_id
+     WHERE ${purClauses.join(' AND ')}
+     ORDER BY pi.invoice_date DESC, pi.id DESC`,
+    ...purParams
+  );
 
-  const supplierBalances = db
-    .prepare('SELECT id, name, phone, opening_balance_cents, current_balance_cents FROM suppliers ORDER BY current_balance_cents DESC')
-    .all();
+  const supplierBalances = await db.all(
+    'SELECT id, name, phone, opening_balance_cents, current_balance_cents FROM suppliers ORDER BY current_balance_cents DESC'
+  );
 
-  const rawCashSessions = db
-    .prepare(
-      `SELECT * FROM cash_sessions
-       WHERE (datetime(opened_at) >= datetime(?) AND datetime(opened_at) <= datetime(?))
-          OR (closed_at IS NOT NULL AND datetime(closed_at) >= datetime(?) AND datetime(closed_at) <= datetime(?))
-       ORDER BY id DESC`
-    )
-    .all(startTs, endTs, startTs, endTs) as unknown as CashSession[];
+  const rawCashSessions = await db.all<CashSession>(
+    `SELECT * FROM cash_sessions
+     WHERE (${db.tsExpr('opened_at')} >= ${db.tsParam()} AND ${db.tsExpr('opened_at')} <= ${db.tsParam()})
+        OR (closed_at IS NOT NULL AND ${db.tsExpr('closed_at')} >= ${db.tsParam()} AND ${db.tsExpr('closed_at')} <= ${db.tsParam()})
+     ORDER BY id DESC`,
+    startTs,
+    endTs,
+    startTs,
+    endTs
+  );
 
   const salesCountMap = new Map<number, number>();
-  for (const row of db
-    .prepare(
-      `SELECT cash_session_id, COUNT(*) as cnt
-       FROM sales WHERE cash_session_id IS NOT NULL
-       GROUP BY cash_session_id`
-    )
-    .all() as Array<{ cash_session_id: number; cnt: number }>) {
-    salesCountMap.set(row.cash_session_id, row.cnt);
+  for (const row of await db.all<{ cash_session_id: number; cnt: number }>(
+    `SELECT cash_session_id, COUNT(*) as cnt
+     FROM sales WHERE cash_session_id IS NOT NULL
+     GROUP BY cash_session_id`
+  )) {
+    salesCountMap.set(row.cash_session_id, Number(row.cnt));
   }
 
   const salesCogsMap = new Map<number, number>();
-  for (const row of db
-    .prepare(
-      `SELECT s.cash_session_id,
-              COALESCE(SUM(ROUND(si.base_units_deducted * si.unit_cost_cents_snapshot)), 0) as cogs_cents
-       FROM sale_items si
-       JOIN sales s ON s.id = si.sale_id
-       WHERE s.cash_session_id IS NOT NULL
-       GROUP BY s.cash_session_id`
-    )
-    .all() as Array<{ cash_session_id: number; cogs_cents: number }>) {
-    salesCogsMap.set(row.cash_session_id, row.cogs_cents);
+  for (const row of await db.all<{ cash_session_id: number; cogs_cents: number }>(
+    `SELECT s.cash_session_id,
+            COALESCE(SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}), 0) as cogs_cents
+     FROM sale_items si
+     JOIN sales s ON s.id = si.sale_id
+     WHERE s.cash_session_id IS NOT NULL
+     GROUP BY s.cash_session_id`
+  )) {
+    salesCogsMap.set(row.cash_session_id, Number(row.cogs_cents));
   }
 
   const returnsCountMap = new Map<number, number>();
-  for (const row of db
-    .prepare(
-      `SELECT cash_session_id, COUNT(*) as cnt
-       FROM return_invoices WHERE cash_session_id IS NOT NULL
-       GROUP BY cash_session_id`
-    )
-    .all() as Array<{ cash_session_id: number; cnt: number }>) {
-    returnsCountMap.set(row.cash_session_id, row.cnt);
+  for (const row of await db.all<{ cash_session_id: number; cnt: number }>(
+    `SELECT cash_session_id, COUNT(*) as cnt
+     FROM return_invoices WHERE cash_session_id IS NOT NULL
+     GROUP BY cash_session_id`
+  )) {
+    returnsCountMap.set(row.cash_session_id, Number(row.cnt));
   }
 
   const returnsCogsMap = new Map<number, number>();
-  for (const row of db
-    .prepare(
-      `SELECT r.cash_session_id,
-              COALESCE(SUM(ROUND(ri.qty * COALESCE(p.purchase_price_cents, 0))), 0) as returned_cost_cents
-       FROM return_items ri
-       JOIN return_invoices r ON r.id = ri.return_invoice_id
-       LEFT JOIN products p ON p.id = ri.product_id
-       WHERE ri.condition = 'sellable' AND r.cash_session_id IS NOT NULL
-       GROUP BY r.cash_session_id`
-    )
-    .all() as Array<{ cash_session_id: number; returned_cost_cents: number }>) {
-    returnsCogsMap.set(row.cash_session_id, row.returned_cost_cents);
+  for (const row of await db.all<{ cash_session_id: number; returned_cost_cents: number }>(
+    `SELECT r.cash_session_id,
+            COALESCE(SUM(${db.roundIntExpr('ri.qty * COALESCE(p.purchase_price_cents, 0)')}), 0) as returned_cost_cents
+     FROM return_items ri
+     JOIN return_invoices r ON r.id = ri.return_invoice_id
+     LEFT JOIN products p ON p.id = ri.product_id
+     WHERE ri.condition = 'sellable' AND r.cash_session_id IS NOT NULL
+     GROUP BY r.cash_session_id`
+  )) {
+    returnsCogsMap.set(row.cash_session_id, Number(row.returned_cost_cents));
   }
 
   const expensesCountMap = new Map<number, number>();
-  for (const row of db
-    .prepare(
-      `SELECT cash_session_id, COUNT(*) as cnt
-       FROM expenses
-       WHERE cash_session_id IS NOT NULL AND supplier_payment_id IS NULL
-       GROUP BY cash_session_id`
-    )
-    .all() as Array<{ cash_session_id: number; cnt: number }>) {
-    expensesCountMap.set(row.cash_session_id, row.cnt);
+  for (const row of await db.all<{ cash_session_id: number; cnt: number }>(
+    `SELECT cash_session_id, COUNT(*) as cnt
+     FROM expenses
+     WHERE cash_session_id IS NOT NULL AND supplier_payment_id IS NULL
+     GROUP BY cash_session_id`
+  )) {
+    expensesCountMap.set(row.cash_session_id, Number(row.cnt));
   }
 
   const cashSessions = rawCashSessions.map((c) => {
@@ -3134,27 +3421,25 @@ export function getReports(
     expParams.push(filters.userId);
   }
 
-  const expensesReport = db
-    .prepare(
-      `SELECT e.id, e.category, e.amount_cents, e.description, e.expense_date, u.full_name as user_name
-       FROM expenses e
-       JOIN users u ON u.id = e.user_id
-       WHERE ${expClauses.join(' AND ')}
-       ORDER BY e.expense_date DESC, e.id DESC`
-    )
-    .all(...expParams);
+  const expensesReport = await db.all(
+    `SELECT e.id, e.category, e.amount_cents, e.description, e.expense_date, u.full_name as user_name
+     FROM expenses e
+     JOIN users u ON u.id = e.user_id
+     WHERE ${expClauses.join(' AND ')}
+     ORDER BY e.expense_date DESC, e.id DESC`,
+    ...expParams
+  );
 
-  const expensesByCategory = db
-    .prepare(
-      `SELECT e.category,
-              COUNT(*) as expense_count,
-              COALESCE(SUM(e.amount_cents), 0) as total_cents
-       FROM expenses e
-       WHERE ${expClauses.join(' AND ')}
-       GROUP BY e.category
-       ORDER BY total_cents DESC`
-    )
-    .all(...expParams);
+  const expensesByCategory = await db.all(
+    `SELECT e.category,
+            COUNT(*) as expense_count,
+            COALESCE(SUM(e.amount_cents), 0) as total_cents
+     FROM expenses e
+     WHERE ${expClauses.join(' AND ')}
+     GROUP BY e.category
+     ORDER BY total_cents DESC`,
+    ...expParams
+  );
 
   const spClauses = ['sp.payment_date >= ?', 'sp.payment_date <= ?'];
   const spParams: Array<string | number> = [start, end];
@@ -3163,21 +3448,20 @@ export function getReports(
     spParams.push(filters.supplierId);
   }
 
-  const supplierPaymentsReport = db
-    .prepare(
-      `SELECT sp.id, sp.payment_date, sp.amount_cents, sp.notes, sp.purchase_invoice_id,
-              s.name as supplier_name, u.full_name as user_name,
-              pi.invoice_number as invoice_number
-       FROM supplier_payments sp
-       JOIN suppliers s ON s.id = sp.supplier_id
-       JOIN users u ON u.id = sp.user_id
-       LEFT JOIN purchase_invoices pi ON pi.id = sp.purchase_invoice_id
-       WHERE ${spClauses.join(' AND ')}
-       ORDER BY sp.payment_date DESC, sp.id DESC`
-    )
-    .all(...spParams);
+  const supplierPaymentsReport = await db.all(
+    `SELECT sp.id, sp.payment_date, sp.amount_cents, sp.notes, sp.purchase_invoice_id,
+            s.name as supplier_name, u.full_name as user_name,
+            pi.invoice_number as invoice_number
+     FROM supplier_payments sp
+     JOIN suppliers s ON s.id = sp.supplier_id
+     JOIN users u ON u.id = sp.user_id
+     LEFT JOIN purchase_invoices pi ON pi.id = sp.purchase_invoice_id
+     WHERE ${spClauses.join(' AND ')}
+     ORDER BY sp.payment_date DESC, sp.id DESC`,
+    ...spParams
+  );
 
-  const dashboard = getDashboardMetrics(db, start, end);
+  const dashboard = await getDashboardMetrics(db, start, end);
 
   return {
     summary: dashboard.kpis,
@@ -3198,16 +3482,23 @@ export function getReports(
 // AUDIT LOGS, BACKUP & RESTORE
 // ============================================================================
 
-export function listAuditLogs(db: DatabaseSync, limit = 200) {
-  return db.prepare('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?').all(limit);
+export async function listAuditLogs(db: DbClient, limit = 200) {
+  return db.all('SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?', limit);
 }
 
-export function listBackups(db: DatabaseSync) {
-  return db.prepare('SELECT * FROM backup_history ORDER BY id DESC LIMIT 100').all();
+export async function listBackups(db: DbClient) {
+  return db.all('SELECT * FROM backup_history ORDER BY id DESC LIMIT 100');
 }
 
-export function createDatabaseBackup(
-  db: DatabaseSync,
+interface PgJsonSnapshot {
+  format: 'omnipos-pg-backup-v1';
+  engine: 'postgres';
+  createdAt: string;
+  tables: Record<string, Array<Record<string, unknown>>>;
+}
+
+export async function createDatabaseBackup(
+  db: DbClient,
   backupDir: string,
   actor: User,
   label = 'manual'
@@ -3216,14 +3507,48 @@ export function createDatabaseBackup(
     fs.mkdirSync(backupDir, { recursive: true });
   }
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
+
+  if (db.dialect === 'postgres') {
+    const filename = `omnipos_${label}_${ts}.json`;
+    const targetPath = resolveSafeBackupPath(backupDir, filename);
+    const tables: Record<string, Array<Record<string, unknown>>> = {};
+
+    for (const table of OMNIPOS_TABLES_IN_ORDER) {
+      tables[table] = await db.all<Record<string, unknown>>(`SELECT * FROM ${table}`);
+    }
+
+    const payload: PgJsonSnapshot = {
+      format: 'omnipos-pg-backup-v1',
+      engine: 'postgres',
+      createdAt: new Date().toISOString(),
+      tables,
+    };
+    fs.writeFileSync(targetPath, JSON.stringify(payload, null, 2), 'utf8');
+
+    const stats = fs.statSync(targetPath);
+    const id = await db.insertReturningId(
+      `INSERT INTO backup_history (filename, file_path, size_bytes, created_by, status)
+       VALUES (?, ?, ?, ?, 'verified')`,
+      filename,
+      targetPath,
+      stats.size,
+      actor.username
+    );
+
+    await logAudit(db, actor, 'CREATE_BACKUP', 'backup', id, {
+      filename,
+      size_bytes: stats.size,
+      engine: 'postgres',
+    });
+    return db.get('SELECT * FROM backup_history WHERE id = ?', id);
+  }
+
   const filename = `omnipos_${label}_${ts}.db`;
   const targetPath = resolveSafeBackupPath(backupDir, filename);
 
-  // SQLite hot consistent snapshot via VACUUM INTO
   const escapedPath = targetPath.replace(/'/g, "''");
-  db.exec(`VACUUM INTO '${escapedPath}';`);
+  await db.exec(`VACUUM INTO '${escapedPath}';`);
 
-  // Verify integrity of newly created backup
   const checkDb = new DatabaseSync(targetPath);
   const ok = verifyDatabaseIntegrity(checkDb);
   checkDb.close();
@@ -3234,19 +3559,60 @@ export function createDatabaseBackup(
   }
 
   const stats = fs.statSync(targetPath);
-  const res = db
-    .prepare(
-      `INSERT INTO backup_history (filename, file_path, size_bytes, created_by, status)
-       VALUES (?, ?, ?, ?, 'verified')`
-    )
-    .run(filename, targetPath, stats.size, actor.username);
+  const id = await db.insertReturningId(
+    `INSERT INTO backup_history (filename, file_path, size_bytes, created_by, status)
+     VALUES (?, ?, ?, ?, 'verified')`,
+    filename,
+    targetPath,
+    stats.size,
+    actor.username
+  );
 
-  logAudit(db, actor, 'CREATE_BACKUP', 'backup', Number(res.lastInsertRowid), { filename, size_bytes: stats.size });
-  return db.prepare('SELECT * FROM backup_history WHERE id = ?').get(Number(res.lastInsertRowid));
+  await logAudit(db, actor, 'CREATE_BACKUP', 'backup', id, { filename, size_bytes: stats.size });
+  return db.get('SELECT * FROM backup_history WHERE id = ?', id);
 }
 
-export function restoreDatabaseFromBackup(
-  currentDbRef: { db: DatabaseSync; dbPath: string },
+async function restorePgFromJsonSnapshot(targetPgDb: DbClient, snapshot: PgJsonSnapshot): Promise<void> {
+  const requiredTables = ['users', 'products', 'sales', 'application_settings'];
+  for (const reqTable of requiredTables) {
+    if (!Array.isArray(snapshot.tables?.[reqTable])) {
+      throw new AppError(400, `Invalid backup JSON: missing table "${reqTable}"`);
+    }
+  }
+
+  await targetPgDb.transaction(async (tx) => {
+    await tx.exec(
+      `TRUNCATE TABLE ${[...OMNIPOS_TABLES_IN_ORDER].reverse().join(', ')} RESTART IDENTITY CASCADE`
+    );
+
+    for (const table of OMNIPOS_TABLES_IN_ORDER) {
+      const rows = snapshot.tables[table];
+      if (!Array.isArray(rows) || rows.length === 0) continue;
+
+      const cols = Object.keys(rows[0]);
+      const colList = cols.join(', ');
+      const placeholders = cols.map(() => '?').join(', ');
+      const insertSql =
+        table === 'application_settings'
+          ? `INSERT INTO ${table} (${colList}) VALUES (${placeholders}) ON CONFLICT (key) DO UPDATE SET value = excluded.value`
+          : `INSERT INTO ${table} (${colList}) VALUES (${placeholders})`;
+
+      for (const row of rows) {
+        const values = cols.map((c) => row[c]);
+        await tx.run(insertSql, ...values);
+      }
+    }
+
+    for (const table of SERIAL_TABLES) {
+      await tx.exec(
+        `SELECT setval(pg_get_serial_sequence('${table}', 'id'), COALESCE((SELECT MAX(id) FROM ${table}), 1), (SELECT COUNT(*) > 0 FROM ${table}))`
+      );
+    }
+  });
+}
+
+export async function restoreDatabaseFromBackup(
+  currentDbRef: { db: DbClient; dbPath: string },
   backupDir: string,
   filename: string,
   actor: User
@@ -3256,7 +3622,53 @@ export function restoreDatabaseFromBackup(
     throw new AppError(404, 'Backup file not found');
   }
 
-  // Verify integrity of target backup BEFORE touching active DB
+  if (currentDbRef.db.dialect === 'postgres') {
+    if (filename.toLowerCase().endsWith('.json')) {
+      let parsed: PgJsonSnapshot;
+      try {
+        parsed = JSON.parse(fs.readFileSync(targetBackup, 'utf8')) as PgJsonSnapshot;
+      } catch {
+        throw new AppError(400, 'Selected backup file is not valid JSON');
+      }
+      if (parsed?.format !== 'omnipos-pg-backup-v1' || !parsed.tables) {
+        throw new AppError(400, 'File is not a valid OmniPOS PostgreSQL backup');
+      }
+      await createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
+      await restorePgFromJsonSnapshot(currentDbRef.db, parsed);
+      await logAudit(currentDbRef.db, actor, 'RESTORE_BACKUP', 'backup', filename, {
+        restored_from: filename,
+        engine: 'postgres',
+      });
+      return { restored: true, filename };
+    }
+
+    // Also allow restoring an SQLite .db backup straight into PostgreSQL!
+    const verifyDb = new DatabaseSync(targetBackup);
+    try {
+      if (!verifyDatabaseIntegrity(verifyDb)) {
+        throw new AppError(400, 'Selected backup file failed integrity verification');
+      }
+      await createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
+      const sourceClient = createSqliteClient(verifyDb);
+      await copyDatabaseContents(sourceClient, currentDbRef.db);
+    } finally {
+      try {
+        verifyDb.close();
+      } catch {
+        // ignore
+      }
+    }
+    await logAudit(currentDbRef.db, actor, 'RESTORE_BACKUP', 'backup', filename, {
+      restored_from: filename,
+      engine: 'postgres',
+    });
+    return { restored: true, filename };
+  }
+
+  if (filename.toLowerCase().endsWith('.json')) {
+    throw new AppError(400, 'JSON snapshots can only be restored while PostgreSQL engine is active');
+  }
+
   const verifyDb = new DatabaseSync(targetBackup);
   const isOk = verifyDatabaseIntegrity(verifyDb);
   verifyDb.close();
@@ -3264,37 +3676,31 @@ export function restoreDatabaseFromBackup(
     throw new AppError(400, 'Selected backup file failed integrity verification');
   }
 
-  // Automatic pre-restore safety backup to prevent accidental data loss
-  createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
+  await createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
 
-  // Close current DB, swap file, reopen cleanly
-  currentDbRef.db.close();
+  await currentDbRef.db.close();
   fs.copyFileSync(targetBackup, currentDbRef.dbPath);
-  // Remove stale WAL/SHM files if present
   for (const suffix of ['-wal', '-shm']) {
     if (fs.existsSync(currentDbRef.dbPath + suffix)) {
       fs.unlinkSync(currentDbRef.dbPath + suffix);
     }
   }
   currentDbRef.db = createDatabase(currentDbRef.dbPath);
-  logAudit(currentDbRef.db, actor, 'RESTORE_BACKUP', 'backup', filename, { restored_from: filename });
+  await logAudit(currentDbRef.db, actor, 'RESTORE_BACKUP', 'backup', filename, { restored_from: filename });
   return { restored: true, filename };
 }
 
 const SQLITE_MAGIC_HEADER = 'SQLite format 3\0';
 
-export function importDatabaseFromBuffer(
-  currentDbRef: { db: DatabaseSync; dbPath: string },
+export async function importDatabaseFromBuffer(
+  currentDbRef: { db: DbClient; dbPath: string },
   backupDir: string,
   fileBuffer: Buffer,
   originalFilename: string,
   actor: User
 ) {
-  if (!Buffer.isBuffer(fileBuffer) || fileBuffer.length < 100) {
+  if (!Buffer.isBuffer(fileBuffer) || fileBuffer.length < 20) {
     throw new AppError(400, 'Backup file is empty or invalid');
-  }
-  if (fileBuffer.subarray(0, 16).toString('utf8') !== SQLITE_MAGIC_HEADER) {
-    throw new AppError(400, 'Invalid SQLite database file');
   }
 
   if (!fs.existsSync(backupDir)) {
@@ -3302,6 +3708,36 @@ export function importDatabaseFromBuffer(
   }
 
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
+  const isSqlite =
+    fileBuffer.length >= 100 && fileBuffer.subarray(0, 16).toString('utf8') === SQLITE_MAGIC_HEADER;
+
+  if (!isSqlite && currentDbRef.db.dialect === 'postgres') {
+    let parsed: PgJsonSnapshot;
+    try {
+      parsed = JSON.parse(fileBuffer.toString('utf8')) as PgJsonSnapshot;
+    } catch {
+      throw new AppError(400, 'Invalid OmniPOS backup file (expected .db or .json snapshot)');
+    }
+    if (parsed?.format !== 'omnipos-pg-backup-v1' || !parsed.tables) {
+      throw new AppError(400, 'File is not a valid OmniPOS PostgreSQL backup');
+    }
+
+    await createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
+    const storedName = `omnipos_imported_${ts}.json`;
+    const storedPath = resolveSafeBackupPath(backupDir, storedName);
+    fs.writeFileSync(storedPath, fileBuffer);
+
+    await restorePgFromJsonSnapshot(currentDbRef.db, parsed);
+    const safeOriginalName = path.basename(String(originalFilename || storedName)).slice(0, 120);
+    const stats = fs.statSync(storedPath);
+    await dbInsertImportedBackupHistory(currentDbRef.db, storedName, storedPath, stats.size, actor, safeOriginalName);
+    return { restored: true, filename: storedName };
+  }
+
+  if (!isSqlite) {
+    throw new AppError(400, 'Invalid SQLite database file');
+  }
+
   const stagingName = `omnipos_staging_${ts}_${Math.random().toString(36).slice(2, 8)}.db`;
   const stagingPath = resolveSafeBackupPath(backupDir, stagingName);
   const storedName = `omnipos_imported_${ts}.db`;
@@ -3342,34 +3778,33 @@ export function importDatabaseFromBuffer(
       }
     }
 
-    // Create automatic pre-restore safety backup before swapping the live database
-    createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
+    await createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
 
     fs.copyFileSync(stagingPath, storedPath);
     cleanupStaging();
 
-    currentDbRef.db.close();
-    fs.copyFileSync(storedPath, currentDbRef.dbPath);
-    for (const suffix of ['-wal', '-shm']) {
-      if (fs.existsSync(currentDbRef.dbPath + suffix)) {
-        fs.unlinkSync(currentDbRef.dbPath + suffix);
+    if (currentDbRef.db.dialect === 'postgres') {
+      // Migrate imported SQLite backup directly into PostgreSQL!
+      const sourceRaw = createDatabase(storedPath);
+      try {
+        await copyDatabaseContents(sourceRaw, currentDbRef.db);
+      } finally {
+        await sourceRaw.close();
       }
+    } else {
+      await currentDbRef.db.close();
+      fs.copyFileSync(storedPath, currentDbRef.dbPath);
+      for (const suffix of ['-wal', '-shm']) {
+        if (fs.existsSync(currentDbRef.dbPath + suffix)) {
+          fs.unlinkSync(currentDbRef.dbPath + suffix);
+        }
+      }
+      currentDbRef.db = createDatabase(currentDbRef.dbPath);
     }
-    currentDbRef.db = createDatabase(currentDbRef.dbPath);
 
     const safeOriginalName = path.basename(String(originalFilename || storedName)).slice(0, 120);
     const stats = fs.statSync(storedPath);
-    currentDbRef.db
-      .prepare(
-        `INSERT INTO backup_history (filename, file_path, size_bytes, created_by, status)
-         VALUES (?, ?, ?, ?, 'verified')`
-      )
-      .run(storedName, storedPath, stats.size, actor.username);
-
-    logAudit(currentDbRef.db, actor, 'IMPORT_BACKUP', 'backup', storedName, {
-      original_filename: safeOriginalName,
-      size_bytes: stats.size,
-    });
+    await dbInsertImportedBackupHistory(currentDbRef.db, storedName, storedPath, stats.size, actor, safeOriginalName);
     return { restored: true, filename: storedName };
   } catch (err) {
     cleanupStaging();
@@ -3377,23 +3812,44 @@ export function importDatabaseFromBuffer(
   }
 }
 
-export function listPendingProductRequests(db: DatabaseSync): ProductRequest[] {
-  return db
-    .prepare(
-      `SELECT id, product_name, notes, status, requested_by_user_id, requested_by_name,
-              purchased_by_user_id, purchased_at, created_at
-       FROM product_requests
-       WHERE status = 'pending'
-       ORDER BY id DESC`
-    )
-    .all() as unknown as ProductRequest[];
+async function dbInsertImportedBackupHistory(
+  db: DbClient,
+  storedName: string,
+  storedPath: string,
+  sizeBytes: number,
+  actor: User,
+  safeOriginalName: string
+) {
+  await db.run(
+    `INSERT INTO backup_history (filename, file_path, size_bytes, created_by, status)
+     VALUES (?, ?, ?, ?, 'verified')`,
+    storedName,
+    storedPath,
+    sizeBytes,
+    actor.username
+  );
+
+  await logAudit(db, actor, 'IMPORT_BACKUP', 'backup', storedName, {
+    original_filename: safeOriginalName,
+    size_bytes: sizeBytes,
+  });
 }
 
-export function createProductRequest(
-  db: DatabaseSync,
+export async function listPendingProductRequests(db: DbClient): Promise<ProductRequest[]> {
+  return db.all<ProductRequest>(
+    `SELECT id, product_name, notes, status, requested_by_user_id, requested_by_name,
+            purchased_by_user_id, purchased_at, created_at
+     FROM product_requests
+     WHERE status = 'pending'
+     ORDER BY id DESC`
+  );
+}
+
+export async function createProductRequest(
+  db: DbClient,
   actor: User,
   input: { product_name?: unknown; notes?: unknown }
-): ProductRequest {
+): Promise<ProductRequest> {
   if (typeof input.product_name !== 'string') {
     throw new AppError(400, 'Product name is required');
   }
@@ -3418,61 +3874,62 @@ export function createProductRequest(
   }
 
   const requesterName = (actor.full_name || actor.username).trim();
-  const res = db
-    .prepare(
-      `INSERT INTO product_requests (
-        product_name, notes, status, requested_by_user_id, requested_by_name
-      ) VALUES (?, ?, 'pending', ?, ?)`
-    )
-    .run(productName, cleanNotes, actor.id, requesterName);
+  const insertedId = await db.insertReturningId(
+    `INSERT INTO product_requests (
+      product_name, notes, status, requested_by_user_id, requested_by_name
+    ) VALUES (?, ?, 'pending', ?, ?)`,
+    productName,
+    cleanNotes,
+    actor.id,
+    requesterName
+  );
 
-  const insertedId = Number(res.lastInsertRowid);
-  const created = db
-    .prepare(
-      `SELECT id, product_name, notes, status, requested_by_user_id, requested_by_name,
-              purchased_by_user_id, purchased_at, created_at
-       FROM product_requests
-       WHERE id = ?`
-    )
-    .get(insertedId) as unknown as ProductRequest;
+  const created = (await db.get<ProductRequest>(
+    `SELECT id, product_name, notes, status, requested_by_user_id, requested_by_name,
+            purchased_by_user_id, purchased_at, created_at
+     FROM product_requests
+     WHERE id = ?`,
+    insertedId
+  ))!;
 
-  logAudit(db, actor, 'CREATE_PRODUCT_REQUEST', 'product_request', insertedId, {
+  await logAudit(db, actor, 'CREATE_PRODUCT_REQUEST', 'product_request', insertedId, {
     product_name: productName,
   });
 
   return created;
 }
 
-export function markProductRequestPurchased(
-  db: DatabaseSync,
+export async function markProductRequestPurchased(
+  db: DbClient,
   actor: User,
   id: number
-): { purchased: true; id: number } {
+): Promise<{ purchased: true; id: number }> {
   if (!Number.isInteger(id) || id <= 0) {
     throw new AppError(400, 'Invalid product request id');
   }
 
-  const existing = db
-    .prepare('SELECT id, product_name, status FROM product_requests WHERE id = ?')
-    .get(id) as { id: number; product_name: string; status: string } | undefined;
+  const existing = await db.get<{ id: number; product_name: string; status: string }>(
+    'SELECT id, product_name, status FROM product_requests WHERE id = ?',
+    id
+  );
 
   if (!existing || existing.status !== 'pending') {
     throw new AppError(404, 'Requested product not found');
   }
 
-  db.prepare(
+  await db.run(
     `UPDATE product_requests
      SET status = 'purchased',
          purchased_by_user_id = ?,
-         purchased_at = datetime('now')
-     WHERE id = ? AND status = 'pending'`
-  ).run(actor.id, id);
+         purchased_at = ${db.nowExpr()}
+     WHERE id = ? AND status = 'pending'`,
+    actor.id,
+    id
+  );
 
-  logAudit(db, actor, 'MARK_PRODUCT_REQUEST_PURCHASED', 'product_request', id, {
+  await logAudit(db, actor, 'MARK_PRODUCT_REQUEST_PURCHASED', 'product_request', id, {
     product_name: existing.product_name,
   });
 
   return { purchased: true, id };
 }
-
-

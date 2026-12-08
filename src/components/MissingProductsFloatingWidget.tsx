@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BookmarkPlus, CheckCircle2, ClipboardList, Plus, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
 import type { ProductRequest } from '../types/omnipos';
 
@@ -37,6 +38,12 @@ export const MissingProductsFloatingWidget: React.FC = () => {
       setOpen(false);
     }
   }, [canAccess, fetchRequests]);
+
+  useRealtimeEvent(['product_request:changed', 'database:restored'], () => {
+    if (canAccess) {
+      void fetchRequests();
+    }
+  });
 
   useEffect(() => {
     if (!open) return;

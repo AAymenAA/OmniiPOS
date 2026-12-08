@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Eye, Search } from 'lucide-react';
 import { ThermalReceiptModal } from '../components/ThermalReceiptModal';
 import { useApp } from '../context/AppContext';
+import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
 import type { SaleInvoice } from '../types/omnipos';
 import { formatDateTime, formatDZD } from '../utils/format';
@@ -25,6 +26,10 @@ export const InvoicesPage: React.FC = () => {
   useEffect(() => {
     loadSales();
   }, [loadSales]);
+
+  useRealtimeEvent(['sale:created', 'database:restored'], () => {
+    void loadSales();
+  });
 
   const openReceipt = async (id: number) => {
     try {

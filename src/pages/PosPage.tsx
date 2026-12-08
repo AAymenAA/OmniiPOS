@@ -35,6 +35,7 @@ import type { NavPage } from '../components/Layout';
 import { NumericKeypadPad } from '../components/NumericKeypad';
 import { ThermalReceiptModal } from '../components/ThermalReceiptModal';
 import { useApp } from '../context/AppContext';
+import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
 import type { Product, SaleInvoice } from '../types/omnipos';
 import {
@@ -407,6 +408,13 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     document.addEventListener('visibilitychange', refreshVisibleProducts);
     return () => document.removeEventListener('visibilitychange', refreshVisibleProducts);
   }, [loadProducts]);
+
+  useRealtimeEvent(
+    ['product:changed', 'sale:created', 'return:created', 'purchase:changed', 'database:restored'],
+    () => {
+      void loadProducts();
+    }
+  );
 
   const productGroups = useMemo(
     () => groupProductsByCategory(products, lang, t.pos.uncategorized),

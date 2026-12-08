@@ -1,30 +1,78 @@
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import type { PermissionKey, User } from '../src/types/omnipos.ts';
 import { PosCache } from './cache/posCache.ts';
-import { createAuthToken, hasPermission, resolveSafeBackupPath, ROLE_PERMISSIONS, verifyAuthToken } from './security.ts';
+import { createDatabase } from './db.ts';
+import type { DbClient, PostgresConnectionParams } from './dbClient.ts';
+import {
+  DEFAULT_POSTGRES_PARAMS,
+  readStoredDbConfig,
+  sanitizeDbConfigForApi,
+  writeStoredDbConfig,
+} from './dbConfig.ts';
+import { copyDatabaseContents, openPostgresDatabase, testPostgresConnection } from './dbPostgres.ts';
+import type { RealtimeHub } from './realtime.ts';
+import {
+  createAuthToken,
+  hasPermission,
+  resolveSafeBackupPath,
+  ROLE_PERMISSIONS,
+  verifyAuthToken,
+} from './security.ts';
 import * as svc from './services/posService.ts';
-import { AppError } from './services/posService.ts';
-import { applyGitHubUpdateInApp, checkGitHubUpdates, downloadGitHubUpdatePackage } from './services/updateService.ts';
+import { AppError, type TerminalContext } from './services/posService.ts';
+import {
+  applyGitHubUpdateInApp,
+  checkGitHubUpdates,
+  downloadGitHubUpdatePackage,
+} from './services/updateService.ts';
 
 export interface DbContext {
-  db: DatabaseSync;
+  db: DbClient;
   dbPath: string;
   backupDir: string;
   cache?: PosCache;
   fetchImpl?: typeof fetch;
   localCommitSha?: string | null;
   liveAppDir?: string;
+  realtime?: RealtimeHub;
+  port?: number;
+  dbStartupError?: string | null;
 }
 
 declare global {
   namespace Express {
     interface Request {
       currentUser?: User;
+      terminalContext?: TerminalContext;
     }
   }
+}
+
+function decodeHeaderValue(raw: string | string[] | undefined): string {
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (!value) return '';
+  try {
+    return decodeURIComponent(value.trim());
+  } catch {
+    return value.trim();
+  }
+}
+
+export function parseTerminalFromRequest(req: express.Request): TerminalContext {
+  const terminalId = decodeHeaderValue(req.headers['x-terminal-id']);
+  const terminalName = decodeHeaderValue(req.headers['x-terminal-name']);
+  const rawIp =
+    decodeHeaderValue(req.headers['x-forwarded-for']).split(',')[0]?.trim() ||
+    req.socket?.remoteAddress ||
+    '';
+  const cleanIp = rawIp.replace(/^::ffff:/, '');
+  return svc.normalizeTerminalContext({
+    terminalId: terminalId || undefined,
+    terminalName: terminalName || undefined,
+    ipAddress: cleanIp || null,
+  });
 }
 
 const asyncHandler = (
@@ -39,7 +87,13 @@ export function createApiRouter(ctx: DbContext) {
   const router = express.Router();
   const cache = ctx.cache ?? new PosCache();
 
-  const requireAuth: express.RequestHandler = (req, res, next) => {
+  const attachTerminal: express.RequestHandler = (req, _res, next) => {
+    req.terminalContext = parseTerminalFromRequest(req);
+    next();
+  };
+  router.use(attachTerminal);
+
+  const requireAuth: express.RequestHandler = asyncHandler(async (req, res, next) => {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     if (!token) {
@@ -51,16 +105,43 @@ export function createApiRouter(ctx: DbContext) {
       res.status(401).json({ error: 'Invalid or expired session token', code: 'INVALID_TOKEN' });
       return;
     }
-    const user = ctx.db
-      .prepare('SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?')
-      .get(payload.userId) as unknown as User | undefined;
+    const user = await ctx.db.get<User>(
+      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+      payload.userId
+    );
     if (!user || !user.is_active) {
       res.status(401).json({ error: 'Account unavailable or deactivated', code: 'USER_INACTIVE' });
       return;
     }
     req.currentUser = user;
+    const termCtx = req.terminalContext ?? svc.DEFAULT_TERMINAL;
+    const terminal = await svc.upsertTerminalActivity(ctx.db, termCtx, user, termCtx.ipAddress);
+    if (terminal.is_active === 0) {
+      res.status(403).json({ error: 'This POS terminal is deactivated', code: 'TERMINAL_DISABLED' });
+      return;
+    }
     next();
-  };
+  });
+
+  // Allows configuring database either before initial store setup OR by an authenticated Admin
+  const requireSetupOrAdmin: express.RequestHandler = asyncHandler(async (req, res, next) => {
+    const status = await svc.getSetupStatus(ctx.db);
+    if (status.needsSetup) {
+      next();
+      return;
+    }
+    requireAuth(req, res, (authErr?: unknown) => {
+      if (authErr) {
+        next(authErr);
+        return;
+      }
+      if (!req.currentUser || req.currentUser.role !== 'admin') {
+        res.status(403).json({ error: 'Administrator access required', code: 'FORBIDDEN' });
+        return;
+      }
+      next();
+    });
+  });
 
   const requirePermission = (perm: PermissionKey): express.RequestHandler => {
     return (req, res, next) => {
@@ -88,9 +169,222 @@ export function createApiRouter(ctx: DbContext) {
     next();
   };
 
-  router.get('/health', (_req, res) => {
-    res.json({ ok: true, timestamp: new Date().toISOString(), cache: cache.getStats() });
+  router.get('/health', (req, res) => {
+    res.json({
+      ok: true,
+      app: 'OmniPOS',
+      timestamp: new Date().toISOString(),
+      dbEngine: ctx.db.dialect,
+      dbStartupError: ctx.dbStartupError || null,
+      cache: cache.getStats(),
+      terminal: req.terminalContext ?? svc.DEFAULT_TERMINAL,
+      onlineTerminals: Array.from(ctx.realtime?.getOnlineTerminalIds() ?? []),
+      wsClients: ctx.realtime?.getClientCount() ?? 0,
+    });
   });
+
+  // Network & Terminals
+  router.get(
+    '/network/info',
+    requireAuth,
+    asyncHandler(async (_req, res) => {
+      const port = ctx.port || Number(process.env.PORT) || 3000;
+      const info = svc.getLanNetworkAddresses(port);
+      res.json({
+        port,
+        hostname: info.hostname,
+        urls: info.urls,
+        onlineTerminals: Array.from(ctx.realtime?.getOnlineTerminalIds() ?? []),
+      });
+    })
+  );
+
+  router.get(
+    '/terminals',
+    requireAuth,
+    asyncHandler(async (_req, res) => {
+      const online = ctx.realtime?.getOnlineTerminalIds();
+      res.json(await svc.listTerminals(ctx.db, online));
+    })
+  );
+
+  router.put(
+    '/terminals/:id',
+    requireAuth,
+    requirePermission('settings.manage'),
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid terminal ID');
+      const updated = await svc.updateTerminal(ctx.db, req.currentUser!, id, req.body || {});
+      ctx.realtime?.broadcast('terminals:updated', {
+        terminalId: updated.terminal_code,
+        actorName: req.currentUser!.full_name,
+        entityId: updated.id,
+      });
+      res.json(updated);
+    })
+  );
+
+  // Database Engine Configuration (Local SQLite vs Local PostgreSQL Server)
+  router.get(
+    '/database/config',
+    requireSetupOrAdmin,
+    asyncHandler(async (_req, res) => {
+      const isPostgresEnvForced = Boolean(
+        (process.env.OMNIPOS_DB_ENGINE || '').trim().toLowerCase() === 'postgres' ||
+          (process.env.DATABASE_URL || '').trim() ||
+          (process.env.PGHOST || '').trim()
+      );
+      const stored = readStoredDbConfig(ctx.dbPath);
+      res.json({
+        activeEngine: ctx.db.dialect,
+        isPostgresEnvForced,
+        dbStartupError: ctx.dbStartupError || null,
+        config: sanitizeDbConfigForApi(stored),
+      });
+    })
+  );
+
+  router.post(
+    '/database/test',
+    requireSetupOrAdmin,
+    asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as Partial<PostgresConnectionParams> & {
+        createDatabaseIfMissing?: boolean;
+      };
+      const stored = readStoredDbConfig(ctx.dbPath);
+      const host = String(body.host || stored.postgres.host || '127.0.0.1').trim();
+      const port = Number(body.port || stored.postgres.port || 5432);
+      const database = String(body.database || stored.postgres.database || 'omnipos').trim();
+      const user = String(body.user || stored.postgres.user || 'postgres').trim();
+      const password =
+        typeof body.password === 'string' && body.password.length > 0
+          ? body.password
+          : stored.postgres.password || '';
+      const ssl = Boolean(body.ssl);
+
+      if (!host) throw new AppError(400, 'PostgreSQL host is required');
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new AppError(400, 'Invalid PostgreSQL port');
+      }
+      if (!database) throw new AppError(400, 'PostgreSQL database name is required');
+      if (!user) throw new AppError(400, 'PostgreSQL username is required');
+
+      const result = await testPostgresConnection(
+        { host, port, database, user, password, ssl },
+        body.createDatabaseIfMissing !== false
+      );
+      res.json(result);
+    })
+  );
+
+  router.post(
+    '/database/configure',
+    requireSetupOrAdmin,
+    asyncHandler(async (req, res) => {
+      const isPostgresEnvForced = Boolean(
+        (process.env.OMNIPOS_DB_ENGINE || '').trim().toLowerCase() === 'postgres' ||
+          (process.env.DATABASE_URL || '').trim() ||
+          (process.env.PGHOST || '').trim()
+      );
+      if (isPostgresEnvForced) {
+        throw new AppError(
+          400,
+          'Database engine is locked by environment variables (OMNIPOS_DB_ENGINE / DATABASE_URL / PGHOST)'
+        );
+      }
+
+      const body = (req.body || {}) as {
+        engine?: 'sqlite' | 'postgres';
+        migrateData?: boolean;
+        postgres?: Partial<PostgresConnectionParams> & { createDatabaseIfMissing?: boolean };
+      };
+
+      const targetEngine = body.engine === 'postgres' ? 'postgres' : 'sqlite';
+      const stored = readStoredDbConfig(ctx.dbPath);
+
+      if (targetEngine === 'postgres') {
+        const pgBody = body.postgres || {};
+        const pgParams: PostgresConnectionParams = {
+          host: String(pgBody.host || stored.postgres.host || DEFAULT_POSTGRES_PARAMS.host).trim(),
+          port: Number(pgBody.port || stored.postgres.port || DEFAULT_POSTGRES_PARAMS.port),
+          database: String(pgBody.database || stored.postgres.database || DEFAULT_POSTGRES_PARAMS.database).trim(),
+          user: String(pgBody.user || stored.postgres.user || DEFAULT_POSTGRES_PARAMS.user).trim(),
+          password:
+            typeof pgBody.password === 'string' && pgBody.password.length > 0
+              ? pgBody.password
+              : stored.postgres.password || '',
+          ssl: pgBody.ssl !== undefined ? Boolean(pgBody.ssl) : Boolean(stored.postgres.ssl),
+        };
+
+        if (!pgParams.host || !pgParams.database || !pgParams.user) {
+          throw new AppError(400, 'PostgreSQL host, database name, and user are required');
+        }
+
+        const newPgDb = await openPostgresDatabase(pgParams, pgBody.createDatabaseIfMissing !== false);
+        let migrationCounts: Record<string, number> | null = null;
+        try {
+          if (body.migrateData !== false && ctx.db.dialect === 'sqlite') {
+            migrationCounts = await copyDatabaseContents(ctx.db, newPgDb);
+          }
+          writeStoredDbConfig(ctx.dbPath, {
+            engine: 'postgres',
+            postgres: pgParams,
+          });
+          const oldDb = ctx.db;
+          ctx.db = newPgDb;
+          ctx.dbStartupError = null;
+          await oldDb.close().catch(() => {});
+        } catch (err) {
+          await newPgDb.close().catch(() => {});
+          throw err;
+        }
+
+        await cache.invalidateAll();
+        ctx.realtime?.broadcast('database:reconfigured', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser?.full_name || 'Setup',
+        });
+
+        res.json({
+          activeEngine: 'postgres',
+          migrated: Boolean(migrationCounts),
+          migrationCounts,
+          config: sanitizeDbConfigForApi(readStoredDbConfig(ctx.dbPath)),
+        });
+        return;
+      }
+
+      // Switch back to local SQLite
+      const nextConfig = {
+        engine: 'sqlite' as const,
+        postgres: stored.postgres,
+      };
+      if (ctx.db.dialect !== 'sqlite') {
+        const newSqliteDb = createDatabase(ctx.dbPath);
+        writeStoredDbConfig(ctx.dbPath, nextConfig);
+        const oldDb = ctx.db;
+        ctx.db = newSqliteDb;
+        ctx.dbStartupError = null;
+        await oldDb.close().catch(() => {});
+      } else {
+        writeStoredDbConfig(ctx.dbPath, nextConfig);
+      }
+
+      await cache.invalidateAll();
+      ctx.realtime?.broadcast('database:reconfigured', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser?.full_name || 'Setup',
+      });
+
+      res.json({
+        activeEngine: 'sqlite',
+        migrated: false,
+        migrationCounts: null,
+        config: sanitizeDbConfigForApi(readStoredDbConfig(ctx.dbPath)),
+      });
+    })
+  );
 
   // Setup & Auth
   router.get(
@@ -103,7 +397,9 @@ export function createApiRouter(ctx: DbContext) {
   router.post(
     '/setup/bootstrap',
     asyncHandler(async (req, res) => {
-      const admin = svc.bootstrapAdmin(ctx.db, req.body || {});
+      const admin = await svc.bootstrapAdmin(ctx.db, req.body || {});
+      const termCtx = req.terminalContext ?? svc.DEFAULT_TERMINAL;
+      await svc.upsertTerminalActivity(ctx.db, termCtx, admin, termCtx.ipAddress);
       await cache.invalidateAll();
       const token = createAuthToken(admin);
       res.status(201).json({
@@ -122,8 +418,17 @@ export function createApiRouter(ctx: DbContext) {
       if (typeof username !== 'string' || typeof password !== 'string') {
         throw new AppError(400, 'Username and password are required');
       }
-      const user = svc.authenticateUser(ctx.db, username, password);
+      const user = await svc.authenticateUser(ctx.db, username, password);
+      const termCtx = req.terminalContext ?? svc.DEFAULT_TERMINAL;
+      const terminal = await svc.upsertTerminalActivity(ctx.db, termCtx, user, termCtx.ipAddress);
+      if (terminal.is_active === 0) {
+        throw new AppError(403, 'This POS terminal is deactivated', 'TERMINAL_DISABLED');
+      }
       const token = createAuthToken(user);
+      ctx.realtime?.broadcast('terminals:updated', {
+        terminalId: termCtx.terminalId,
+        actorName: user.full_name,
+      });
       res.json({
         user,
         token,
@@ -160,8 +465,12 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requirePermission('settings.manage'),
     asyncHandler(async (req, res) => {
-      const updated = svc.updateSettings(ctx.db, req.currentUser!, req.body || {});
+      const updated = await svc.updateSettings(ctx.db, req.currentUser!, req.body || {});
       await cache.onSettingsUpdated(updated);
+      ctx.realtime?.broadcast('settings:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
       res.json(updated);
     })
   );
@@ -172,8 +481,12 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requireAdmin,
     asyncHandler(async (req, res) => {
-      const result = svc.deleteAllProducts(ctx.db, req.currentUser!);
+      const result = await svc.deleteAllProducts(ctx.db, req.currentUser!);
       await cache.invalidateAll();
+      ctx.realtime?.broadcast('product:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
       res.json(result);
     })
   );
@@ -183,8 +496,12 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requireAdmin,
     asyncHandler(async (req, res) => {
-      const result = svc.resetAllStockToZero(ctx.db, req.currentUser!);
+      const result = await svc.resetAllStockToZero(ctx.db, req.currentUser!);
       await cache.onStockAdjusted();
+      ctx.realtime?.broadcast('product:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
       res.json(result);
     })
   );
@@ -194,27 +511,46 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requireAdmin,
     asyncHandler(async (req, res) => {
-      const result = svc.resetNegativeStockToZero(ctx.db, req.currentUser!);
+      const result = await svc.resetNegativeStockToZero(ctx.db, req.currentUser!);
       await cache.onStockAdjusted();
+      ctx.realtime?.broadcast('product:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
       res.json(result);
     })
   );
 
   // Users & Roles
-  router.get('/users', requireAuth, requirePermission('users.manage'), (_req, res) => {
-    res.json({ users: svc.listUsers(ctx.db), rolePermissions: ROLE_PERMISSIONS });
-  });
+  router.get(
+    '/users',
+    requireAuth,
+    requirePermission('users.manage'),
+    asyncHandler(async (_req, res) => {
+      res.json({ users: await svc.listUsers(ctx.db), rolePermissions: ROLE_PERMISSIONS });
+    })
+  );
 
-  router.post('/users', requireAuth, requirePermission('users.manage'), (req, res) => {
-    const created = svc.createUser(ctx.db, req.currentUser!, req.body || {});
-    res.status(201).json(created);
-  });
+  router.post(
+    '/users',
+    requireAuth,
+    requirePermission('users.manage'),
+    asyncHandler(async (req, res) => {
+      const created = await svc.createUser(ctx.db, req.currentUser!, req.body || {});
+      res.status(201).json(created);
+    })
+  );
 
-  router.put('/users/:id', requireAuth, requirePermission('users.manage'), (req, res) => {
-    const id = Number.parseInt(req.params.id, 10);
-    if (Number.isNaN(id)) throw new AppError(400, 'Invalid user ID');
-    res.json(svc.updateUser(ctx.db, req.currentUser!, id, req.body || {}));
-  });
+  router.put(
+    '/users/:id',
+    requireAuth,
+    requirePermission('users.manage'),
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid user ID');
+      res.json(await svc.updateUser(ctx.db, req.currentUser!, id, req.body || {}));
+    })
+  );
 
   // Categories
   router.get(
@@ -231,8 +567,12 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requirePermission('products.manage'),
     asyncHandler(async (req, res) => {
-      const created = svc.createCategory(ctx.db, req.currentUser!, req.body || {});
+      const created = await svc.createCategory(ctx.db, req.currentUser!, req.body || {});
       await cache.onCategoryChanged();
+      ctx.realtime?.broadcast('product:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
       res.status(201).json(created);
     })
   );
@@ -244,8 +584,12 @@ export function createApiRouter(ctx: DbContext) {
     asyncHandler(async (req, res) => {
       const id = Number.parseInt(req.params.id, 10);
       if (Number.isNaN(id)) throw new AppError(400, 'Invalid category ID');
-      const result = svc.deleteCategory(ctx.db, req.currentUser!, id);
+      const result = await svc.deleteCategory(ctx.db, req.currentUser!, id);
       await cache.onCategoryChanged();
+      ctx.realtime?.broadcast('product:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
       res.json(result);
     })
   );
@@ -282,8 +626,13 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requirePermission('products.manage'),
     asyncHandler(async (req, res) => {
-      const created = svc.createProduct(ctx.db, req.currentUser!, req.body || {});
+      const created = await svc.createProduct(ctx.db, req.currentUser!, req.body || {});
       await cache.onProductCreated(created);
+      ctx.realtime?.broadcast('product:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: created.id,
+      });
       res.status(201).json(created);
     })
   );
@@ -294,8 +643,12 @@ export function createApiRouter(ctx: DbContext) {
     requirePermission('products.manage'),
     asyncHandler(async (req, res) => {
       const canEditPrice = hasPermission(req.currentUser!.role, 'products.edit_price');
-      const result = svc.importProductsFromCsv(ctx.db, req.currentUser!, req.body || {}, canEditPrice);
+      const result = await svc.importProductsFromCsv(ctx.db, req.currentUser!, req.body || {}, canEditPrice);
       await cache.onProductsBulkImported();
+      ctx.realtime?.broadcast('product:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
       res.status(201).json(result);
     })
   );
@@ -308,8 +661,13 @@ export function createApiRouter(ctx: DbContext) {
       const id = Number.parseInt(req.params.id, 10);
       if (Number.isNaN(id)) throw new AppError(400, 'Invalid product ID');
       const canEditPrice = hasPermission(req.currentUser!.role, 'products.edit_price');
-      const updated = svc.updateProduct(ctx.db, req.currentUser!, id, req.body || {}, canEditPrice);
+      const updated = await svc.updateProduct(ctx.db, req.currentUser!, id, req.body || {}, canEditPrice);
       await cache.onProductUpdated(updated);
+      ctx.realtime?.broadcast('product:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: updated.id,
+      });
       res.json(updated);
     })
   );
@@ -321,8 +679,13 @@ export function createApiRouter(ctx: DbContext) {
     asyncHandler(async (req, res) => {
       const id = Number.parseInt(req.params.id, 10);
       if (Number.isNaN(id)) throw new AppError(400, 'Invalid product ID');
-      const result = svc.deleteProduct(ctx.db, req.currentUser!, id);
+      const result = await svc.deleteProduct(ctx.db, req.currentUser!, id);
       await cache.onProductDeleted();
+      ctx.realtime?.broadcast('product:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
       res.json(result);
     })
   );
@@ -362,7 +725,7 @@ export function createApiRouter(ctx: DbContext) {
         res.json(data);
         return;
       }
-      res.json(svc.listStockMovements(ctx.db, productId));
+      res.json(await svc.listStockMovements(ctx.db, productId));
     })
   );
 
@@ -371,19 +734,39 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requirePermission('inventory.adjust'),
     asyncHandler(async (req, res) => {
-      const adjusted = svc.adjustStock(ctx.db, req.currentUser!, req.body || {});
-      const updatedProduct = svc.getProductById(ctx.db, adjusted.product_id);
+      const adjusted = await svc.adjustStock(ctx.db, req.currentUser!, req.body || {});
+      const updatedProduct = await svc.getProductById(ctx.db, adjusted.product_id);
       await cache.onStockAdjusted(updatedProduct);
+      ctx.realtime?.broadcast('product:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: adjusted.product_id,
+      });
       res.status(201).json(adjusted);
     })
   );
 
-  // Cash Register Sessions
+  // Cash Register Sessions (per-terminal)
   router.get(
     '/cash-sessions/active',
     requireAuth,
+    asyncHandler(async (req, res) => {
+      const terminalId = req.query.terminalId
+        ? String(req.query.terminalId)
+        : (req.terminalContext?.terminalId || svc.DEFAULT_TERMINAL.terminalId);
+      res.json({
+        session: await cache.getActiveCashSession(terminalId, () =>
+          svc.getActiveCashSession(ctx.db, terminalId)
+        ),
+      });
+    })
+  );
+
+  router.get(
+    '/cash-sessions/active-all',
+    requireAuth,
     asyncHandler(async (_req, res) => {
-      res.json({ session: await cache.getActiveCashSession(() => svc.getActiveCashSession(ctx.db)) });
+      res.json(await svc.listActiveCashSessions(ctx.db));
     })
   );
 
@@ -401,8 +784,13 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requirePermission('cash.manage'),
     asyncHandler(async (req, res) => {
-      const session = svc.openCashSession(ctx.db, req.currentUser!, req.body || {});
+      const session = await svc.openCashSession(ctx.db, req.currentUser!, req.body || {}, req.terminalContext);
       await cache.onCashSessionChanged();
+      ctx.realtime?.broadcast('cash:changed', {
+        terminalId: session.terminal_id,
+        actorName: req.currentUser!.full_name,
+        entityId: session.id,
+      });
       res.status(201).json(session);
     })
   );
@@ -414,22 +802,37 @@ export function createApiRouter(ctx: DbContext) {
     asyncHandler(async (req, res) => {
       const id = Number.parseInt(req.params.id, 10);
       if (Number.isNaN(id)) throw new AppError(400, 'Invalid cash session ID');
-      const session = svc.closeCashSession(ctx.db, req.currentUser!, id, req.body || {});
+      const session = await svc.closeCashSession(ctx.db, req.currentUser!, id, req.body || {});
       await cache.onCashSessionChanged();
+      ctx.realtime?.broadcast('cash:changed', {
+        terminalId: session.terminal_id,
+        actorName: req.currentUser!.full_name,
+        entityId: session.id,
+      });
       res.json(session);
     })
   );
 
   // Sales & POS
-  router.get('/sales', requireAuth, requirePermission('invoices.view'), (_req, res) => {
-    res.json(svc.listSales(ctx.db));
-  });
+  router.get(
+    '/sales',
+    requireAuth,
+    requirePermission('invoices.view'),
+    asyncHandler(async (_req, res) => {
+      res.json(await svc.listSales(ctx.db));
+    })
+  );
 
-  router.get('/sales/:id', requireAuth, requirePermission('invoices.view'), (req, res) => {
-    const id = Number.parseInt(req.params.id, 10);
-    if (Number.isNaN(id)) throw new AppError(400, 'Invalid sale ID');
-    res.json(svc.getSaleById(ctx.db, id));
-  });
+  router.get(
+    '/sales/:id',
+    requireAuth,
+    requirePermission('invoices.view'),
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid sale ID');
+      res.json(await svc.getSaleById(ctx.db, id));
+    })
+  );
 
   router.post(
     '/sales',
@@ -437,22 +840,37 @@ export function createApiRouter(ctx: DbContext) {
     requirePermission('pos.sell'),
     asyncHandler(async (req, res) => {
       const lang = req.headers['accept-language'] === 'ar' ? 'ar' : 'fr';
-      const sale = svc.createSale(ctx.db, req.currentUser!, req.body || {}, lang);
+      const sale = await svc.createSale(ctx.db, req.currentUser!, req.body || {}, lang, req.terminalContext);
       await cache.onSaleCreated();
+      ctx.realtime?.broadcast('sale:created', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: (sale as { id?: number }).id,
+      });
       res.status(201).json(sale);
     })
   );
 
   // Returns
-  router.get('/returns', requireAuth, requirePermission('returns.view'), (_req, res) => {
-    res.json(svc.listReturns(ctx.db));
-  });
+  router.get(
+    '/returns',
+    requireAuth,
+    requirePermission('returns.view'),
+    asyncHandler(async (_req, res) => {
+      res.json(await svc.listReturns(ctx.db));
+    })
+  );
 
-  router.get('/returns/:id', requireAuth, requirePermission('returns.view'), (req, res) => {
-    const id = Number.parseInt(req.params.id, 10);
-    if (Number.isNaN(id)) throw new AppError(400, 'Invalid return ID');
-    res.json(svc.getReturnById(ctx.db, id));
-  });
+  router.get(
+    '/returns/:id',
+    requireAuth,
+    requirePermission('returns.view'),
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid return ID');
+      res.json(await svc.getReturnById(ctx.db, id));
+    })
+  );
 
   router.post(
     '/returns',
@@ -460,8 +878,13 @@ export function createApiRouter(ctx: DbContext) {
     requirePermission('returns.create'),
     asyncHandler(async (req, res) => {
       const lang = req.headers['accept-language'] === 'ar' ? 'ar' : 'fr';
-      const ret = svc.createReturn(ctx.db, req.currentUser!, req.body || {}, lang);
+      const ret = await svc.createReturn(ctx.db, req.currentUser!, req.body || {}, lang, req.terminalContext);
       await cache.onReturnCreated();
+      ctx.realtime?.broadcast('return:created', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: (ret as { id?: number }).id,
+      });
       res.status(201).json(ret);
     })
   );
@@ -481,8 +904,12 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requirePermission('suppliers.manage'),
     asyncHandler(async (req, res) => {
-      const created = svc.createSupplier(ctx.db, req.currentUser!, req.body || {});
+      const created = await svc.createSupplier(ctx.db, req.currentUser!, req.body || {});
       await cache.onSupplierChanged();
+      ctx.realtime?.broadcast('supplier:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
       res.status(201).json(created);
     })
   );
@@ -494,8 +921,13 @@ export function createApiRouter(ctx: DbContext) {
     asyncHandler(async (req, res) => {
       const id = Number.parseInt(req.params.id, 10);
       if (Number.isNaN(id)) throw new AppError(400, 'Invalid supplier ID');
-      const updated = svc.updateSupplier(ctx.db, req.currentUser!, id, req.body || {});
+      const updated = await svc.updateSupplier(ctx.db, req.currentUser!, id, req.body || {});
       await cache.onSupplierChanged(id);
+      ctx.realtime?.broadcast('supplier:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
       res.json(updated);
     })
   );
@@ -518,54 +950,93 @@ export function createApiRouter(ctx: DbContext) {
     asyncHandler(async (req, res) => {
       const id = Number.parseInt(req.params.id, 10);
       if (Number.isNaN(id)) throw new AppError(400, 'Invalid supplier ID');
-      const payment = svc.recordSupplierPayment(ctx.db, req.currentUser!, { ...req.body, supplier_id: id });
+      const payment = await svc.recordSupplierPayment(
+        ctx.db,
+        req.currentUser!,
+        { ...req.body, supplier_id: id },
+        req.terminalContext
+      );
       await cache.onSupplierChanged(id);
+      ctx.realtime?.broadcast('supplier:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
       res.status(201).json(payment);
     })
   );
 
   // Purchases
-  router.get('/purchases', requireAuth, requirePermission('purchases.view'), (_req, res) => {
-    res.json(svc.listPurchases(ctx.db));
-  });
+  router.get(
+    '/purchases',
+    requireAuth,
+    requirePermission('purchases.view'),
+    asyncHandler(async (_req, res) => {
+      res.json(await svc.listPurchases(ctx.db));
+    })
+  );
 
-  router.get('/purchases/:id', requireAuth, requirePermission('purchases.view'), (req, res) => {
-    const id = Number.parseInt(req.params.id, 10);
-    if (Number.isNaN(id)) throw new AppError(400, 'Invalid purchase ID');
-    res.json(svc.getPurchaseById(ctx.db, id));
-  });
+  router.get(
+    '/purchases/:id',
+    requireAuth,
+    requirePermission('purchases.view'),
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid purchase ID');
+      res.json(await svc.getPurchaseById(ctx.db, id));
+    })
+  );
 
   router.post(
     '/purchases',
     requireAuth,
     requirePermission('purchases.create'),
     asyncHandler(async (req, res) => {
-      const purchase = svc.createPurchaseInvoice(ctx.db, req.currentUser!, req.body || {});
+      const purchase = await svc.createPurchaseInvoice(
+        ctx.db,
+        req.currentUser!,
+        req.body || {},
+        req.terminalContext
+      );
       const supplierId = Number(req.body?.supplier_id);
       await cache.onPurchaseCreated(Number.isFinite(supplierId) ? supplierId : undefined);
+      ctx.realtime?.broadcast('purchase:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: (purchase as { id?: number }).id,
+      });
       res.status(201).json(purchase);
     })
   );
 
   // Expenses
-  router.get('/expenses', requireAuth, requirePermission('expenses.view'), (req, res) => {
-    res.json(
-      svc.listExpenses(ctx.db, {
-        startDate: req.query.startDate ? String(req.query.startDate) : undefined,
-        endDate: req.query.endDate ? String(req.query.endDate) : undefined,
-        category: req.query.category ? String(req.query.category) : undefined,
-      })
-    );
-  });
+  router.get(
+    '/expenses',
+    requireAuth,
+    requirePermission('expenses.view'),
+    asyncHandler(async (req, res) => {
+      res.json(
+        await svc.listExpenses(ctx.db, {
+          startDate: req.query.startDate ? String(req.query.startDate) : undefined,
+          endDate: req.query.endDate ? String(req.query.endDate) : undefined,
+          category: req.query.category ? String(req.query.category) : undefined,
+        })
+      );
+    })
+  );
 
   router.post(
     '/expenses',
     requireAuth,
     requirePermission('expenses.manage'),
     asyncHandler(async (req, res) => {
-      const created = svc.createExpense(ctx.db, req.currentUser!, req.body || {});
+      const created = await svc.createExpense(ctx.db, req.currentUser!, req.body || {}, req.terminalContext);
       const supplierId = Number(req.body?.supplier_id);
       await cache.onExpenseChanged(Number.isFinite(supplierId) ? supplierId : undefined);
+      ctx.realtime?.broadcast('expense:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
       res.status(201).json(created);
     })
   );
@@ -581,12 +1052,14 @@ export function createApiRouter(ctx: DbContext) {
       const startDate = req.query.startDate ? String(req.query.startDate) : undefined;
       const endDate = req.query.endDate ? String(req.query.endDate) : undefined;
       const effectiveMode = mode || (startDate || endDate ? 'range' : 'today');
+      const terminalId = req.terminalContext?.terminalId || svc.DEFAULT_TERMINAL.terminalId;
       res.json(
         await cache.getDashboard(
           startDate,
           endDate,
-          () => svc.getDashboardMetrics(ctx.db, startDate, endDate, effectiveMode),
-          effectiveMode
+          () => svc.getDashboardMetrics(ctx.db, startDate, endDate, effectiveMode, terminalId),
+          effectiveMode,
+          terminalId
         )
       );
     })
@@ -610,17 +1083,32 @@ export function createApiRouter(ctx: DbContext) {
   );
 
   // Audit & Backups
-  router.get('/audit-logs', requireAuth, requirePermission('audit.view'), (_req, res) => {
-    res.json(svc.listAuditLogs(ctx.db));
-  });
+  router.get(
+    '/audit-logs',
+    requireAuth,
+    requirePermission('audit.view'),
+    asyncHandler(async (_req, res) => {
+      res.json(await svc.listAuditLogs(ctx.db));
+    })
+  );
 
-  router.get('/backups', requireAuth, requirePermission('backup.manage'), (_req, res) => {
-    res.json(svc.listBackups(ctx.db));
-  });
+  router.get(
+    '/backups',
+    requireAuth,
+    requirePermission('backup.manage'),
+    asyncHandler(async (_req, res) => {
+      res.json(await svc.listBackups(ctx.db));
+    })
+  );
 
-  router.post('/backups', requireAuth, requirePermission('backup.manage'), (req, res) => {
-    res.status(201).json(svc.createDatabaseBackup(ctx.db, ctx.backupDir, req.currentUser!, 'manual'));
-  });
+  router.post(
+    '/backups',
+    requireAuth,
+    requirePermission('backup.manage'),
+    asyncHandler(async (req, res) => {
+      res.status(201).json(await svc.createDatabaseBackup(ctx.db, ctx.backupDir, req.currentUser!, 'manual'));
+    })
+  );
 
   router.post(
     '/backups/restore',
@@ -629,8 +1117,12 @@ export function createApiRouter(ctx: DbContext) {
     asyncHandler(async (req, res) => {
       const { filename } = req.body || {};
       if (typeof filename !== 'string') throw new AppError(400, 'Backup filename is required');
-      const result = svc.restoreDatabaseFromBackup(ctx, ctx.backupDir, filename, req.currentUser!);
+      const result = await svc.restoreDatabaseFromBackup(ctx, ctx.backupDir, filename, req.currentUser!);
       await cache.invalidateAll();
+      ctx.realtime?.broadcast('database:restored', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
       res.json(result);
     })
   );
@@ -642,7 +1134,7 @@ export function createApiRouter(ctx: DbContext) {
     express.raw({ type: 'application/octet-stream', limit: '200mb' }),
     asyncHandler(async (req, res) => {
       if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-        throw new AppError(400, 'Backup .db file is required');
+        throw new AppError(400, 'Backup file is required');
       }
       let originalFilename = 'imported_backup.db';
       const rawHeader = req.headers['x-backup-filename'];
@@ -653,7 +1145,7 @@ export function createApiRouter(ctx: DbContext) {
           originalFilename = rawHeader.trim();
         }
       }
-      const result = svc.importDatabaseFromBuffer(
+      const result = await svc.importDatabaseFromBuffer(
         ctx,
         ctx.backupDir,
         req.body,
@@ -661,6 +1153,10 @@ export function createApiRouter(ctx: DbContext) {
         req.currentUser!
       );
       await cache.invalidateAll();
+      ctx.realtime?.broadcast('database:restored', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
       res.json(result);
     })
   );
@@ -675,33 +1171,54 @@ export function createApiRouter(ctx: DbContext) {
   });
 
   // Customer-Requested Missing Products
-  router.get('/product-requests', requireAuth, requirePermission('products.view'), (_req, res) => {
-    res.json(svc.listPendingProductRequests(ctx.db));
-  });
+  router.get(
+    '/product-requests',
+    requireAuth,
+    requirePermission('products.view'),
+    asyncHandler(async (_req, res) => {
+      res.json(await svc.listPendingProductRequests(ctx.db));
+    })
+  );
 
-  router.post('/product-requests', requireAuth, requirePermission('products.view'), (req, res) => {
-    const { product_name, notes } = (req.body || {}) as {
-      product_name?: unknown;
-      notes?: unknown;
-    };
-    const created = svc.createProductRequest(ctx.db, req.currentUser!, {
-      product_name,
-      notes,
-    });
-    res.status(201).json(created);
-  });
+  router.post(
+    '/product-requests',
+    requireAuth,
+    requirePermission('products.view'),
+    asyncHandler(async (req, res) => {
+      const { product_name, notes } = (req.body || {}) as {
+        product_name?: unknown;
+        notes?: unknown;
+      };
+      const created = await svc.createProductRequest(ctx.db, req.currentUser!, {
+        product_name,
+        notes,
+      });
+      ctx.realtime?.broadcast('product_request:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: created.id,
+      });
+      res.status(201).json(created);
+    })
+  );
 
   router.post(
     '/product-requests/:id/purchased',
     requireAuth,
     requirePermission('products.view'),
-    (req, res) => {
+    asyncHandler(async (req, res) => {
       const id = Number(req.params.id);
       if (!Number.isInteger(id) || id <= 0) {
         throw new AppError(400, 'Invalid product request id');
       }
-      res.json(svc.markProductRequestPurchased(ctx.db, req.currentUser!, id));
-    }
+      const result = await svc.markProductRequestPurchased(ctx.db, req.currentUser!, id);
+      ctx.realtime?.broadcast('product_request:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.json(result);
+    })
   );
 
   // GitHub Updates
@@ -718,7 +1235,7 @@ export function createApiRouter(ctx: DbContext) {
         localCommitSha: ctx.localCommitSha,
         liveAppDir: ctx.liveAppDir,
       });
-      await cache.onSettingsUpdated(svc.getSettings(ctx.db));
+      await cache.onSettingsUpdated(await svc.getSettings(ctx.db));
       res.json(result);
     })
   );
@@ -735,7 +1252,7 @@ export function createApiRouter(ctx: DbContext) {
         fetchImpl: ctx.fetchImpl,
         liveAppDir: ctx.liveAppDir,
       });
-      await cache.onSettingsUpdated(svc.getSettings(ctx.db));
+      await cache.onSettingsUpdated(await svc.getSettings(ctx.db));
       res.json(applied);
     })
   );
@@ -752,7 +1269,8 @@ export function createApiRouter(ctx: DbContext) {
         branch,
         fetchImpl: ctx.fetchImpl,
       });
-      const safeName = path.basename(pkg.filename).replace(/[^a-zA-Z0-9._-]/g, '_') || 'omnipos-update.zip';
+      const safeName =
+        path.basename(pkg.filename).replace(/[^a-zA-Z0-9._-]/g, '_') || 'omnipos-update.zip';
       res.setHeader('Content-Type', pkg.contentType);
       res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
       res.setHeader('Content-Length', String(pkg.buffer.length));

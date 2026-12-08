@@ -3,6 +3,7 @@ import { AlertTriangle, ArrowUpRight, Calculator, Calendar, Clock } from 'lucide
 import { SalesBarChart } from '../components/Charts';
 import type { NavPage } from '../components/Layout';
 import { useApp } from '../context/AppContext';
+import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
 import type { CashSession, SaleInvoice } from '../types/omnipos';
 import { formatDateTime, formatDZD, formatQty } from '../utils/format';
@@ -82,6 +83,21 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
   useEffect(() => {
     loadDashboard(mode);
   }, [loadDashboard, mode, activeCashSession?.id, activeCashSession?.status]);
+
+  useRealtimeEvent(
+    [
+      'sale:created',
+      'return:created',
+      'cash:changed',
+      'expense:changed',
+      'purchase:changed',
+      'product:changed',
+      'database:restored',
+    ],
+    () => {
+      void loadDashboard(mode);
+    }
+  );
 
   if (loading && !data) {
     return (

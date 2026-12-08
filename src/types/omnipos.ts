@@ -219,6 +219,8 @@ export interface SaleInvoice {
   user_id: number;
   cashier_name_snapshot: string;
   cash_session_id: number | null;
+  terminal_id?: string;
+  terminal_name_snapshot?: string;
   total_cents: number;
   amount_received_cents: number;
   change_cents: number;
@@ -244,6 +246,8 @@ export interface ReturnInvoice {
   user_id: number;
   user_name_snapshot: string;
   cash_session_id: number | null;
+  terminal_id?: string;
+  terminal_name_snapshot?: string;
   total_cents: number;
   notes: string | null;
   created_at: string;
@@ -277,6 +281,8 @@ export interface CashSession {
   id: number;
   user_id: number;
   user_name_snapshot: string;
+  terminal_id: string;
+  terminal_name_snapshot: string;
   opened_at: string;
   closed_at: string | null;
   opening_cash_cents: number;
@@ -419,6 +425,115 @@ export interface ProductRequest {
   created_at: string;
 }
 
+export type NetworkConnectionMode = 'server' | 'client';
+
+export interface NetworkConfig {
+  mode: NetworkConnectionMode;
+  serverUrl: string;
+  terminalId: string;
+  terminalName: string;
+}
+
+export interface TerminalInfo {
+  id: number;
+  terminal_code: string;
+  name: string;
+  ip_address: string | null;
+  last_user_id: number | null;
+  last_user_name: string | null;
+  is_active: number;
+  last_seen_at: string;
+  created_at: string;
+  online?: boolean;
+  has_open_session?: boolean;
+}
+
+export interface NetworkAddressEntry {
+  interfaceName: string;
+  address: string;
+  url: string;
+}
+
+export interface NetworkInfoResponse {
+  port: number;
+  hostname: string;
+  urls: NetworkAddressEntry[];
+  onlineTerminals: string[];
+}
+
+export type RealtimeEventType =
+  | 'connected'
+  | 'terminals:updated'
+  | 'cash:changed'
+  | 'sale:created'
+  | 'return:created'
+  | 'product:changed'
+  | 'purchase:changed'
+  | 'expense:changed'
+  | 'supplier:changed'
+  | 'settings:changed'
+  | 'product_request:changed'
+  | 'database:reconfigured'
+  | 'database:restored';
+
+export interface RealtimeMessage {
+  event: RealtimeEventType;
+  timestamp: string;
+  terminalId?: string;
+  actorName?: string;
+  entityId?: number | string;
+}
+
+export type DatabaseEngine = 'sqlite' | 'postgres';
+
+export interface DatabaseStatusResponse {
+  activeEngine: DatabaseEngine;
+  isPostgresEnvForced: boolean;
+  dbStartupError?: string | null;
+  config: {
+    engine: DatabaseEngine;
+    postgres: {
+      host: string;
+      port: number;
+      database: string;
+      user: string;
+      hasPassword: boolean;
+      ssl: boolean;
+    };
+  };
+}
+
+export interface PostgresTestRequest {
+  host: string;
+  port: number;
+  database: string;
+  user: string;
+  password: string;
+  ssl?: boolean;
+  createDatabaseIfMissing?: boolean;
+}
+
+export interface PostgresTestResponse {
+  ok: true;
+  serverVersion: string;
+  databaseCreated: boolean;
+  existingUsersCount: number;
+  existingProductsCount: number;
+}
+
+export interface DatabaseConfigureRequest {
+  engine: DatabaseEngine;
+  migrateData?: boolean;
+  postgres?: PostgresTestRequest & { createDatabaseIfMissing?: boolean };
+}
+
+export interface DatabaseConfigureResponse {
+  activeEngine: DatabaseEngine;
+  migrated: boolean;
+  migrationCounts: Record<string, number> | null;
+  config: DatabaseStatusResponse['config'];
+}
+
 declare global {
   interface Window {
     omniposDesktop?: {
@@ -426,6 +541,8 @@ declare global {
       platform: string;
       getTourProgress?: () => Promise<TourProgressStore>;
       saveTourProgress?: (data: TourProgressStore) => Promise<boolean>;
+      getNetworkConfig?: () => Promise<NetworkConfig>;
+      saveNetworkConfig?: (config: NetworkConfig) => Promise<NetworkConfig>;
       relaunchApp?: () => Promise<boolean>;
     };
   }

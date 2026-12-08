@@ -3,8 +3,8 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import type { DatabaseSync } from 'node:sqlite';
 import type { UpdateCheckResult, User } from '../../src/types/omnipos.ts';
+import type { DbClient } from '../dbClient.ts';
 import { AppError, getSettings, logAudit, updateSettings } from './posService.ts';
 
 const OWNER_OR_REPO_SEGMENT = /^[a-zA-Z0-9._-]+$/;
@@ -253,7 +253,7 @@ function selectPreferredPatchAsset(assets: GitHubReleaseApi['assets'] = []) {
 }
 
 async function resolveGitHubUpdatePayload(
-  db: DatabaseSync,
+  db: DbClient,
   options: {
     repo?: string;
     branch?: string;
@@ -267,7 +267,7 @@ async function resolveGitHubUpdatePayload(
   downloadUrl: string;
   patchDownloadUrl: string | null;
 }> {
-  const settings = getSettings(db);
+  const settings = await getSettings(db);
   const rawRepo = options.repo !== undefined ? options.repo : settings.github_repo || '';
   const { owner, repo, fullName } = parseGitHubRepo(rawRepo);
   const branch = validateGitHubBranch(options.branch !== undefined ? options.branch : settings.github_branch);
@@ -395,7 +395,7 @@ async function resolveGitHubUpdatePayload(
 }
 
 export async function checkGitHubUpdates(
-  db: DatabaseSync,
+  db: DbClient,
   actor: User,
   options: {
     repo?: string;
@@ -418,9 +418,9 @@ export async function checkGitHubUpdates(
   if (result.installedSha) {
     updatesToSave.github_installed_sha = result.installedSha;
   }
-  updateSettings(db, actor, updatesToSave);
+  await updateSettings(db, actor, updatesToSave);
 
-  logAudit(db, actor, 'CHECK_UPDATES', 'system', result.repo, {
+  await logAudit(db, actor, 'CHECK_UPDATES', 'system', result.repo, {
     branch: result.branch,
     updateAvailable: result.updateAvailable,
     reason: result.reason,
@@ -430,7 +430,7 @@ export async function checkGitHubUpdates(
 }
 
 export async function downloadGitHubUpdatePackage(
-  db: DatabaseSync,
+  db: DbClient,
   actor: User,
   options: {
     repo?: string;
@@ -460,7 +460,7 @@ export async function downloadGitHubUpdatePackage(
   }
 
   const contentType = res.headers.get('content-type') || 'application/octet-stream';
-  logAudit(db, actor, 'DOWNLOAD_UPDATE', 'system', result.repo, {
+  await logAudit(db, actor, 'DOWNLOAD_UPDATE', 'system', result.repo, {
     filename: result.downloadFilename,
     bytes: buffer.length,
   });
@@ -586,7 +586,7 @@ export function extractSafeTarGz(tarGzBuffer: Buffer, destDir: string): void {
 }
 
 export async function applyGitHubUpdateInApp(
-  db: DatabaseSync,
+  db: DbClient,
   actor: User,
   options: {
     repo?: string;
@@ -667,9 +667,9 @@ export async function applyGitHubUpdateInApp(
     if (result.latestCommit?.sha) {
       updatesToSave.github_installed_sha = result.latestCommit.sha;
     }
-    updateSettings(db, actor, updatesToSave);
+    await updateSettings(db, actor, updatesToSave);
 
-    logAudit(db, actor, 'APPLY_UPDATE', 'system', result.repo, {
+    await logAudit(db, actor, 'APPLY_UPDATE', 'system', result.repo, {
       version: nextVersion,
       sha: result.latestCommit?.sha || null,
     });

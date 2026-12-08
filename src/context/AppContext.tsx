@@ -1,14 +1,28 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { translations } from '../i18n/translations';
-import { apiRequest, setApiLanguage, setApiToken } from '../services/api';
+import {
+  apiRequest,
+  getApiToken,
+  setApiLanguage,
+  setApiToken,
+} from '../services/api';
 import type {
   ApplicationSettings,
   CashSession,
+  DatabaseEngine,
   Language,
+  NetworkConfig,
   PermissionKey,
+  RealtimeMessage,
   UpdateCheckResult,
   User,
 } from '../types/omnipos';
+import {
+  DEFAULT_NETWORK_CONFIG,
+  getWebSocketUrl,
+  loadInitialNetworkConfig,
+  persistNetworkConfig,
+} from '../utils/networkConfig';
 
 interface ToastItem {
   id: number;
@@ -43,6 +57,14 @@ interface AppContextValue {
   dismissLoginUpdatePrompt: () => void;
   needsSetup: boolean | null;
   authLoading: boolean;
+  networkConfig: NetworkConfig;
+  updateNetworkConfig: (next: Partial<NetworkConfig>) => Promise<NetworkConfig>;
+  dbEngine: DatabaseEngine;
+  dbStartupError: string | null;
+  wsConnected: boolean;
+  onlineTerminals: string[];
+  refreshSystemStatus: () => Promise<void>;
+  subscribeRealtime: (listener: (msg: RealtimeMessage) => void) => () => void;
   setSessionData: (data: {
     user: User;
     token: string;
@@ -78,9 +100,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [loginUpdatePromptDismissed, setLoginUpdatePromptDismissed] = useState(false);
   const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [networkConfig, setNetworkConfig] = useState<NetworkConfig>(DEFAULT_NETWORK_CONFIG);
+  const [dbEngine, setDbEngine] = useState<DatabaseEngine>('sqlite');
+  const [dbStartupError, setDbStartupError] = useState<string | null>(null);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [onlineTerminals, setOnlineTerminals] = useState<string[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmOptions | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+
+  const realtimeListenersRef = useRef(new Set<(msg: RealtimeMessage) => void>());
+
+  const subscribeRealtime = useCallback((listener: (msg: RealtimeMessage) => void) => {
+    realtimeListenersRef.current.add(listener);
+    return () => {
+      realtimeListenersRef.current.delete(listener);
+    };
+  }, []);
 
   const setLang = useCallback((nextLang: Language) => {
     setLangState(nextLang);
@@ -114,22 +150,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
   }, [lang]);
 
+  const refreshSystemStatus = useCallback(async () => {
+    try {
+      const [setupRes, healthRes] = await Promise.all([
+        apiRequest<{ needsSetup: boolean; storeName: string }>('/setup/status'),
+        apiRequest<{
+          dbEngine?: DatabaseEngine;
+          dbStartupError?: string | null;
+          onlineTerminals?: string[];
+        }>('/health').catch(() => null),
+      ]);
+      setNeedsSetup(setupRes.needsSetup);
+      if (healthRes?.dbEngine === 'postgres' || healthRes?.dbEngine === 'sqlite') {
+        setDbEngine(healthRes.dbEngine);
+      }
+      setDbStartupError(healthRes?.dbStartupError || null);
+      if (Array.isArray(healthRes?.onlineTerminals)) {
+        setOnlineTerminals(healthRes.onlineTerminals);
+      }
+    } catch {
+      setNeedsSetup(false);
+    }
+  }, []);
+
   useEffect(() => {
     let mounted = true;
-    apiRequest<{ needsSetup: boolean; storeName: string }>('/setup/status')
-      .then((res) => {
+    (async () => {
+      try {
+        const cfg = await loadInitialNetworkConfig();
         if (mounted) {
-          setNeedsSetup(res.needsSetup);
-          setAuthLoading(false);
+          setNetworkConfig(cfg);
         }
-      })
-      .catch(() => {
+        await refreshSystemStatus();
+      } finally {
         if (mounted) setAuthLoading(false);
-      });
+      }
+    })();
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [refreshSystemStatus]);
 
   const notify = useCallback((type: 'success' | 'error' | 'info', message: string) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -157,6 +217,116 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, []);
 
+  const updateNetworkConfig = useCallback(
+    async (next: Partial<NetworkConfig>) => {
+      const saved = await persistNetworkConfig(next);
+      setNetworkConfig(saved);
+      return saved;
+    },
+    []
+  );
+
+  // Real-time LAN WebSocket sync when authenticated
+  useEffect(() => {
+    const token = getApiToken();
+    if (!user || !token || typeof WebSocket === 'undefined') {
+      setWsConnected(false);
+      return;
+    }
+
+    let closedIntentionally = false;
+    let socket: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      if (closedIntentionally) return;
+      try {
+        const wsUrl = getWebSocketUrl(token, networkConfig);
+        socket = new WebSocket(wsUrl);
+
+        socket.onopen = () => {
+          if (!closedIntentionally) {
+            setWsConnected(true);
+          }
+        };
+
+        socket.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(String(event.data)) as RealtimeMessage;
+            if (!msg || !msg.event) return;
+
+            if (
+              msg.event === 'cash:changed' ||
+              msg.event === 'sale:created' ||
+              msg.event === 'return:created' ||
+              msg.event === 'database:restored' ||
+              msg.event === 'database:reconfigured'
+            ) {
+              void refreshActiveSession();
+            }
+            if (
+              msg.event === 'settings:changed' ||
+              msg.event === 'database:restored' ||
+              msg.event === 'database:reconfigured'
+            ) {
+              void refreshSettings();
+            }
+            if (
+              msg.event === 'terminals:updated' ||
+              msg.event === 'database:reconfigured' ||
+              msg.event === 'database:restored'
+            ) {
+              void refreshSystemStatus();
+            }
+
+            for (const listener of realtimeListenersRef.current) {
+              try {
+                listener(msg);
+              } catch {
+                // ignore listener error
+              }
+            }
+          } catch {
+            // ignore invalid message
+          }
+        };
+
+        socket.onerror = () => {
+          setWsConnected(false);
+        };
+
+        socket.onclose = () => {
+          setWsConnected(false);
+          if (!closedIntentionally) {
+            reconnectTimer = window.setTimeout(connect, 3000);
+          }
+        };
+      } catch {
+        setWsConnected(false);
+        if (!closedIntentionally) {
+          reconnectTimer = window.setTimeout(connect, 4000);
+        }
+      }
+    };
+
+    connect();
+
+    return () => {
+      closedIntentionally = true;
+      setWsConnected(false);
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (socket) {
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [user, networkConfig, refreshActiveSession, refreshSettings, refreshSystemStatus]);
+
   const setSessionData = useCallback(
     (data: {
       user: User;
@@ -173,14 +343,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (data.settings?.default_language === 'ar' || data.settings?.default_language === 'fr') {
         setLang(data.settings.default_language);
       }
-      refreshActiveSession();
+      void refreshActiveSession();
+      void refreshSystemStatus();
     },
-    [refreshActiveSession, setLang]
+    [refreshActiveSession, refreshSystemStatus, setLang]
   );
-
-  const dismissLoginUpdatePrompt = useCallback(() => {
-    setLoginUpdatePromptDismissed(true);
-  }, []);
 
   const logout = useCallback(() => {
     setApiToken(null);
@@ -189,6 +356,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setActiveCashSession(null);
     setAvailableUpdate(null);
     setLoginUpdatePromptDismissed(false);
+    setWsConnected(false);
   }, []);
 
   const hasPerm = useCallback(
@@ -238,6 +406,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setNeedsSetup(false);
   }, []);
 
+  const dismissLoginUpdatePrompt = useCallback(() => {
+    setLoginUpdatePromptDismissed(true);
+  }, []);
+
   const toggleFullscreen = useCallback(async () => {
     try {
       if (!document.fullscreenElement) {
@@ -273,6 +445,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         dismissLoginUpdatePrompt,
         needsSetup,
         authLoading,
+        networkConfig,
+        updateNetworkConfig,
+        dbEngine,
+        dbStartupError,
+        wsConnected,
+        onlineTerminals,
+        refreshSystemStatus,
+        subscribeRealtime,
         setSessionData,
         logout,
         hasPerm,

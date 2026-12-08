@@ -8,7 +8,7 @@
     "dev": "tsx server.ts",
     "start": "tsx server.ts",
     "build": "vite build",
-    "build:server": "esbuild server.ts --bundle --platform=node --format=cjs --external:vite --outfile=server.cjs",
+    "build:server": "esbuild server.ts --bundle --platform=node --format=cjs --external:vite --external:pg-native --outfile=server.cjs",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js server.cjs",
     "lint": "tsc --noEmit",
@@ -50,15 +50,19 @@
   "dependencies": {
     "@google/genai": "^3.6.1",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/pg": "^8.23.1",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "ioredis": "^6.1.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0",
+    "ws": "^8.23.1",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {

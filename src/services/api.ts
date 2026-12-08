@@ -1,4 +1,5 @@
 import type { Language } from '../types/omnipos';
+import { getApiBaseUrl, getTerminalHeaders } from '../utils/networkConfig';
 
 let authTokenInMemory: string | null = null;
 let currentLanguage: Language = 'ar';
@@ -30,6 +31,7 @@ export class ApiError extends Error {
 export async function apiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     'Accept-Language': currentLanguage,
+    ...getTerminalHeaders(),
     ...(options.headers as Record<string, string> | undefined),
   };
 
@@ -40,7 +42,8 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
     headers['Authorization'] = `Bearer ${authTokenInMemory}`;
   }
 
-  const response = await fetch(`/api${path}`, {
+  const baseUrl = getApiBaseUrl();
+  const response = await fetch(`${baseUrl}/api${path}`, {
     ...options,
     headers,
   });
@@ -64,11 +67,13 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
 export async function downloadProtectedFile(path: string, filename: string): Promise<void> {
   const headers: Record<string, string> = {
     'Accept-Language': currentLanguage,
+    ...getTerminalHeaders(),
   };
   if (authTokenInMemory) {
     headers['Authorization'] = `Bearer ${authTokenInMemory}`;
   }
-  const response = await fetch(`/api${path}`, { headers });
+  const baseUrl = getApiBaseUrl();
+  const response = await fetch(`${baseUrl}/api${path}`, { headers });
   if (!response.ok) {
     let message = 'Download failed';
     try {
@@ -95,13 +100,15 @@ export async function uploadBackupFile(
 ): Promise<{ restored: boolean; filename: string }> {
   const headers: Record<string, string> = {
     'Accept-Language': currentLanguage,
+    ...getTerminalHeaders(),
     'Content-Type': 'application/octet-stream',
     'X-Backup-Filename': encodeURIComponent(file.name),
   };
   if (authTokenInMemory) {
     headers['Authorization'] = `Bearer ${authTokenInMemory}`;
   }
-  const response = await fetch('/api/backups/import', {
+  const baseUrl = getApiBaseUrl();
+  const response = await fetch(`${baseUrl}/api/backups/import`, {
     method: 'POST',
     headers,
     body: file,
@@ -120,4 +127,3 @@ export async function uploadBackupFile(
   }
   return response.json() as Promise<{ restored: boolean; filename: string }>;
 }
-

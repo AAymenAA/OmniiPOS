@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
+  Database,
   Eye,
   EyeOff,
   Globe,
@@ -7,10 +9,14 @@ import {
   LogIn,
   Maximize2,
   Minimize2,
+  Monitor,
   Moon,
+  Server,
   Sun,
   User,
 } from 'lucide-react';
+import { DatabaseConfigModal } from '../components/DatabaseConfigModal';
+import { NetworkConfigModal } from '../components/NetworkConfigModal';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
 import type { ApplicationSettings, PermissionKey, User as UserType } from '../types/omnipos';
@@ -35,6 +41,10 @@ export const AuthScreen: React.FC = () => {
     needsSetup,
     setSessionData,
     notify,
+    networkConfig,
+    dbEngine,
+    dbStartupError,
+    refreshSystemStatus,
   } = useApp();
 
   const [username, setUsername] = useState('');
@@ -45,6 +55,8 @@ export const AuthScreen: React.FC = () => {
   const [rememberMe, setRememberMe] = useState(false);
   const [seedCatalog, setSeedCatalog] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [networkModalOpen, setNetworkModalOpen] = useState(false);
+  const [dbModalOpen, setDbModalOpen] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -127,8 +139,36 @@ export const AuthScreen: React.FC = () => {
           />
         </div>
 
-        {/* Right Side: Theme, Language & Fullscreen Controls */}
-        <div className="flex items-center gap-2 select-none">
+        {/* Right Side: Network, Database (setup/fallback), Theme, Language & Fullscreen Controls */}
+        <div className="flex flex-wrap items-center gap-2 select-none">
+          <button
+            type="button"
+            onClick={() => setNetworkModalOpen(true)}
+            title={t.network.title}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-white border border-[#D8E3F1] px-3 py-2 text-xs font-bold text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83]/30 shadow-2xs transition-all cursor-pointer"
+          >
+            {networkConfig.mode === 'client' ? (
+              <Monitor className="h-4 w-4 text-[#174A83]" />
+            ) : (
+              <Server className="h-4 w-4 text-[#174A83]" />
+            )}
+            <span className="hidden sm:inline">{networkConfig.terminalName}</span>
+            <span className="sm:hidden">{t.network.btnLabel}</span>
+          </button>
+          {(needsSetup || dbStartupError) && (
+            <button
+              type="button"
+              onClick={() => setDbModalOpen(true)}
+              title={t.database.title}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-white border border-[#D8E3F1] px-3 py-2 text-xs font-bold text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83]/30 shadow-2xs transition-all cursor-pointer"
+            >
+              <Database className="h-4 w-4 text-emerald-600" />
+              <span className="hidden md:inline">{t.database.btnLabel}</span>
+              <span className="rounded bg-[#EAF2FC] px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#174A83]">
+                {dbEngine === 'postgres' ? 'PG' : 'SQLite'}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={toggleTheme}
@@ -187,6 +227,23 @@ export const AuthScreen: React.FC = () => {
               <Lock className="h-6 w-6" />
             </div>
           </div>
+
+          {dbStartupError && (
+            <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="font-bold">{t.database.fallbackWarning}</div>
+                <div className="font-mono text-[11px] break-all">{dbStartupError}</div>
+                <button
+                  type="button"
+                  onClick={() => setDbModalOpen(true)}
+                  className="font-bold underline text-[#102D55] cursor-pointer"
+                >
+                  {t.database.btnLabel}
+                </button>
+              </div>
+            </div>
+          )}
 
           <form noValidate onSubmit={handleSubmit} className="space-y-4">
             {needsSetup && (
@@ -340,8 +397,18 @@ export const AuthScreen: React.FC = () => {
 
       {/* Subtle Bottom Bar / Spacing */}
       <div className="py-2 text-center text-[11px] text-slate-400 font-medium z-10 shrink-0">
-        OmniPOS Market System
+        OmniPOS Market System · {dbEngine === 'postgres' ? 'PostgreSQL' : 'SQLite'} · {networkConfig.terminalId}
       </div>
+
+      <NetworkConfigModal
+        open={networkModalOpen}
+        onClose={() => setNetworkModalOpen(false)}
+      />
+      <DatabaseConfigModal
+        open={dbModalOpen}
+        onClose={() => setDbModalOpen(false)}
+        onConfigured={refreshSystemStatus}
+      />
     </div>
   );
 };
