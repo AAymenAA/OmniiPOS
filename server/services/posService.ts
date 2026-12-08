@@ -216,17 +216,26 @@ export async function upsertTerminalActivity(
   );
 
   if (!existing) {
-    const id = await db.insertReturningId(
-      `INSERT INTO terminals (
-        terminal_code, name, ip_address, last_user_id, last_user_name, is_active, last_seen_at
-      ) VALUES (?, ?, ?, ?, ?, 1, ${db.nowExpr()})`,
-      clean.terminalId,
-      clean.terminalName,
-      ipAddress ?? clean.ipAddress ?? null,
-      user?.id ?? null,
-      user?.full_name ?? null
-    );
-    return (await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', id))!;
+    try {
+      const id = await db.insertReturningId(
+        `INSERT INTO terminals (
+          terminal_code, name, ip_address, last_user_id, last_user_name, is_active, last_seen_at
+        ) VALUES (?, ?, ?, ?, ?, 1, ${db.nowExpr()})`,
+        clean.terminalId,
+        clean.terminalName,
+        ipAddress ?? clean.ipAddress ?? null,
+        user?.id ?? null,
+        user?.full_name ?? null
+      );
+      return (await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', id))!;
+    } catch (err) {
+      const concurrent = await db.get<TerminalInfo>(
+        'SELECT * FROM terminals WHERE terminal_code = ?',
+        clean.terminalId
+      );
+      if (!concurrent) throw err;
+      return concurrent;
+    }
   }
 
   await db.run(
@@ -3013,7 +3022,7 @@ export async function getDashboardMetrics(
       )) ?? expensesAgg;
 
       bestSelling = await db.all<Record<string, unknown>>(
-        `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
+        `SELECT COALESCE(MAX(si.product_id), -MIN(si.id)) as product_id,
                 MAX(si.product_name_snapshot) as product_name,
                 COALESCE(MAX(p.name_fr), MAX(si.product_name_snapshot)) as name_fr,
                 COALESCE(MAX(p.name_ar), MAX(si.product_name_snapshot)) as name_ar,
@@ -3098,7 +3107,7 @@ export async function getDashboardMetrics(
     )) ?? expensesAgg;
 
     bestSelling = await db.all<Record<string, unknown>>(
-      `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
+      `SELECT COALESCE(MAX(si.product_id), -MIN(si.id)) as product_id,
               MAX(si.product_name_snapshot) as product_name,
               COALESCE(MAX(p.name_fr), MAX(si.product_name_snapshot)) as name_fr,
               COALESCE(MAX(p.name_ar), MAX(si.product_name_snapshot)) as name_ar,
@@ -3248,7 +3257,7 @@ export async function getReports(
   }
 
   const salesByProduct = await db.all(
-    `SELECT COALESCE(si.product_id, -MIN(si.id)) as product_id,
+    `SELECT COALESCE(MAX(si.product_id), -MIN(si.id)) as product_id,
             COALESCE(MAX(p.name_fr), MAX(si.product_name_snapshot)) as name_fr,
             COALESCE(MAX(p.name_ar), MAX(si.product_name_snapshot)) as name_ar,
             MAX(c.name_fr) as category_fr, MAX(c.name_ar) as category_ar,

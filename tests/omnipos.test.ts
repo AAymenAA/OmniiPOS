@@ -3604,5 +3604,11 @@ test('OmniPOS /api/database/config and /api/database/test enforce setup-or-admin
   assert.ok(translations.fr.database.title.length > 0);
   assert.ok(translations.ar.network.title.length > 0);
   assert.ok(translations.fr.network.title.length > 0);
+
+  // Strict PostgreSQL GROUP BY compliance: si.product_id must be aggregated when grouping by COALESCE(CAST(...))
+  const posSvcSrc = fs.readFileSync(path.join(process.cwd(), 'server', 'services', 'posService.ts'), 'utf8');
+  assert.equal(posSvcSrc.includes('COALESCE(si.product_id, -MIN(si.id))'), false);
+  assert.equal(posSvcSrc.includes('COALESCE(MAX(si.product_id), -MIN(si.id))'), true);
 });
+
 
