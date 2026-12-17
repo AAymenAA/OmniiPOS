@@ -37,7 +37,6 @@ import { usePWAInstall } from '../hooks/usePWAInstall';
 import type { PermissionKey } from '../types/omnipos';
 import { formatDZD } from '../utils/format';
 import { MissingProductsFloatingWidget } from './MissingProductsFloatingWidget';
-import { NetworkConfigModal } from './NetworkConfigModal';
 
 export type NavPage =
   | 'dashboard'
@@ -88,7 +87,6 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
   const [isSidebarExpanded, setIsSidebarExpanded] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [showSessionAmount, setShowSessionAmount] = useState(false);
-  const [networkModalOpen, setNetworkModalOpen] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -397,11 +395,9 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={() => setNetworkModalOpen(true)}
-                title={`${t.network.title} (${networkConfig.terminalName})`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#D8E3F1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#102D55] hover:bg-[#EAF2FC] whitespace-nowrap transition-colors cursor-pointer"
+              <div
+                title={`${networkConfig.terminalName} (${networkConfig.terminalId})`}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#D8E3F1] bg-white px-2.5 py-1.5 text-xs font-semibold text-[#102D55] whitespace-nowrap"
               >
                 <span
                   className={`h-2 w-2 rounded-full shrink-0 ${
@@ -417,7 +413,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
                 <span className="hidden xl:inline rounded bg-[#EAF2FC] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#174A83] uppercase">
                   {dbEngine === 'postgres' ? 'PG' : 'SQLite'}
                 </span>
-              </button>
+              </div>
             </div>
 
             {/* End Zone (Visually Left in Arabic RTL): Fullscreen + Profile Dropdown + OmniPOS Logo */}
@@ -559,11 +555,9 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
                   <span>{t.set.updateBadge}</span>
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => setNetworkModalOpen(true)}
-                title={`${t.network.title} (${networkConfig.terminalId})`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+              <div
+                title={`${networkConfig.terminalName} (${networkConfig.terminalId})`}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 whitespace-nowrap"
               >
                 <span
                   className={`h-2 w-2 rounded-full shrink-0 ${
@@ -580,7 +574,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
                   <Database className="h-2.5 w-2.5" />
                   {dbEngine === 'postgres' ? 'PG' : 'SQLite'}
                 </span>
-              </button>
+              </div>
               <button
                 type="button"
                 onClick={toggleFullscreen}
@@ -643,17 +637,8 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
         {dbStartupError && (
           <div className="no-print bg-amber-50 border-b border-amber-200 px-4 py-2 text-xs text-amber-900 flex items-center justify-between gap-3">
             <span>
-              <strong>{t.database.fallbackWarning}</strong> {dbStartupError}
+              <strong>{t.database.fallbackWarning}</strong> {t.companyAdmin.dbRestrictedHint}
             </span>
-            {hasPerm('settings.manage') && (
-              <button
-                type="button"
-                onClick={() => onNavigate('settings')}
-                className="shrink-0 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
-              >
-                {t.nav.settings}
-              </button>
-            )}
           </div>
         )}
 
@@ -676,11 +661,6 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
         </main>
         <MissingProductsFloatingWidget />
       </div>
-
-      <NetworkConfigModal
-        open={networkModalOpen}
-        onClose={() => setNetworkModalOpen(false)}
-      />
     </div>
   );
 };

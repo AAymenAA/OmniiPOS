@@ -460,6 +460,7 @@ export interface TerminalInfo {
   terminal_code: string;
   name: string;
   ip_address: string | null;
+  device_role?: 'server' | 'client';
   last_user_id: number | null;
   last_user_name: string | null;
   is_active: number;
@@ -480,6 +481,50 @@ export interface NetworkInfoResponse {
   hostname: string;
   urls: NetworkAddressEntry[];
   onlineTerminals: string[];
+}
+
+export interface CompanyAdminUser {
+  username: string;
+  role: 'company_admin';
+  envManaged: boolean;
+}
+
+export interface CompanyAdminStatusResponse {
+  needsClaim: boolean;
+  envManaged: boolean;
+}
+
+export interface ServerNodeConfig {
+  nodeRole: 'server' | 'client';
+  publicServerIp: string;
+  bindHost: string;
+  port: number;
+  targetServerUrl: string;
+  notes: string;
+  updatedAt: string;
+}
+
+export interface OnlineClientDetail {
+  terminalId: string;
+  terminalName: string;
+  username: string;
+  userId: number;
+}
+
+export interface CompanyAdminOverview {
+  serverConfig: ServerNodeConfig;
+  networkInfo: {
+    port: number;
+    configuredPort: number;
+    hostname: string;
+    urls: NetworkAddressEntry[];
+    onlineTerminals: string[];
+  };
+  database: DatabaseStatusResponse;
+  terminals: TerminalInfo[];
+  onlineClients: OnlineClientDetail[];
+  wsClients: number;
+  storeAdmins: User[];
 }
 
 export type RealtimeEventType =

@@ -7,6 +7,40 @@ const { cleanupElectronUserData, configureElectronStoragePaths } = require('./cl
 let mainWindow = null;
 let isRelaunching = false;
 let clientStaticServer = null;
+let rendererReloadAttempts = 0;
+
+function writeElectronLog(level, scope, message, detail) {
+  try {
+    const logDir = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    const logFile = path.join(logDir, 'electron.log');
+    if (fs.existsSync(logFile) && fs.statSync(logFile).size > 2 * 1024 * 1024) {
+      const backup = `${logFile}.1`;
+      if (fs.existsSync(backup)) fs.unlinkSync(backup);
+      fs.renameSync(logFile, backup);
+    }
+    const line = JSON.stringify({
+      ts: new Date().toISOString(),
+      level,
+      scope,
+      message,
+      ...(detail ? { detail: String(detail) } : {}),
+    });
+    fs.appendFileSync(logFile, `${line}\n`, 'utf8');
+  } catch {
+    // ignore log write errors
+  }
+}
+
+process.on('uncaughtException', (err) => {
+  writeElectronLog('error', 'ElectronMain', 'Uncaught exception', err?.stack || err);
+  console.error('[OmniPOS Electron uncaughtException]', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  writeElectronLog('error', 'ElectronMain', 'Unhandled rejection', reason);
+  console.error('[OmniPOS Electron unhandledRejection]', reason);
+});
 
 function getTourProgressFilePath() {
   return path.join(app.getPath('userData'), 'omnipos-tour-progress.json');
@@ -336,12 +370,61 @@ async function createWindow() {
     return { action: 'deny' };
   });
 
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    writeElectronLog('error', 'Renderer', `render-process-gone: ${details.reason}`, `exitCode=${details.exitCode}`);
+    console.error('[OmniPOS Renderer Gone]', details);
+    if (details.reason !== 'clean-exit' && !isRelaunching && rendererReloadAttempts < 3) {
+      rendererReloadAttempts += 1;
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.loadURL(targetUrl);
+        }
+      }, 600);
+    }
+  });
+
+  mainWindow.on('unresponsive', () => {
+    writeElectronLog('warn', 'Renderer', 'Main window became unresponsive');
+  });
+
+  mainWindow.on('responsive', () => {
+    rendererReloadAttempts = 0;
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
 }
 
-app.whenReady().then(createWindow);
+let isQuittingCleanly = false;
+app.on('before-quit', (event) => {
+  if (isRelaunching || isQuittingCleanly) return;
+  event.preventDefault();
+  isQuittingCleanly = true;
+  Promise.resolve()
+    .then(async () => {
+      if (typeof globalThis.__omniposStopServer === 'function') {
+        await globalThis.__omniposStopServer();
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      try {
+        if (clientStaticServer) {
+          clientStaticServer.close();
+          clientStaticServer = null;
+        }
+      } catch {
+        // ignore
+      }
+      app.quit();
+    });
+});
+
+app.whenReady().then(createWindow).catch((err) => {
+  writeElectronLog('error', 'ElectronMain', 'createWindow failed', err?.stack || err);
+  console.error('[OmniPOS Electron startup failure]', err);
+});
 
 app.on('window-all-closed', () => {
   if (!isRelaunching && process.platform !== 'darwin') app.quit();

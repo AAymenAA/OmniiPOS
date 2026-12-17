@@ -29,6 +29,7 @@ export interface PosCacheStats {
   writes: number;
   invalidations: number;
   errors: number;
+  memoryEntries: number;
   productsVersion: number;
   analyticsVersion: number;
 }
@@ -104,6 +105,21 @@ class BoundedMemoryStore {
 
   clear(): void {
     this.map.clear();
+  }
+
+  size(): number {
+    return this.map.size;
+  }
+
+  pruneExpired(now = Date.now()): number {
+    let removed = 0;
+    for (const [key, entry] of this.map) {
+      if (entry.expiresAt !== null && now >= entry.expiresAt) {
+        this.map.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 }
 
@@ -453,13 +469,29 @@ export class PosCache {
     }
 
     this.misses++;
-    const fresh = await loader();
-    if (fresh) {
-      await this.rawSet(key, JSON.stringify({ found: true, data: fresh }), TTL.barcodeHit);
-    } else {
-      await this.rawSet(key, JSON.stringify({ found: false }), TTL.barcodeMiss);
+    const existingFlight = this.inFlight.get(key) as
+      | Promise<{ product: Product; matchedAs: 'unit' | 'pack' } | null>
+      | undefined;
+    if (existingFlight) {
+      return existingFlight;
     }
-    return fresh;
+
+    const promise = Promise.resolve()
+      .then(async () => {
+        const fresh = await loader();
+        if (fresh) {
+          await this.rawSet(key, JSON.stringify({ found: true, data: fresh }), TTL.barcodeHit);
+        } else {
+          await this.rawSet(key, JSON.stringify({ found: false }), TTL.barcodeMiss);
+        }
+        return fresh;
+      })
+      .finally(() => {
+        this.inFlight.delete(key);
+      });
+
+    this.inFlight.set(key, promise);
+    return promise;
   }
 
   private async warmProductBarcodeCache(product: Product, version: number): Promise<void> {
@@ -647,6 +679,10 @@ export class PosCache {
     ]);
   }
 
+  pruneExpired(): number {
+    return this.memory.pruneExpired();
+  }
+
   getStats(): PosCacheStats {
     return {
       backend: this.useRedis ? 'redis' : 'memory-fallback',
@@ -657,6 +693,7 @@ export class PosCache {
       writes: this.writes,
       invalidations: this.invalidations,
       errors: this.errors,
+      memoryEntries: this.memory.size(),
       productsVersion: this.productsVersionCache,
       analyticsVersion: this.analyticsVersionCache,
     };

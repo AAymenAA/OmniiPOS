@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -80,8 +80,19 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const mountedRef = useRef(true);
+  const dashReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadDashboard = useCallback(
     async (selectedMode: 'today' | 'session', sessionScope: 'ALL' | number) => {
+      const reqId = ++dashReqSeqRef.current;
       setLoading(true);
       try {
         const query =
@@ -91,6 +102,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
               ? '/dashboard?mode=session&terminalId=ALL'
               : `/dashboard?mode=session&sessionId=${sessionScope}`;
         const res = await apiRequest<DashboardData>(query);
+        if (!mountedRef.current || reqId !== dashReqSeqRef.current) return;
         setData(res);
         if (
           selectedMode === 'session' &&
@@ -101,9 +113,12 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
           setSelectedSessionId('ALL');
         }
       } catch (err) {
+        if (!mountedRef.current || reqId !== dashReqSeqRef.current) return;
         notify('error', err instanceof Error ? err.message : 'Failed to load dashboard');
       } finally {
-        setLoading(false);
+        if (mountedRef.current && reqId === dashReqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [notify]
@@ -126,7 +141,8 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
     ],
     () => {
       void loadDashboard(mode, selectedSessionId);
-    }
+    },
+    { debounceMs: 400 }
   );
 
   if (loading && !data) {
@@ -465,11 +481,15 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
 
         <div className="rounded-xl border border-slate-200 bg-white p-4">
           <div className="text-xs text-slate-500">{t.dash.netSales}</div>
-          <div className="mt-1.5 font-mono text-xl font-bold text-emerald-700 tabular-nums">
+          <div
+            className={`mt-1.5 font-mono text-xl font-bold tabular-nums ${
+              (kpis?.net_sales_cents || 0) >= 0 ? 'text-emerald-700' : 'text-red-600'
+            }`}
+          >
             {formatDZD(kpis?.net_sales_cents, lang, currency)}
           </div>
-          <div className="mt-1 text-xs text-slate-500">
-            {t.dash.totalSales} - {t.dash.totalReturns}
+          <div className="mt-1 text-[11px] text-slate-500 leading-snug">
+            {t.dash.totalSales} - {t.dash.totalReturns} - {t.dash.totalExpenses} - {t.dash.paidPurchaseCost}
           </div>
         </div>
 
@@ -500,8 +520,8 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
           >
             {formatDZD(kpis?.gross_profit_cents, lang, currency)}
           </div>
-          <div className="mt-1 text-xs text-slate-500">
-            {t.dash.netSales} - {t.rep.cogs}
+          <div className="mt-1 text-[11px] text-slate-500 leading-snug">
+            ({t.dash.totalSales} - {t.dash.totalReturns}) - {t.rep.cogs}
           </div>
         </div>
       </div>
@@ -684,11 +704,21 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-500">{t.dash.netSales}</div>
-                      <div className="font-mono font-bold text-emerald-700 tabular-nums">
+                      <div
+                        className={`font-mono font-bold tabular-nums ${
+                          ts.today.net_sales_cents >= 0 ? 'text-emerald-700' : 'text-red-600'
+                        }`}
+                      >
                         {formatDZD(ts.today.net_sales_cents, lang, currency)}
                       </div>
                       <div className="text-[10px] text-red-600 tabular-nums">
-                        -{formatDZD(ts.today.total_returns_cents, lang, currency)}
+                        -{formatDZD(
+                          ts.today.total_returns_cents +
+                            ts.today.total_expenses_cents +
+                            ts.today.paid_purchase_cost_cents,
+                          lang,
+                          currency
+                        )}
                       </div>
                     </div>
                     <div>

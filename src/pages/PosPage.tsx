@@ -245,6 +245,8 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const shouldScrollInvoiceRef = useRef(false);
   const didInitialFocusRef = useRef(false);
   const pendingReplaceKeyRef = useRef<string | null>(null);
+  const pendingSaleIdempotencyKeyRef = useRef<string | null>(null);
+  const prevSaleCartSignatureRef = useRef<string>('');
 
   useEffect(() => {
     if (didInitialFocusRef.current) return;
@@ -273,6 +275,14 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     if (activeCartKeyRef.current !== cartStorageKey) return;
     saveActiveCart(cartStorageKey, cart);
   }, [cart, cartStorageKey]);
+
+  useEffect(() => {
+    const signature = cart.map((l) => `${l.key}:${l.qty}:${l.unitPriceCents}`).join('|');
+    if (prevSaleCartSignatureRef.current !== signature) {
+      prevSaleCartSignatureRef.current = signature;
+      pendingSaleIdempotencyKeyRef.current = null;
+    }
+  }, [cart]);
 
   useEffect(() => {
     if (activeCatalogPrefsKeyRef.current === catalogPrefsStorageKey) return;
@@ -384,36 +394,58 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     };
   }, [cart]);
 
+  const mountedRef = useRef(true);
+  const productsReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadProducts = useCallback(async () => {
+    const reqId = ++productsReqSeqRef.current;
     try {
       const list = await apiRequest<Product[]>('/products?active=true');
+      if (!mountedRef.current || reqId !== productsReqSeqRef.current) return;
       setProducts(list);
       setProductsLoaded(true);
       setCart((prev) => reconcileCartWithProducts(prev, list));
     } catch (err) {
+      if (!mountedRef.current || reqId !== productsReqSeqRef.current) return;
       notify('error', err instanceof Error ? err.message : 'Failed to load products');
     }
   }, [notify]);
 
   useEffect(() => {
-    loadProducts();
+    void loadProducts();
   }, [loadProducts]);
 
   useEffect(() => {
+    let visTimer: number | null = null;
     const refreshVisibleProducts = () => {
       if (document.visibilityState === 'visible') {
-        void loadProducts();
+        if (visTimer !== null) window.clearTimeout(visTimer);
+        visTimer = window.setTimeout(() => {
+          visTimer = null;
+          if (mountedRef.current) void loadProducts();
+        }, 250);
       }
     };
     document.addEventListener('visibilitychange', refreshVisibleProducts);
-    return () => document.removeEventListener('visibilitychange', refreshVisibleProducts);
+    return () => {
+      if (visTimer !== null) window.clearTimeout(visTimer);
+      document.removeEventListener('visibilitychange', refreshVisibleProducts);
+    };
   }, [loadProducts]);
 
   useRealtimeEvent(
     ['product:changed', 'sale:created', 'return:created', 'purchase:changed', 'database:restored'],
     () => {
       void loadProducts();
-    }
+    },
+    { debounceMs: 350 }
   );
 
   const productGroups = useMemo(
@@ -841,11 +873,22 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
         return;
       }
 
+      const idempotencyKey =
+        pendingSaleIdempotencyKeyRef.current ||
+        (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `sale-${crypto.randomUUID()}`
+          : `sale-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`);
+      pendingSaleIdempotencyKeyRef.current = idempotencyKey;
+
       setSubmittingSale(true);
       try {
         const sale = await apiRequest<SaleInvoice>('/sales', {
           method: 'POST',
+          headers: {
+            'X-Idempotency-Key': idempotencyKey,
+          },
           body: JSON.stringify({
+            idempotency_key: idempotencyKey,
             items: cart.map((l) => ({
               product_id: l.product.id,
               qty: l.qty,
@@ -855,6 +898,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
             amount_received_cents: effectiveReceived,
           }),
         });
+        pendingSaleIdempotencyKeyRef.current = null;
         setCart([]);
         setQtyDraft(null);
         setKeypadTarget({ type: 'barcode' });

@@ -2,9 +2,13 @@ import React, { createContext, useCallback, useContext, useEffect, useRef, useSt
 import { translations } from '../i18n/translations';
 import {
   apiRequest,
+  configureApiAuthHandlers,
+  ensureValidSessionToken,
   getApiToken,
+  revokeCurrentRefreshToken,
   setApiLanguage,
-  setApiToken,
+  setSessionTokens,
+  type RefreshedSessionPayload,
 } from '../services/api';
 import type {
   ApplicationSettings,
@@ -68,6 +72,7 @@ interface AppContextValue {
   setSessionData: (data: {
     user: User;
     token: string;
+    refreshToken?: string;
     permissions: PermissionKey[];
     settings: ApplicationSettings;
   }) => void;
@@ -108,6 +113,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmState, setConfirmState] = useState<ConfirmOptions | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [authTokenVersion, setAuthTokenVersion] = useState(0);
 
   const realtimeListenersRef = useRef(new Set<(msg: RealtimeMessage) => void>());
 
@@ -191,12 +197,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [refreshSystemStatus]);
 
+  const mountedRef = useRef(true);
+  const toastTimersRef = useRef(new Map<number, number>());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const timers = toastTimersRef.current;
+    return () => {
+      mountedRef.current = false;
+      for (const timerId of timers.values()) {
+        window.clearTimeout(timerId);
+      }
+      timers.clear();
+    };
+  }, []);
+
   const notify = useCallback((type: 'success' | 'error' | 'info', message: string) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
-    setToasts((prev) => [...prev, { id, type, message }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
+    setToasts((prev) => [...prev.slice(-4), { id, type, message }]);
+    const timerId = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
+      if (mountedRef.current) {
+        setToasts((prev) => prev.filter((item) => item.id !== id));
+      }
     }, 4200);
+    toastTimersRef.current.set(id, timerId);
   }, []);
 
   const refreshActiveSession = useCallback(async () => {
@@ -226,10 +251,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     []
   );
 
-  // Real-time LAN WebSocket sync when authenticated
+  // Real-time LAN WebSocket sync when authenticated (always reads latest refreshed token)
   useEffect(() => {
-    const token = getApiToken();
-    if (!user || !token || typeof WebSocket === 'undefined') {
+    const currentToken = getApiToken();
+    if (!user || !currentToken || typeof WebSocket === 'undefined') {
       setWsConnected(false);
       return;
     }
@@ -237,14 +262,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let closedIntentionally = false;
     let socket: WebSocket | null = null;
     let reconnectTimer: number | null = null;
+    let reconnectAttempts = 0;
+
+    const scheduleReconnect = (baseMs?: number) => {
+      if (closedIntentionally) return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      const delay =
+        baseMs ?? Math.min(15_000, 2000 * Math.pow(2, Math.min(reconnectAttempts, 3)));
+      reconnectAttempts = Math.min(reconnectAttempts + 1, 6);
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, delay);
+    };
 
     const connect = () => {
       if (closedIntentionally) return;
+      const latestToken = getApiToken();
+      if (!latestToken) {
+        setWsConnected(false);
+        return;
+      }
+
+      let openedThisAttempt = false;
       try {
-        const wsUrl = getWebSocketUrl(token, networkConfig);
+        const wsUrl = getWebSocketUrl(latestToken, networkConfig);
         socket = new WebSocket(wsUrl);
 
         socket.onopen = () => {
+          openedThisAttempt = true;
+          reconnectAttempts = 0;
           if (!closedIntentionally) {
             setWsConnected(true);
           }
@@ -292,20 +341,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
 
         socket.onerror = () => {
-          setWsConnected(false);
+          if (!closedIntentionally) {
+            setWsConnected(false);
+          }
         };
 
         socket.onclose = () => {
+          if (closedIntentionally) return;
           setWsConnected(false);
-          if (!closedIntentionally) {
-            reconnectTimer = window.setTimeout(connect, 3000);
+          if (!openedThisAttempt) {
+            // Handshake may have failed with 401 due to an expired access token: refresh before retry
+            void ensureValidSessionToken().then((refreshed) => {
+              if (closedIntentionally) return;
+              if (refreshed) {
+                scheduleReconnect(1000);
+              } else if (getApiToken()) {
+                scheduleReconnect();
+              }
+            });
+            return;
           }
+          scheduleReconnect();
         };
       } catch {
         setWsConnected(false);
-        if (!closedIntentionally) {
-          reconnectTimer = window.setTimeout(connect, 4000);
-        }
+        scheduleReconnect();
       }
     };
 
@@ -316,6 +376,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setWsConnected(false);
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
       if (socket) {
         try {
@@ -325,16 +386,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     };
-  }, [user, networkConfig, refreshActiveSession, refreshSettings, refreshSystemStatus]);
+  }, [user, authTokenVersion, networkConfig, refreshActiveSession, refreshSettings, refreshSystemStatus]);
 
   const setSessionData = useCallback(
     (data: {
       user: User;
       token: string;
+      refreshToken?: string;
       permissions: PermissionKey[];
       settings: ApplicationSettings;
     }) => {
-      setApiToken(data.token);
+      setSessionTokens(data.token, data.refreshToken ?? null);
+      setAuthTokenVersion((v) => v + 1);
       setUser(data.user);
       setPermissions(data.permissions);
       setSettings(data.settings);
@@ -349,8 +412,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [refreshActiveSession, refreshSystemStatus, setLang]
   );
 
-  const logout = useCallback(() => {
-    setApiToken(null);
+  const clearSessionState = useCallback(() => {
     setUser(null);
     setPermissions([]);
     setActiveCashSession(null);
@@ -358,6 +420,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setLoginUpdatePromptDismissed(false);
     setWsConnected(false);
   }, []);
+
+  const logout = useCallback(() => {
+    void revokeCurrentRefreshToken();
+    clearSessionState();
+  }, [clearSessionState]);
+
+  const sessionExpiredMessage = translations[lang].sessionExpired;
+
+  useEffect(() => {
+    configureApiAuthHandlers({
+      onSessionRefreshed: (session: RefreshedSessionPayload) => {
+        setUser(session.user);
+        setPermissions(session.permissions);
+        if (session.settings) {
+          setSettings(session.settings);
+        }
+        setAuthTokenVersion((v) => v + 1);
+      },
+      onAuthExpired: () => {
+        // Clear session state (without clearing POS cart in localStorage) and notify user
+        clearSessionState();
+        notify('error', sessionExpiredMessage);
+      },
+    });
+  }, [clearSessionState, notify, sessionExpiredMessage]);
 
   const hasPerm = useCallback(
     (perm: PermissionKey) => permissions.includes(perm),

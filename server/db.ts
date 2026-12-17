@@ -38,9 +38,13 @@ export function createRawSqliteDatabase(dbFilePath: string): DatabaseSync {
 
   const db = new DatabaseSync(dbFilePath);
   db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA temp_store = MEMORY;');
+  db.exec('PRAGMA cache_size = -16000;');
   if (dbFilePath !== ':memory:') {
     db.exec('PRAGMA journal_mode = WAL;');
     db.exec('PRAGMA synchronous = NORMAL;');
+    db.exec('PRAGMA wal_autocheckpoint = 1000;');
   }
 
   initializeSchema(db);
@@ -133,6 +137,7 @@ export function initializeSchema(db: DatabaseSync): void {
       terminal_code TEXT NOT NULL UNIQUE,
       name TEXT NOT NULL,
       ip_address TEXT,
+      device_role TEXT NOT NULL DEFAULT 'client' CHECK(device_role IN ('server', 'client')),
       last_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
       last_user_name TEXT,
       is_active INTEGER NOT NULL DEFAULT 1,
@@ -219,6 +224,7 @@ export function initializeSchema(db: DatabaseSync): void {
       amount_received_cents INTEGER NOT NULL CHECK(amount_received_cents >= 0),
       change_cents INTEGER NOT NULL CHECK(change_cents >= 0),
       payment_method TEXT NOT NULL DEFAULT 'cash' CHECK(payment_method IN ('cash')),
+      idempotency_key TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -369,6 +375,18 @@ export function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_return_items_product ON return_items(product_id);
     CREATE INDEX IF NOT EXISTS idx_expenses_sp_date ON expenses(supplier_payment_id, expense_date);
     CREATE INDEX IF NOT EXISTS idx_product_requests_status ON product_requests(status, id DESC);
+
+    CREATE TABLE IF NOT EXISTS refresh_tokens (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      token_hash TEXT NOT NULL UNIQUE,
+      terminal_id TEXT NOT NULL DEFAULT 'POS-MAIN',
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id);
+    CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires ON refresh_tokens(expires_at);
   `);
 
   const productColumns = db.prepare('PRAGMA table_info(products)').all() as Array<{ name: string }>;
@@ -391,6 +409,9 @@ export function initializeSchema(db: DatabaseSync): void {
   if (!saleColumns.some((col) => col.name === 'terminal_name_snapshot')) {
     db.exec("ALTER TABLE sales ADD COLUMN terminal_name_snapshot TEXT NOT NULL DEFAULT 'Caisse Principale';");
   }
+  if (!saleColumns.some((col) => col.name === 'idempotency_key')) {
+    db.exec('ALTER TABLE sales ADD COLUMN idempotency_key TEXT;');
+  }
 
   const returnColumns = db.prepare('PRAGMA table_info(return_invoices)').all() as Array<{ name: string }>;
   if (!returnColumns.some((col) => col.name === 'terminal_id')) {
@@ -400,8 +421,16 @@ export function initializeSchema(db: DatabaseSync): void {
     db.exec("ALTER TABLE return_invoices ADD COLUMN terminal_name_snapshot TEXT NOT NULL DEFAULT 'Caisse Principale';");
   }
 
+  const terminalColumns = db.prepare('PRAGMA table_info(terminals)').all() as Array<{ name: string }>;
+  if (!terminalColumns.some((col) => col.name === 'device_role')) {
+    db.exec("ALTER TABLE terminals ADD COLUMN device_role TEXT NOT NULL DEFAULT 'client';");
+  }
+
   db.exec('CREATE INDEX IF NOT EXISTS idx_cash_sessions_terminal_status ON cash_sessions(terminal_id, status);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_sales_terminal_id ON sales(terminal_id);');
+  db.exec(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_idempotency_key ON sales(idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key != '';"
+  );
   db.exec('CREATE INDEX IF NOT EXISTS idx_products_favorite ON products(is_favorite);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_products_stock_min ON products(stock_qty, min_stock_qty);');
   db.exec('CREATE INDEX IF NOT EXISTS idx_stock_movements_product_id ON stock_movements(product_id, id DESC);');

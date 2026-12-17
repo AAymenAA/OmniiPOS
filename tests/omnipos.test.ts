@@ -7,6 +7,7 @@ import { createDatabase, verifyDatabaseIntegrity } from '../server/db.ts';
 import { hasPermission, verifyPassword } from '../server/security.ts';
 import * as svc from '../server/services/posService.ts';
 import { translations } from '../src/i18n/translations.ts';
+import type { User } from '../src/types/omnipos.ts';
 import { calculateTieredLinePricing } from '../src/utils/posCart.ts';
 
 test('OmniPOS full business logic & integrity test suite (20 scenarios)', async (t) => {
@@ -241,13 +242,14 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   const dash = await svc.getDashboardMetrics(ctx.db);
   assert.equal(dash.kpis.total_sales_cents, 361000);
   assert.equal(dash.kpis.total_returns_cents, 16000);
-  assert.equal(dash.kpis.net_sales_cents, 345000);
+  // Net Sales: 3610 - 160 (returns) - 300 (expenses) - 500 (paid purchases) = 2650 DA = 265000 cents
+  assert.equal(dash.kpis.net_sales_cents, 265000);
   assert.equal(dash.kpis.total_purchase_cost_cents, 100000);
   assert.equal(dash.kpis.paid_purchase_cost_cents, 50000);
   assert.equal(dash.kpis.total_expenses_cents, 30000);
   // COGS: (25 * 100 + 1.5 * 200 + 2 * 10) - (1 * 100 sellable return) = (2500 + 300 + 20) - 100 = 2720 DA = 272000 cents
   assert.equal(dash.kpis.cogs_cents, 272000);
-  // Gross Profit: 3450 - 2720 = 730 DA = 73000 cents
+  // Gross Profit: (3610 - 160) - 2720 = 730 DA = 73000 cents
   assert.equal(dash.kpis.gross_profit_cents, 73000);
 
   const rep = await svc.getReports(ctx.db, {});
@@ -278,8 +280,10 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   });
 
   const dashAfterSupPay = await svc.getDashboardMetrics(ctx.db);
+  assert.equal(dashAfterSupPay.kpis.total_sales_cents, 361000); // full gross sales unaffected by expenses/purchases
   assert.equal(dashAfterSupPay.kpis.paid_purchase_cost_cents, 125000); // 500 + 500 + 250 = 1250 DA
   assert.equal(dashAfterSupPay.kpis.total_expenses_cents, 30000); // unchanged at 300 DA
+  assert.equal(dashAfterSupPay.kpis.net_sales_cents, 190000); // 3610 - 160 - 300 - 1250 = 1900 DA
   const repAfterSupPay = await svc.getReports(ctx.db, {});
   assert.equal(repAfterSupPay.summary.paid_purchase_cost_cents, 125000);
   assert.equal(repAfterSupPay.supplierPaymentsReport.length, 3);
@@ -2101,9 +2105,9 @@ test('OmniPOS Dashboard Today/Session modes reset on close & Reports include enr
   assert.equal(dashS1.activeCashSession?.id, session1.id);
   assert.equal(dashS1.kpis.total_sales_cents, 60000);
   assert.equal(dashS1.kpis.total_returns_cents, 15000);
-  assert.equal(dashS1.kpis.net_sales_cents, 45000);
+  assert.equal(dashS1.kpis.net_sales_cents, 40000); // 600 - 150 (returns) - 50 (expenses) = 400 DA
   assert.equal(dashS1.kpis.cogs_cents, 30000); // 4*100 - 1*100 = 300 DA
-  assert.equal(dashS1.kpis.gross_profit_cents, 15000); // 450 - 300 = 150 DA
+  assert.equal(dashS1.kpis.gross_profit_cents, 15000); // (600 - 150) - 300 = 150 DA
   assert.equal(dashS1.kpis.total_expenses_cents, 5000);
   assert.equal(dashS1.kpis.sales_count, 1);
   assert.equal(dashS1.kpis.returns_count, 1);
@@ -2139,7 +2143,7 @@ test('OmniPOS Dashboard Today/Session modes reset on close & Reports include enr
   }>('GET', '/dashboard?mode=today');
   assert.equal(dashTodayAfterClose.mode, 'today');
   assert.equal(dashTodayAfterClose.kpis.total_sales_cents, 60000);
-  assert.equal(dashTodayAfterClose.kpis.net_sales_cents, 45000);
+  assert.equal(dashTodayAfterClose.kpis.net_sales_cents, 40000);
 
   // 4) Open Session #2 -> isolated session stats (2 units = 300 DA) while Today sums Session 1 + Session 2 (900 DA)
   const session2 = await apiFetch<{ id: number }>('POST', '/cash-sessions/open', {
@@ -2165,7 +2169,7 @@ test('OmniPOS Dashboard Today/Session modes reset on close & Reports include enr
 
   const dashTodayCombined = await apiFetch<{ kpis: Record<string, number> }>('GET', '/dashboard?mode=today');
   assert.equal(dashTodayCombined.kpis.total_sales_cents, 90000);
-  assert.equal(dashTodayCombined.kpis.net_sales_cents, 75000);
+  assert.equal(dashTodayCombined.kpis.net_sales_cents, 70000);
   assert.equal(dashTodayCombined.kpis.sales_count, 2);
 
   // 5) Reports endpoint includes enriched cashSessions with opened_at, closed_at, counts, net sales, COGS, and profit
@@ -3794,7 +3798,7 @@ test('OmniPOS Admin-only Dashboard (full-day + per-register stats) and Admin-onl
   // POS-MAIN expected: 10000 + 36000 = 46000; POS-02 expected: 20000 + 24000 - 4000 = 40000 -> total 86000
   assert.equal(dashAllToday.data.expectedCashTotalCents, 86000);
   assert.equal(dashAllToday.data.kpis.total_sales_cents, 60000);
-  assert.equal(dashAllToday.data.kpis.net_sales_cents, 60000);
+  assert.equal(dashAllToday.data.kpis.net_sales_cents, 56000); // 600 - 40 (expense) = 560 DA
   assert.equal(dashAllToday.data.kpis.cogs_cents, 40000); // 5 * 80 DA
   assert.equal(dashAllToday.data.kpis.gross_profit_cents, 20000); // 600 - 400 = 200 DA
   assert.equal(dashAllToday.data.kpis.total_expenses_cents, 4000);
@@ -3805,11 +3809,13 @@ test('OmniPOS Admin-only Dashboard (full-day + per-register stats) and Admin-onl
   assert.ok(statMain);
   assert.ok(statPos02);
   assert.equal(statMain.today.total_sales_cents, 36000);
+  assert.equal(statMain.today.net_sales_cents, 36000);
   assert.equal(statMain.today.gross_profit_cents, 12000);
   assert.equal(statMain.today.sales_count, 1);
   assert.equal(statMain.activeSession?.expected_cash_cents, 46000);
 
   assert.equal(statPos02.today.total_sales_cents, 24000);
+  assert.equal(statPos02.today.net_sales_cents, 20000); // 240 - 40 (expense) = 200 DA
   assert.equal(statPos02.today.gross_profit_cents, 8000);
   assert.equal(statPos02.today.total_expenses_cents, 4000);
   assert.equal(statPos02.today.sales_count, 1);
@@ -3935,6 +3941,1044 @@ test('OmniPOS Admin-only Dashboard (full-day + per-register stats) and Admin-onl
   assert.equal(adminAllActiveAfter.data.length, 1);
   assert.equal(adminAllActiveAfter.data[0].terminal_id, 'POS-MAIN');
 });
+
+test('OmniPOS Company Admin Console: independent auth, token isolation, LAN server config, and connected device management', async (t) => {
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { WebSocket } = await import('ws');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createRealtimeHub } = await import('../server/realtime.ts');
+  const { createAuthToken } = await import('../server/security.ts');
+  const { getConfiguredOriginHosts } = await import('../server/serverConfig.ts');
+  const { isAllowedLanOrigin } = await import('../server.ts');
+
+  const prevEnvUser = process.env.OMNIPOS_COMPANY_ADMIN_USER;
+  const prevEnvPass = process.env.OMNIPOS_COMPANY_ADMIN_PASSWORD;
+  delete process.env.OMNIPOS_COMPANY_ADMIN_USER;
+  delete process.env.OMNIPOS_COMPANY_ADMIN_PASSWORD;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-company-admin-'));
+  const dbPath = path.join(tmpDir, 'company.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const cache = new PosCache();
+  const db = createDatabase(dbPath);
+
+  const app = express();
+  app.use(express.json());
+  const httpServer = http.createServer(app);
+  const realtime = createRealtimeHub(httpServer);
+  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache, realtime, port: 3000 }));
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const port = (httpServer.address() as { port: number }).port;
+
+  t.after(async () => {
+    if (prevEnvUser === undefined) delete process.env.OMNIPOS_COMPANY_ADMIN_USER;
+    else process.env.OMNIPOS_COMPANY_ADMIN_USER = prevEnvUser;
+    if (prevEnvPass === undefined) delete process.env.OMNIPOS_COMPANY_ADMIN_PASSWORD;
+    else process.env.OMNIPOS_COMPANY_ADMIN_PASSWORD = prevEnvPass;
+
+    realtime.close();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await cache.close();
+    await db.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const apiReq = async <T = unknown>(
+    token: string | null,
+    method: string,
+    urlPath: string,
+    body?: unknown,
+    terminalId = 'POS-MAIN',
+    terminalName = 'Caisse 1'
+  ): Promise<{ status: number; data: T }> => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Terminal-Id': terminalId,
+      'X-Terminal-Name': encodeURIComponent(terminalName),
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(`http://127.0.0.1:${port}/api${urlPath}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const data = (await res.json()) as T;
+    return { status: res.status, data };
+  };
+
+  // Bootstrap regular store admin and cashier
+  const storeAdmin = await svc.bootstrapAdmin(db, {
+    username: 'storeadmin',
+    full_name: 'Store Owner',
+    password: 'StorePassword123',
+    seed_catalog: false,
+  });
+  const storeCashier = await svc.createUser(db, storeAdmin, {
+    username: 'cashier_lan',
+    full_name: 'Cashier LAN',
+    password: 'CashierPassword123',
+    role: 'cashier',
+  });
+  const storeAdminToken = createAuthToken(storeAdmin);
+  const storeCashierToken = createAuthToken(storeCashier);
+
+  // 1) Initial status requires claim; login fails cleanly before claim
+  const statusBefore = await apiReq<{ needsClaim: boolean; envManaged: boolean }>(
+    null,
+    'GET',
+    '/company-admin/status'
+  );
+  assert.equal(statusBefore.status, 200);
+  assert.equal(statusBefore.data.needsClaim, true);
+  assert.equal(statusBefore.data.envManaged, false);
+
+  const loginBeforeClaim = await apiReq(null, 'POST', '/company-admin/login', {
+    username: 'omnipos_admin',
+    password: 'CompanySecret123',
+  });
+  assert.equal(loginBeforeClaim.status, 409);
+
+  // Weak password rejected on claim
+  const weakClaim = await apiReq(null, 'POST', '/company-admin/claim', {
+    username: 'omnipos_admin',
+    password: '123',
+  });
+  assert.equal(weakClaim.status, 400);
+
+  // Claim succeeds once; duplicate claim fails with 409
+  const claimed = await apiReq<{ token: string; admin: { username: string; role: string } }>(
+    null,
+    'POST',
+    '/company-admin/claim',
+    { username: 'omnipos_admin', password: 'CompanySecret123' }
+  );
+  assert.equal(claimed.status, 201);
+  assert.equal(claimed.data.admin.username, 'omnipos_admin');
+  assert.equal(claimed.data.admin.role, 'company_admin');
+  assert.ok(claimed.data.token.length > 20);
+
+  const duplicateClaim = await apiReq(null, 'POST', '/company-admin/claim', {
+    username: 'other_admin',
+    password: 'AnotherSecret123',
+  });
+  assert.equal(duplicateClaim.status, 409);
+
+  // Login succeeds with valid password and fails with wrong password
+  const badLogin = await apiReq(null, 'POST', '/company-admin/login', {
+    username: 'omnipos_admin',
+    password: 'WrongPassword123',
+  });
+  assert.equal(badLogin.status, 401);
+
+  const goodLogin = await apiReq<{ token: string; admin: { username: string } }>(
+    null,
+    'POST',
+    '/company-admin/login',
+    { username: 'omnipos_admin', password: 'CompanySecret123' }
+  );
+  assert.equal(goodLogin.status, 200);
+  const companyToken = goodLogin.data.token;
+
+  // 2) Strict token isolation: store tokens CANNOT access /api/company-admin/*, and company token CANNOT access store POS routes
+  assert.equal((await apiReq(storeAdminToken, 'GET', '/company-admin/overview')).status, 401);
+  assert.equal((await apiReq(storeCashierToken, 'GET', '/company-admin/overview')).status, 401);
+  assert.equal((await apiReq(companyToken, 'GET', '/dashboard')).status, 401);
+  assert.equal((await apiReq(companyToken, 'GET', '/settings')).status, 401);
+
+  // 3) Server & LAN configuration + CORS allowlist integration
+  const updateServerCfg = await apiReq<{
+    nodeRole: string;
+    publicServerIp: string;
+    bindHost: string;
+    port: number;
+    targetServerUrl: string;
+  }>(companyToken, 'PUT', '/company-admin/server-config', {
+    nodeRole: 'server',
+    publicServerIp: 'pos-master.company.lan',
+    bindHost: '0.0.0.0',
+    port: 3050,
+    targetServerUrl: 'http://pos-master.company.lan:3050',
+    notes: 'Main server PC in backoffice',
+  });
+  assert.equal(updateServerCfg.status, 200);
+  assert.equal(updateServerCfg.data.nodeRole, 'server');
+  assert.equal(updateServerCfg.data.publicServerIp, 'pos-master.company.lan');
+  assert.equal(updateServerCfg.data.port, 3050);
+
+  const configuredHosts = getConfiguredOriginHosts(dbPath);
+  assert.equal(configuredHosts.has('pos-master.company.lan'), true);
+  assert.equal(isAllowedLanOrigin('http://pos-master.company.lan:3050', configuredHosts), true);
+  assert.equal(isAllowedLanOrigin('https://evil.example.com', configuredHosts), false);
+
+  // 4) Device / Terminal management + Live WebSocket connection & disconnect
+  const createdDevice = await apiReq<{
+    id: number;
+    terminal_code: string;
+    name: string;
+    ip_address: string;
+    device_role: string;
+    is_active: number;
+  }>(companyToken, 'POST', '/company-admin/terminals', {
+    terminal_code: 'POS-COUNTER-02',
+    name: 'Client PC Caisse 2',
+    ip_address: '192.168.1.42',
+    device_role: 'client',
+  });
+  assert.equal(createdDevice.status, 201);
+  assert.equal(createdDevice.data.terminal_code, 'POS-COUNTER-02');
+  assert.equal(createdDevice.data.device_role, 'client');
+
+  // Connect live WebSocket client pretending to be POS-COUNTER-02
+  const wsClient = new WebSocket(
+    `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(storeCashierToken)}&terminalId=POS-COUNTER-02&terminalName=Client%20PC%20Caisse%202`
+  );
+  await new Promise<void>((resolve, reject) => {
+    wsClient.once('open', () => resolve());
+    wsClient.once('error', reject);
+  });
+  // Give server a tick to register client metadata
+  await new Promise((r) => setTimeout(r, 40));
+
+  const overviewOnline = await apiReq<{
+    wsClients: number;
+    onlineClients: Array<{ terminalId: string; username: string }>;
+    terminals: Array<{ terminal_code: string; online?: boolean; device_role: string }>;
+  }>(companyToken, 'GET', '/company-admin/overview');
+  assert.equal(overviewOnline.status, 200);
+  assert.equal(overviewOnline.data.wsClients, 1);
+  assert.equal(
+    overviewOnline.data.onlineClients.some(
+      (c) => c.terminalId === 'POS-COUNTER-02' && c.username === 'cashier_lan'
+    ),
+    true
+  );
+  const posCounterEntry = overviewOnline.data.terminals.find((x) => x.terminal_code === 'POS-COUNTER-02');
+  assert.equal(posCounterEntry?.online, true);
+
+  // Disconnect live WebSocket from Company Admin Console
+  const wsClosedPromise = new Promise<number>((resolve) => {
+    wsClient.once('close', (code) => resolve(code));
+  });
+  const disconnectRes = await apiReq<{ disconnected: number }>(
+    companyToken,
+    'POST',
+    `/company-admin/terminals/${createdDevice.data.id}/disconnect`
+  );
+  assert.equal(disconnectRes.status, 200);
+  assert.equal(disconnectRes.data.disconnected, 1);
+  const closeCode = await wsClosedPromise;
+  assert.equal(closeCode, 4001);
+
+  // Open a cash session on POS-COUNTER-02; deleting terminal must be blocked until closed
+  const openedSession = await apiReq<{ id: number }>(
+    storeCashierToken,
+    'POST',
+    '/cash-sessions/open',
+    { opening_balance_cents: 10000 },
+    'POS-COUNTER-02',
+    'Client PC Caisse 2'
+  );
+  assert.equal(openedSession.status, 201);
+
+  const deleteBlocked = await apiReq<{ code: string }>(
+    companyToken,
+    'DELETE',
+    `/company-admin/terminals/${createdDevice.data.id}`
+  );
+  assert.equal(deleteBlocked.status, 400);
+  assert.equal(deleteBlocked.data.code, 'TERMINAL_HAS_OPEN_SESSION');
+
+  // Close cash session as store admin, then Company Admin can delete the terminal
+  const closedSession = await apiReq(
+    storeAdminToken,
+    'POST',
+    `/cash-sessions/${openedSession.data.id}/close`,
+    { actual_cash_cents: 10000 },
+    'POS-MAIN',
+    'Caisse 1'
+  );
+  assert.equal(closedSession.status, 200);
+
+  const deleteOk = await apiReq<{ deleted: boolean }>(
+    companyToken,
+    'DELETE',
+    `/company-admin/terminals/${createdDevice.data.id}`
+  );
+  assert.equal(deleteOk.status, 200);
+  assert.equal(deleteOk.data.deleted, true);
+
+  // 4b) Store Admin password access & reset via Company Admin Portal
+  assert.equal((await apiReq(storeAdminToken, 'GET', '/company-admin/store-admins')).status, 401);
+  assert.equal((await apiReq(storeCashierToken, 'GET', '/company-admin/store-admins')).status, 401);
+
+  const storeAdminsRes = await apiReq<Array<{ id: number; username: string; role: string; password_hash?: string }>>(
+    companyToken,
+    'GET',
+    '/company-admin/store-admins'
+  );
+  assert.equal(storeAdminsRes.status, 200);
+  assert.equal(storeAdminsRes.data.length, 1);
+  assert.equal(storeAdminsRes.data[0].username, 'storeadmin');
+  assert.equal(storeAdminsRes.data[0].role, 'admin');
+  assert.equal(storeAdminsRes.data[0].password_hash, undefined);
+
+  // Cannot reset non-admin cashier password or set weak password
+  const resetCashierForbidden = await apiReq(
+    companyToken,
+    'POST',
+    `/company-admin/store-admins/${storeCashier.id}/reset-password`,
+    { newPassword: 'NewStorePassword99' }
+  );
+  assert.equal(resetCashierForbidden.status, 403);
+
+  const resetWeak = await apiReq(
+    companyToken,
+    'POST',
+    `/company-admin/store-admins/${storeAdmin.id}/reset-password`,
+    { newPassword: '123' }
+  );
+  assert.equal(resetWeak.status, 400);
+
+  // Reset store admin password cleanly and verify login + audit log
+  const resetOk = await apiReq<{ user: { id: number; username: string; is_active: number } }>(
+    companyToken,
+    'POST',
+    `/company-admin/store-admins/${storeAdmin.id}/reset-password`,
+    { newPassword: 'RecoveredAdminPass#2026', reactivate: true }
+  );
+  assert.equal(resetOk.status, 200);
+  assert.equal(resetOk.data.user.username, 'storeadmin');
+  assert.equal(resetOk.data.user.is_active, 1);
+
+  const oldStoreLogin = await apiReq(null, 'POST', '/auth/login', {
+    username: 'storeadmin',
+    password: 'StorePassword123',
+  });
+  assert.equal(oldStoreLogin.status, 401);
+
+  const newStoreLogin = await apiReq<{ token: string; user: { username: string; role: string } }>(
+    null,
+    'POST',
+    '/auth/login',
+    { username: 'storeadmin', password: 'RecoveredAdminPass#2026' }
+  );
+  assert.equal(newStoreLogin.status, 200);
+  assert.equal(newStoreLogin.data.user.username, 'storeadmin');
+  assert.equal(newStoreLogin.data.user.role, 'admin');
+
+  const resetAudit = await db.get<{ action: string; details_json: string | null }>(
+    "SELECT action, details_json FROM audit_logs WHERE action = 'COMPANY_ADMIN_RESET_STORE_ADMIN_PASSWORD' ORDER BY id DESC LIMIT 1"
+  );
+  assert.ok(resetAudit);
+  assert.equal((resetAudit.details_json || '').includes('RecoveredAdminPass#2026'), false);
+
+  // 5) Environment variable override mode for Company Admin
+  process.env.OMNIPOS_COMPANY_ADMIN_USER = 'superdev';
+  process.env.OMNIPOS_COMPANY_ADMIN_PASSWORD = 'EnvOverridePassword99';
+  const envStatus = await apiReq<{ envManaged: boolean; needsClaim: boolean }>(
+    null,
+    'GET',
+    '/company-admin/status'
+  );
+  assert.equal(envStatus.status, 200);
+  assert.equal(envStatus.data.envManaged, true);
+  assert.equal(envStatus.data.needsClaim, false);
+
+  const envLogin = await apiReq<{ admin: { username: string; envManaged: boolean } }>(
+    null,
+    'POST',
+    '/company-admin/login',
+    { username: 'superdev', password: 'EnvOverridePassword99' }
+  );
+  assert.equal(envLogin.status, 200);
+  assert.equal(envLogin.data.admin.username, 'superdev');
+  assert.equal(envLogin.data.admin.envManaged, true);
+
+  // 6) Verify Store POS screens no longer expose NetworkConfigModal or DatabaseConfigModal and have translations
+  const authSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'pages', 'AuthScreen.tsx'), 'utf8');
+  const layoutSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'components', 'Layout.tsx'), 'utf8');
+  const settingsSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'pages', 'SettingsPage.tsx'), 'utf8');
+  assert.equal(authSrc.includes('NetworkConfigModal'), false);
+  assert.equal(authSrc.includes('DatabaseConfigModal'), false);
+  assert.equal(layoutSrc.includes('NetworkConfigModal'), false);
+  assert.equal(settingsSrc.includes('NetworkConfigModal'), false);
+  assert.equal(settingsSrc.includes('DatabaseConfigModal'), false);
+  assert.ok(translations.ar.companyAdmin.portalTitle.length > 0);
+  assert.ok(translations.fr.companyAdmin.portalTitle.length > 0);
+  assert.ok(translations.ar.companyAdmin.entryLink.length > 0);
+  assert.ok(translations.fr.companyAdmin.entryLink.length > 0);
+  assert.ok(translations.ar.companyAdmin.storeAdminsTitle.length > 0);
+  assert.ok(translations.fr.companyAdmin.storeAdminsTitle.length > 0);
+});
+
+test('OmniPOS Session Refresh: 1-minute token expiry, 401 auto-refresh, single-flight concurrency, cart preservation on failure, and sale deduplication', async (t) => {
+  const prevTtlEnv = process.env.OMNIPOS_ACCESS_TOKEN_TTL_MS;
+  process.env.OMNIPOS_ACCESS_TOKEN_TTL_MS = '60000'; // 1-minute Access Token validity
+
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const {
+    createAuthToken,
+    verifyAuthToken,
+    DEFAULT_ACCESS_TOKEN_TTL_MS,
+    getAccessTokenTtlMs,
+  } = await import('../server/security.ts');
+  const { persistNetworkConfig } = await import('../src/utils/networkConfig.ts');
+  const {
+    apiRequest,
+    configureApiAuthHandlers,
+    getApiToken,
+    getRefreshToken,
+    setSessionTokens,
+  } = await import('../src/services/api.ts');
+  const {
+    getActiveCartStorageKey,
+    loadActiveCart,
+    saveActiveCart,
+  } = await import('../src/utils/posCart.ts');
+  const {
+    getHeldInvoicesStorageKey,
+    holdCartToQueue,
+    loadHeldInvoices,
+    saveHeldInvoices,
+  } = await import('../src/utils/posQueue.ts');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-refresh-'));
+  const dbPath = path.join(tmpDir, 'omnipos.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const db = createDatabase(dbPath);
+  const app = express();
+  app.use(express.json());
+
+  let refreshEndpointHits = 0;
+  let salesPostHits = 0;
+  app.use('/api', (req, _res, next) => {
+    if (req.method === 'POST' && req.path === '/auth/refresh') {
+      refreshEndpointHits += 1;
+    }
+    if (req.method === 'POST' && req.path === '/sales') {
+      salesPostHits += 1;
+    }
+    next();
+  });
+  app.use('/api', createApiRouter({ db, dbPath, backupDir }));
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as import('node:net').AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  // Minimal localStorage polyfill on globalThis.window for testing PosCart persistence in Node
+  const memStore = new Map<string, string>();
+  const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+  (globalThis as unknown as { window: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => memStore.get(k) ?? null,
+      setItem: (k: string, v: string) => memStore.set(k, v),
+      removeItem: (k: string) => memStore.delete(k),
+    },
+  };
+
+  t.after(async () => {
+    t.mock.timers.reset();
+    configureApiAuthHandlers({});
+    setSessionTokens(null, null);
+    if (prevWindow === undefined) {
+      delete (globalThis as unknown as { window?: unknown }).window;
+    } else {
+      (globalThis as unknown as { window?: unknown }).window = prevWindow;
+    }
+    if (prevTtlEnv === undefined) {
+      delete process.env.OMNIPOS_ACCESS_TOKEN_TTL_MS;
+    } else {
+      process.env.OMNIPOS_ACCESS_TOKEN_TTL_MS = prevTtlEnv;
+    }
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await persistNetworkConfig({
+    mode: 'client',
+    serverUrl: baseUrl,
+    terminalId: 'POS-TEST-01',
+    terminalName: 'Caisse Test 1',
+  });
+
+  // 1) Verify 1-minute Access Token TTL is active and strictly expires at 60s
+  t.mock.timers.enable({ apis: ['Date'], now: 1_770_000_000_000 });
+  assert.equal(getAccessTokenTtlMs(), 60_000);
+  assert.equal(DEFAULT_ACCESS_TOKEN_TTL_MS, 1000 * 60 * 15);
+
+  const boot = await apiRequest<{
+    user: User;
+    token: string;
+    refreshToken: string;
+  }>('/setup/bootstrap', {
+    method: 'POST',
+    body: JSON.stringify({
+      username: 'admin1m',
+      full_name: 'Admin 1m',
+      password: 'Password123',
+      store_name: 'Shop 1m',
+      default_language: 'ar',
+      seed_catalog: false,
+    }),
+  });
+  assert.ok(boot.token);
+  assert.ok(boot.refreshToken);
+
+  const decodedPayload = verifyAuthToken(boot.token);
+  assert.ok(decodedPayload);
+  assert.equal(decodedPayload.exp - Date.now(), 60_000);
+
+  // Save credentials & seed product + open cash session
+  setSessionTokens(boot.token, boot.refreshToken);
+  const product = await svc.createProduct(db, boot.user, {
+    name_fr: 'Eau Minerale',
+    name_ar: 'ماء معدني',
+    unit_barcode: '6130999001',
+    purchase_price_cents: 2500,
+    unit_selling_price_cents: 4000,
+    initial_stock_qty: 20,
+  });
+  await svc.openCashSession(
+    db,
+    boot.user,
+    { opening_cash_cents: 50000 },
+    { terminalId: 'POS-TEST-01', terminalName: 'Caisse Test 1' }
+  );
+
+  // Still valid at 59 seconds
+  t.mock.timers.tick(59_000);
+  const beforeExpiryRes = await apiRequest<Array<{ id: number }>>('/products?active=true');
+  assert.equal(beforeExpiryRes.length, 1);
+
+  // Advance +2s (total 61s): 1-minute Access Token must now be strictly expired (401 INVALID_TOKEN)
+  t.mock.timers.tick(2_000);
+  assert.equal(verifyAuthToken(boot.token), null);
+
+  const rawExpiredRes = await fetch(`${baseUrl}/api/products?active=true`, {
+    headers: { Authorization: `Bearer ${boot.token}` },
+  });
+  assert.equal(rawExpiredRes.status, 401);
+  const rawExpiredJson = (await rawExpiredRes.json()) as { code?: string };
+  assert.equal(rawExpiredJson.code, 'INVALID_TOKEN');
+
+  const expiredToken = boot.token;
+
+  // 3) Simulate Access Token expiration on client + 6 concurrent 401 requests -> SINGLE refresh call!
+  let refreshedCallbackCount = 0;
+  let authExpiredCount = 0;
+  let lastCallbackToken: string | null = null;
+  configureApiAuthHandlers({
+    onSessionRefreshed: (session) => {
+      refreshedCallbackCount += 1;
+      lastCallbackToken = session.token;
+    },
+    onAuthExpired: () => {
+      authExpiredCount += 1;
+    },
+  });
+
+  setSessionTokens(expiredToken, boot.refreshToken);
+  refreshEndpointHits = 0;
+
+  const concurrentResults = await Promise.all([
+    apiRequest<Array<{ id: number }>>('/products?active=true'),
+    apiRequest<{ session: { id: number } | null }>('/cash-sessions/active'),
+    apiRequest<{ store_name: string }>('/settings'),
+    apiRequest<Array<{ id: number }>>('/sales'),
+    apiRequest<Array<{ id: number }>>('/categories'),
+    apiRequest<{ user: User }>('/auth/me'),
+  ]);
+
+  assert.equal(concurrentResults[0].length, 1);
+  assert.ok(concurrentResults[1].session);
+  assert.equal(concurrentResults[2].store_name, 'Shop 1m');
+  assert.equal(concurrentResults[5].user.username, 'admin1m');
+  assert.equal(refreshEndpointHits, 1, '6 concurrent 401s must coalesce into exactly 1 refresh request');
+  assert.equal(refreshedCallbackCount, 1);
+  assert.equal(authExpiredCount, 0);
+
+  // New token and rotated refresh token must be saved & used automatically
+  const rotatedToken1 = getApiToken();
+  const rotatedRefresh1 = getRefreshToken();
+  assert.ok(rotatedToken1 && rotatedToken1 !== expiredToken);
+  assert.ok(rotatedRefresh1 && rotatedRefresh1 !== boot.refreshToken);
+  assert.equal(lastCallbackToken, rotatedToken1);
+
+  // Old refresh token is revoked and reuse triggers revocation protection
+  const reuseAttempt = await fetch(`${baseUrl}/api/auth/refresh`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ refreshToken: boot.refreshToken }),
+  });
+  assert.equal(reuseAttempt.status, 401);
+  const reuseJson = (await reuseAttempt.json()) as { code?: string };
+  assert.equal(reuseJson.code, 'REFRESH_TOKEN_REVOKED');
+
+  // Re-login cleanly to get a fresh token pair for sale deduplication test
+  const loginRes = await apiRequest<{ user: User; token: string; refreshToken: string }>('/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ username: 'admin1m', password: 'Password123' }),
+  });
+  setSessionTokens(expiredToken, loginRes.refreshToken);
+
+  // 4) Sale retry after 401 refresh AND explicit retry with same idempotency_key must NEVER duplicate sale
+  const idempKey = 'sale-retry-test-key-001';
+  salesPostHits = 0;
+  refreshEndpointHits = 0;
+
+  const sale1 = await apiRequest<{ id: number; invoice_number: string; total_cents: number }>(
+    '/sales',
+    {
+      method: 'POST',
+      headers: { 'X-Idempotency-Key': idempKey },
+      body: JSON.stringify({
+        idempotency_key: idempKey,
+        items: [{ product_id: product.id, qty: 3, is_pack: false }],
+        amount_received_cents: 12000,
+      }),
+    }
+  );
+  assert.equal(refreshEndpointHits, 1);
+  assert.equal(salesPostHits, 2); // First hit returned 401 before reaching handler, second hit succeeded
+  assert.equal(sale1.total_cents, 12000);
+
+  // Retry exact same sale request with same idempotency key -> returns existing sale, NO duplicate!
+  const saleRetry = await apiRequest<{
+    id: number;
+    invoice_number: string;
+    total_cents: number;
+    deduplicated?: boolean;
+  }>('/sales', {
+    method: 'POST',
+    headers: { 'X-Idempotency-Key': idempKey },
+    body: JSON.stringify({
+      idempotency_key: idempKey,
+      items: [{ product_id: product.id, qty: 3, is_pack: false }],
+      amount_received_cents: 12000,
+    }),
+  });
+  assert.equal(saleRetry.id, sale1.id);
+  assert.equal(saleRetry.invoice_number, sale1.invoice_number);
+  assert.equal(saleRetry.deduplicated, true);
+
+  const salesCountRow = await db.get<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM sales');
+  assert.equal(salesCountRow?.cnt, 1, 'Must never create duplicate sale invoice on retry');
+  const updatedProd = await db.get<{ stock_qty: number }>('SELECT stock_qty FROM products WHERE id = ?', product.id);
+  assert.equal(updatedProd?.stock_qty, 17, 'Stock must be deducted once (20 - 3 = 17)');
+  const sessionAfterSale = await svc.getActiveCashSession(db, 'POS-TEST-01');
+  assert.equal(sessionAfterSale?.cash_sales_cents, 12000, 'Cash session sales must increment once');
+
+  // 5) Refresh failure -> returns user to login screen WITHOUT losing POS cart or held invoices
+  const cartKey = getActiveCartStorageKey(boot.user.id);
+  const queueKey = getHeldInvoicesStorageKey(boot.user.id);
+  saveActiveCart(cartKey, [
+    {
+      key: `${product.id}:unit`,
+      product,
+      isPack: false,
+      qty: 2,
+      unitPriceCents: product.unit_selling_price_cents,
+      barcodeScanned: product.unit_barcode,
+    },
+  ]);
+  const held = holdCartToQueue([], [
+    {
+      key: `${product.id}:unit`,
+      product,
+      isPack: false,
+      qty: 1,
+      unitPriceCents: product.unit_selling_price_cents,
+      barcodeScanned: product.unit_barcode,
+    },
+  ], 'Client A');
+  saveHeldInvoices(queueKey, held.queue);
+
+  // Simulate revoked/invalid refresh token + expired access token
+  setSessionTokens(expiredToken, 'invalid-or-expired-refresh-token-value');
+  await assert.rejects(
+    () => apiRequest('/products?active=true'),
+    (err: unknown) => (err as { code?: string; status?: number })?.status === 401 && (err as { code?: string })?.code === 'SESSION_EXPIRED'
+  );
+  assert.equal(authExpiredCount, 1, 'onAuthExpired must fire so AppContext returns user to login screen');
+  assert.equal(getApiToken(), null);
+  assert.equal(getRefreshToken(), null);
+
+  // Verify cart & held queue survived session expiration cleanly!
+  const preservedCart = loadActiveCart(cartKey);
+  const preservedQueue = loadHeldInvoices(queueKey);
+  assert.equal(preservedCart.length, 1);
+  assert.equal(preservedCart[0].qty, 2);
+  assert.equal(preservedQueue.length, 1);
+  assert.equal(preservedQueue[0].label, 'Client A');
+
+  // 6) Restore original/default Access Token TTL env and verify default value
+  delete process.env.OMNIPOS_ACCESS_TOKEN_TTL_MS;
+  assert.equal(getAccessTokenTtlMs(), DEFAULT_ACCESS_TOKEN_TTL_MS);
+});
+
+test('OmniPOS long-running stability: rotating logger redaction, resource monitor, DB guards, cache pruning, and terminal write throttling', async (t) => {
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { EventEmitter } = await import('node:events');
+  const { createLogger } = await import('../server/logger.ts');
+  const { createResourceMonitor } = await import('../server/resourceMonitor.ts');
+  const { attachPoolErrorHandler } = await import('../server/dbClient.ts');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-stability-'));
+  const dbPath = path.join(tmpDir, 'stability.db');
+  const logDir = path.join(tmpDir, 'logs');
+  const backupDir = path.join(tmpDir, 'backups');
+
+  // 1) Rotating logger redacts secrets & rotates bounded files cleanly
+  const logger = createLogger({
+    logDir,
+    fileName: 'omnipos.log',
+    maxFileBytes: 64 * 1024,
+    maxFiles: 2,
+    consoleEnabled: false,
+  });
+  const logPath = logger.getLogFilePath()!;
+  assert.ok(logPath && logPath.startsWith(path.resolve(logDir) + path.sep));
+
+  logger.error('AuthTest', 'Failed connect postgresql://postgres:SuperSecretPass123@192.168.1.50:5432/omnipos', {
+    password: 'MyPlainPassword',
+    refreshToken: 'secret-refresh-token',
+    authorization: 'Bearer abc.def.ghi',
+    safeField: 'terminal-01',
+  });
+  const firstLogContent = fs.readFileSync(logPath, 'utf8');
+  assert.ok(!firstLogContent.includes('SuperSecretPass123'));
+  assert.ok(!firstLogContent.includes('MyPlainPassword'));
+  assert.ok(!firstLogContent.includes('secret-refresh-token'));
+  assert.ok(!firstLogContent.includes('abc.def.ghi'));
+  assert.ok(firstLogContent.includes('[REDACTED]'));
+  assert.ok(firstLogContent.includes('terminal-01'));
+
+  // Force rotation across 64KB cap
+  const bigChunk = 'X'.repeat(4096);
+  for (let i = 0; i < 22; i += 1) {
+    logger.info('LoadTest', `Rotation line ${i}`, { payload: bigChunk });
+  }
+  assert.ok(fs.existsSync(`${logPath}.1`), 'Log file must rotate when exceeding maxFileBytes');
+
+  // 2) SQLite pragmas & closed-DB safety guard
+  const db = createDatabase(dbPath);
+  const rawSqlite = db.getRawSqliteDb()!;
+  const busyTimeoutRow = rawSqlite.prepare('PRAGMA busy_timeout;').get() as { timeout?: number };
+  assert.equal(busyTimeoutRow.timeout, 5000, 'SQLite busy_timeout must be configured to 5000ms');
+
+  // 3) PostgreSQL pool error handler prevents unhandled EventEmitter crash
+  const fakePool = new EventEmitter() as unknown as import('pg').Pool;
+  attachPoolErrorHandler(fakePool);
+  assert.doesNotThrow(() => {
+    (fakePool as unknown as import('node:events').EventEmitter).emit(
+      'error',
+      new Error('Simulated PG idle disconnect')
+    );
+  });
+
+  // 4) PosCache in-flight barcode deduplication & expired entry pruning
+  const cache = new PosCache({ maxMemoryEntries: 100 });
+  let barcodeLoaderCalls = 0;
+  const barcodeQueries = Array.from({ length: 10 }, () =>
+    cache.getProductByBarcode('613999888777', async () => {
+      barcodeLoaderCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return null;
+    })
+  );
+  await Promise.all(barcodeQueries);
+  assert.equal(barcodeLoaderCalls, 1, 'Concurrent barcode lookups must coalesce via inFlight');
+  assert.ok(cache.getStats().memoryEntries >= 1);
+
+  // Inject an expired internal entry and verify pruneExpired cleans it
+  (cache as unknown as { memory: { set: (k: string, v: string, ttl?: number) => void } }).memory.set(
+    'omnipos:test:expired',
+    '"stale"',
+    0.001
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  const prunedCount = cache.pruneExpired();
+  assert.ok(prunedCount >= 1, 'pruneExpired must sweep stale memory cache entries');
+
+  // 5) Terminal activity write-throttling & immediate cache invalidation on disable
+  const admin = await svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Stability Admin',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+
+  const t1 = await svc.upsertTerminalActivity(
+    db,
+    { terminalId: 'POS-THROTTLE', terminalName: 'Caisse Throttle', ipAddress: '192.168.1.40' },
+    admin,
+    '192.168.1.40'
+  );
+  assert.equal(t1.terminal_code, 'POS-THROTTLE');
+
+  // Direct external DB change won't even be queried during throttle window unless invalidated
+  await db.run("UPDATE terminals SET name = 'DIRECT_DB_TEMP' WHERE id = ?", t1.id);
+  const throttledRead = await svc.upsertTerminalActivity(
+    db,
+    { terminalId: 'POS-THROTTLE', terminalName: 'Caisse Throttle', ipAddress: '192.168.1.40' },
+    admin,
+    '192.168.1.40'
+  );
+  assert.equal(throttledRead.name, 'Caisse Throttle', 'Repeated calls within throttle window skip DB write/read');
+
+  // Disabling terminal via updateTerminal MUST invalidate cache immediately
+  await svc.updateTerminal(db, admin, t1.id, { is_active: false });
+  const afterDisable = await svc.upsertTerminalActivity(
+    db,
+    { terminalId: 'POS-THROTTLE', terminalName: 'Caisse Throttle', ipAddress: '192.168.1.40' },
+    admin,
+    '192.168.1.40'
+  );
+  assert.equal(afterDisable.is_active, 0, 'Disabling terminal must immediately invalidate activity cache');
+
+  // 6) ResourceMonitor snapshot, maintenance (expired refresh token purge + WAL checkpoint), and /api/health
+  await db.run(
+    `INSERT INTO refresh_tokens (user_id, token_hash, terminal_id, expires_at)
+     VALUES (?, ?, ?, ?)`,
+    admin.id,
+    'expired-hash-001',
+    'POS-MAIN',
+    '2020-01-01T00:00:00.000Z'
+  );
+  const monitor = createResourceMonitor({
+    getDb: () => db,
+    dbPath,
+    cache,
+    logger,
+    enableInterval: false,
+  });
+
+  const maint = await monitor.runMaintenance({ forceWalCheckpoint: true });
+  assert.equal(maint.expiredRefreshTokensDeleted, 1);
+  assert.equal(maint.sqliteWalCheckpointed, true);
+
+  const snapshot = monitor.collectSnapshot();
+  assert.ok(snapshot.memory.rssMb > 0);
+  assert.ok(snapshot.memory.heapUsedMb > 0);
+  assert.equal(snapshot.database.dialect, 'sqlite');
+
+  const app = express();
+  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache, logger, monitor }));
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+
+  t.after(async () => {
+    monitor.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await cache.close();
+    try {
+      await db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  const healthRes = await fetch(`http://127.0.0.1:${port}/api/health`);
+  assert.equal(healthRes.status, 200);
+  const healthJson = (await healthRes.json()) as {
+    ok: boolean;
+    cache?: { memoryEntries?: number };
+    resources?: { memory?: { rssMb: number }; database?: { dialect: string } };
+  };
+  assert.equal(healthJson.ok, true);
+  assert.equal(typeof healthJson.cache?.memoryEntries, 'number');
+  assert.ok((healthJson.resources?.memory?.rssMb ?? 0) > 0);
+  assert.equal(healthJson.resources?.database?.dialect, 'sqlite');
+
+  // Closing DB ensures subsequent queries fail safely with controlled error
+  await db.close();
+  await assert.rejects(() => db.get('SELECT 1'), /Database connection is closed/);
+});
+
+test('OmniPOS universal cross-engine backup & restore supports portable .db export from PostgreSQL and .json/.db restore into SQLite', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { OMNIPOS_TABLES_IN_ORDER } = await import('../server/dbPostgres.ts');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-cross-backup-'));
+  const pgSourceDbPath = path.join(tmpDir, 'pg_source.db');
+  const targetSqlitePath = path.join(tmpDir, 'target_sqlite.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  fs.mkdirSync(backupDir, { recursive: true });
+
+  const pgSourceSqlite = createDatabase(pgSourceDbPath);
+  const targetSqliteRef = { db: createDatabase(targetSqlitePath), dbPath: targetSqlitePath };
+
+  t.after(async () => {
+    try {
+      await pgSourceSqlite.close();
+    } catch {
+      // ignore
+    }
+    try {
+      await targetSqliteRef.db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+
+  // 1) Populate source database (acting as PostgreSQL source data)
+  const admin = await svc.bootstrapAdmin(pgSourceSqlite, {
+    username: 'admin',
+    full_name: 'PG Admin',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  await svc.updateSettings(pgSourceSqlite, admin, { store_name: 'Magasin PostgreSQL' });
+  const prod = await svc.createProduct(pgSourceSqlite, admin, {
+    name_fr: 'Huile Olive PG 1L',
+    name_ar: 'زيت زيتون PG',
+    unit_barcode: '6130000099991',
+    purchase_price_cents: 80000,
+    unit_selling_price_cents: 95000,
+    initial_stock_qty: 25,
+    min_stock_qty: 3,
+    is_active: true,
+  });
+  await svc.openCashSession(pgSourceSqlite, admin, { opening_cash_cents: 100000 });
+  await svc.createSale(pgSourceSqlite, admin, {
+    items: [{ product_id: prod.id, qty: 1, is_pack: false }],
+    amount_received_cents: 95000,
+  });
+
+  // Build a lightweight DbClient reporting dialect === 'postgres' backed by pgSourceSqlite
+  const pgEmulatedDb: import('../server/dbClient.ts').DbClient = {
+    dialect: 'postgres',
+    get: (sql, ...params) => pgSourceSqlite.get(sql, ...params),
+    all: (sql, ...params) => pgSourceSqlite.all(sql, ...params),
+    run: (sql, ...params) => pgSourceSqlite.run(sql, ...params),
+    insertReturningId: (sql, ...params) => pgSourceSqlite.insertReturningId(sql, ...params),
+    exec: (sql) => pgSourceSqlite.exec(sql),
+    transaction: (fn) => pgSourceSqlite.transaction(() => fn(pgEmulatedDb)),
+    close: () => pgSourceSqlite.close(),
+    getRawSqliteDb: () => null,
+    getRawPgPool: () => null,
+    nowExpr: () => 'CURRENT_TIMESTAMP',
+    tsExpr: (colExpr) => colExpr,
+    tsParam: () => '?',
+    dateTruncDay: (colExpr) => pgSourceSqlite.dateTruncDay(colExpr),
+    dateTruncMonth: (colExpr) => pgSourceSqlite.dateTruncMonth(colExpr),
+    roundIntExpr: (expr) => pgSourceSqlite.roundIntExpr(expr),
+    ilikeExpr: (colExpr) => pgSourceSqlite.ilikeExpr(colExpr),
+  };
+
+  // 2) Export backup when dialect === 'postgres' -> produces universal verified .db file
+  const exportedBackup = (await svc.createDatabaseBackup(pgEmulatedDb, backupDir, admin, 'pg_export')) as {
+    id: number;
+    filename: string;
+    file_path: string;
+    size_bytes: number;
+    status: string;
+  };
+  assert.ok(exportedBackup.filename.endsWith('.db'), 'PostgreSQL backup export must emit universal .db file');
+  assert.equal(exportedBackup.status, 'verified');
+  assert.ok(fs.existsSync(exportedBackup.file_path));
+
+  const exportedBytes = fs.readFileSync(exportedBackup.file_path);
+  assert.equal(exportedBytes.subarray(0, 16).toString('utf8'), 'SQLite format 3\0');
+
+  const checkRaw = new DatabaseSync(exportedBackup.file_path);
+  assert.equal(verifyDatabaseIntegrity(checkRaw), true);
+  checkRaw.close();
+
+  // Verify the exported .db restores seamlessly into an active SQLite database
+  await svc.bootstrapAdmin(targetSqliteRef.db, {
+    username: 'admin',
+    full_name: 'Temp SQLite Admin',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  await svc.restoreDatabaseFromBackup(targetSqliteRef, backupDir, exportedBackup.filename, admin);
+  assert.equal((await svc.getSettings(targetSqliteRef.db)).store_name, 'Magasin PostgreSQL');
+  const restoredProds = await svc.listProducts(targetSqliteRef.db, true);
+  assert.equal(restoredProds.length, 1);
+  assert.equal(restoredProds[0].name_fr, 'Huile Olive PG 1L');
+
+  // 3) Build a legacy omnipos-pg-backup-v1 .json snapshot (including an extra unknown key to verify schema filtering)
+  const snapshotTables: Record<string, Array<Record<string, unknown>>> = {};
+  for (const table of OMNIPOS_TABLES_IN_ORDER) {
+    const rows = await pgSourceSqlite.all<Record<string, unknown>>(`SELECT * FROM ${table}`);
+    if (table === 'products' && rows.length > 0) {
+      snapshotTables[table] = rows.map((r) => ({ ...r, name_fr: 'Produit JSON Cross', unknown_col: 'ignored' }));
+    } else if (table === 'application_settings') {
+      snapshotTables[table] = rows.map((r) =>
+        r.key === 'store_name' ? { ...r, value: 'Magasin JSON Restore' } : r
+      );
+    } else {
+      snapshotTables[table] = rows;
+    }
+  }
+  const snapshotJsonStr = JSON.stringify({
+    format: 'omnipos-pg-backup-v1',
+    engine: 'postgres',
+    createdAt: new Date().toISOString(),
+    tables: snapshotTables,
+  });
+
+  // Invalid JSON upload must fail cleanly without harming the live SQLite DB
+  await assert.rejects(
+    () =>
+      svc.importDatabaseFromBuffer(
+        targetSqliteRef,
+        backupDir,
+        Buffer.from('{"format":"wrong","tables":{}}', 'utf8'),
+        'bad.json',
+        admin
+      ),
+    /valid OmniPOS backup snapshot/
+  );
+  assert.equal((await svc.getSettings(targetSqliteRef.db)).store_name, 'Magasin PostgreSQL');
+
+  // Import valid .json snapshot buffer into SQLite -> converts to verified .db & restores data
+  const jsonImportRes = await svc.importDatabaseFromBuffer(
+    targetSqliteRef,
+    backupDir,
+    Buffer.from(snapshotJsonStr, 'utf8'),
+    'legacy_pg_snapshot.json',
+    admin
+  );
+  assert.equal(jsonImportRes.restored, true);
+  assert.ok(jsonImportRes.filename.endsWith('.db'), 'Imported .json into SQLite should be saved as verified .db');
+  assert.equal((await svc.getSettings(targetSqliteRef.db)).store_name, 'Magasin JSON Restore');
+  const afterJsonImportProds = await svc.listProducts(targetSqliteRef.db, true);
+  assert.equal(afterJsonImportProds[0].name_fr, 'Produit JSON Cross');
+
+  // Restore directly from a stored .json file in backupDir into SQLite
+  const directJsonFilename = 'legacy_pg_direct.json';
+  const modifiedSnapshotStr = snapshotJsonStr.replace('Magasin JSON Restore', 'Magasin JSON Direct');
+  fs.writeFileSync(path.join(backupDir, directJsonFilename), modifiedSnapshotStr, 'utf8');
+  const directRestoreRes = await svc.restoreDatabaseFromBackup(targetSqliteRef, backupDir, directJsonFilename, admin);
+  assert.equal(directRestoreRes.restored, true);
+  assert.equal((await svc.getSettings(targetSqliteRef.db)).store_name, 'Magasin JSON Direct');
+
+  // 4) Bilingual universal backup labels exist in both AR and FR
+  assert.ok(translations.ar.set.backupCompatHint.includes('SQLite'));
+  assert.ok(translations.ar.set.backupCompatHint.includes('PostgreSQL'));
+  assert.ok(translations.fr.set.backupCompatHint.includes('SQLite'));
+  assert.ok(translations.fr.set.backupCompatHint.includes('PostgreSQL'));
+  assert.ok(translations.ar.set.importBackupInvalidExt.includes('.json'));
+  assert.ok(translations.fr.set.importBackupInvalidExt.includes('.json'));
+});
+
+
+
+
 
 
 

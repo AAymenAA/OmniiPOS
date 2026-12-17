@@ -139,7 +139,8 @@ export const InventoryPage: React.FC = () => {
       } else {
         void loadLedger(ledgerPage, debouncedSearch);
       }
-    }
+    },
+    { debounceMs: 350 }
   );
 
   useEffect(() => {

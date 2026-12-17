@@ -24,10 +24,25 @@ import type {
 } from '../../src/types/omnipos.ts';
 import { parseProductCsv } from '../../src/utils/csvProducts.ts';
 import { calculateTieredLinePricing } from '../../src/utils/posCart.ts';
-import { createDatabase, verifyDatabaseIntegrity } from '../db.ts';
+import { createDatabase, createRawSqliteDatabase, verifyDatabaseIntegrity } from '../db.ts';
 import { createSqliteClient, type DbClient } from '../dbClient.ts';
-import { copyDatabaseContents, OMNIPOS_TABLES_IN_ORDER, SERIAL_TABLES } from '../dbPostgres.ts';
-import { hashPassword, hasPermission, resolveSafeBackupPath, verifyPassword } from '../security.ts';
+import {
+  copyDatabaseContents,
+  normalizeTimestampValue,
+  OMNIPOS_TABLES_IN_ORDER,
+  SERIAL_TABLES,
+  TIMESTAMP_COLUMNS,
+} from '../dbPostgres.ts';
+import {
+  generateOpaqueRefreshToken,
+  getRefreshTokenTtlMs,
+  hashPassword,
+  hashRefreshToken,
+  hasPermission,
+  resolveSafeBackupPath,
+  verifyPassword,
+  type RefreshTokenRow,
+} from '../security.ts';
 
 export class AppError extends Error {
   status: number;
@@ -204,6 +219,63 @@ export function getLanNetworkAddresses(port: number): {
   return { hostname, urls };
 }
 
+interface CachedTerminalActivity {
+  terminal: TerminalInfo;
+  userId: number | null;
+  fullName: string | null;
+  ipAddress: string | null;
+  terminalName: string;
+  syncedAtMs: number;
+}
+
+const TERMINAL_ACTIVITY_THROTTLE_MS = 30_000;
+const TERMINAL_ACTIVITY_MAX_ENTRIES = 500;
+const terminalActivityStore = new WeakMap<DbClient, Map<string, CachedTerminalActivity>>();
+
+function getTerminalActivityMap(db: DbClient): Map<string, CachedTerminalActivity> {
+  let map = terminalActivityStore.get(db);
+  if (!map) {
+    map = new Map();
+    terminalActivityStore.set(db, map);
+  }
+  return map;
+}
+
+export function invalidateTerminalActivityCache(db?: DbClient, terminalCode?: string): void {
+  if (!db) return;
+  const map = terminalActivityStore.get(db);
+  if (!map) return;
+  if (terminalCode) {
+    map.delete(terminalCode);
+  } else {
+    map.clear();
+  }
+}
+
+function cacheTerminalActivity(
+  db: DbClient,
+  terminal: TerminalInfo,
+  clean: TerminalContext,
+  user?: User,
+  effectiveIp?: string | null
+): void {
+  const map = getTerminalActivityMap(db);
+  if (map.has(clean.terminalId)) {
+    map.delete(clean.terminalId);
+  } else if (map.size >= TERMINAL_ACTIVITY_MAX_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(clean.terminalId, {
+    terminal,
+    userId: user?.id ?? null,
+    fullName: user?.full_name ?? null,
+    ipAddress: effectiveIp ?? null,
+    terminalName: clean.terminalName,
+    syncedAtMs: Date.now(),
+  });
+}
+
 export async function upsertTerminalActivity(
   db: DbClient,
   terminal: TerminalContext,
@@ -211,33 +283,62 @@ export async function upsertTerminalActivity(
   ipAddress?: string | null
 ): Promise<TerminalInfo> {
   const clean = normalizeTerminalContext(terminal);
+  const effectiveIp = ipAddress ?? clean.ipAddress ?? null;
+  const userId = user?.id ?? null;
+  const fullName = user?.full_name ?? null;
+
+  const map = getTerminalActivityMap(db);
+  const cached = map.get(clean.terminalId);
+  if (
+    cached &&
+    Date.now() - cached.syncedAtMs < TERMINAL_ACTIVITY_THROTTLE_MS &&
+    cached.userId === userId &&
+    cached.fullName === fullName &&
+    cached.ipAddress === effectiveIp &&
+    cached.terminalName === clean.terminalName
+  ) {
+    return cached.terminal;
+  }
+
   const existing = await db.get<TerminalInfo>(
     'SELECT * FROM terminals WHERE terminal_code = ?',
     clean.terminalId
   );
 
   if (!existing) {
+    const initialRole = clean.terminalId === 'POS-MAIN' ? 'server' : 'client';
     try {
       const id = await db.insertReturningId(
         `INSERT INTO terminals (
-          terminal_code, name, ip_address, last_user_id, last_user_name, is_active, last_seen_at
-        ) VALUES (?, ?, ?, ?, ?, 1, ${db.nowExpr()})`,
+          terminal_code, name, ip_address, device_role, last_user_id, last_user_name, is_active, last_seen_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ${db.nowExpr()})`,
         clean.terminalId,
         clean.terminalName,
-        ipAddress ?? clean.ipAddress ?? null,
-        user?.id ?? null,
-        user?.full_name ?? null
+        effectiveIp,
+        initialRole,
+        userId,
+        fullName
       );
-      return (await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', id))!;
+      const created = (await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', id))!;
+      cacheTerminalActivity(db, created, clean, user, effectiveIp);
+      return created;
     } catch (err) {
       const concurrent = await db.get<TerminalInfo>(
         'SELECT * FROM terminals WHERE terminal_code = ?',
         clean.terminalId
       );
       if (!concurrent) throw err;
+      cacheTerminalActivity(db, concurrent, clean, user, effectiveIp);
       return concurrent;
     }
   }
+
+  const nextName =
+    existing.name === DEFAULT_TERMINAL.terminalName &&
+    clean.terminalName &&
+    clean.terminalName !== DEFAULT_TERMINAL.terminalName
+      ? clean.terminalName
+      : existing.name;
 
   await db.run(
     `UPDATE terminals SET
@@ -247,13 +348,15 @@ export async function upsertTerminalActivity(
       last_user_name = COALESCE(?, last_user_name),
       last_seen_at = ${db.nowExpr()}
      WHERE id = ?`,
-    clean.terminalName || existing.name,
-    ipAddress ?? clean.ipAddress ?? null,
-    user?.id ?? null,
-    user?.full_name ?? null,
+    nextName,
+    effectiveIp,
+    userId,
+    fullName,
     existing.id
   );
-  return (await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', existing.id))!;
+  const updated = (await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', existing.id))!;
+  cacheTerminalActivity(db, updated, clean, user, effectiveIp);
+  return updated;
 }
 
 export async function listTerminals(db: DbClient, onlineTerminalIds?: Set<string>): Promise<TerminalInfo[]> {
@@ -265,36 +368,144 @@ export async function listTerminals(db: DbClient, onlineTerminalIds?: Set<string
 
   return rows.map((t) => ({
     ...t,
+    device_role: t.device_role === 'server' ? 'server' : 'client',
     online: onlineTerminalIds ? onlineTerminalIds.has(t.terminal_code) : false,
     has_open_session: openSet.has(t.terminal_code),
   }));
 }
 
+export async function createManagedTerminal(
+  db: DbClient,
+  actor: { id: number | null; username: string },
+  input: {
+    terminal_code: string;
+    name: string;
+    ip_address?: string | null;
+    device_role?: 'server' | 'client';
+    is_active?: number | boolean;
+  }
+): Promise<TerminalInfo> {
+  const cleanCode = String(input.terminal_code || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 40);
+  if (!cleanCode || cleanCode.length < 2) {
+    throw new AppError(400, 'Terminal code must be at least 2 valid characters');
+  }
+  const cleanName = String(input.name || '').trim().slice(0, 60);
+  if (!cleanName) {
+    throw new AppError(400, 'Terminal name is required');
+  }
+  const existing = await db.get<TerminalInfo>(
+    'SELECT * FROM terminals WHERE terminal_code = ?',
+    cleanCode
+  );
+  if (existing) {
+    throw new AppError(409, 'Terminal code already exists', 'DUPLICATE_TERMINAL');
+  }
+
+  const cleanIp = input.ip_address ? String(input.ip_address).trim().slice(0, 120) : null;
+  const deviceRole = input.device_role === 'server' ? 'server' : 'client';
+  const isActive = input.is_active === false || input.is_active === 0 ? 0 : 1;
+
+  const id = await db.insertReturningId(
+    `INSERT INTO terminals (
+      terminal_code, name, ip_address, device_role, is_active, last_seen_at
+    ) VALUES (?, ?, ?, ?, ?, ${db.nowExpr()})`,
+    cleanCode,
+    cleanName,
+    cleanIp || null,
+    deviceRole,
+    isActive
+  );
+  await logAudit(db, actor, 'CREATE_TERMINAL', 'terminal', id, {
+    terminal_code: cleanCode,
+    name: cleanName,
+    ip_address: cleanIp || null,
+    device_role: deviceRole,
+    is_active: isActive,
+  });
+  invalidateTerminalActivityCache(db, cleanCode);
+  return (await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', id))!;
+}
+
 export async function updateTerminal(
   db: DbClient,
-  actor: User,
+  actor: { id: number | null; username: string },
   id: number,
-  input: { name?: string; is_active?: number }
+  input: {
+    name?: string;
+    ip_address?: string | null;
+    device_role?: 'server' | 'client';
+    is_active?: number | boolean;
+  }
 ): Promise<TerminalInfo> {
   const existing = await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', id);
   if (!existing) throw new AppError(404, 'Terminal not found');
 
   const nextName = input.name?.trim().slice(0, 60) || existing.name;
-  const nextActive = input.is_active !== undefined ? (input.is_active ? 1 : 0) : existing.is_active;
+  const nextActive =
+    input.is_active !== undefined ? (input.is_active ? 1 : 0) : existing.is_active;
+  const nextIp =
+    input.ip_address !== undefined
+      ? input.ip_address
+        ? String(input.ip_address).trim().slice(0, 120)
+        : null
+      : existing.ip_address;
+  const nextRole =
+    input.device_role === 'server' || input.device_role === 'client'
+      ? input.device_role
+      : existing.device_role === 'server'
+        ? 'server'
+        : 'client';
 
   await db.run(
-    'UPDATE terminals SET name = ?, is_active = ? WHERE id = ?',
+    'UPDATE terminals SET name = ?, ip_address = ?, device_role = ?, is_active = ? WHERE id = ?',
     nextName,
+    nextIp,
+    nextRole,
     nextActive,
     id
   );
   await logAudit(db, actor, 'UPDATE_TERMINAL', 'terminal', id, {
     terminal_code: existing.terminal_code,
     name: nextName,
+    ip_address: nextIp,
+    device_role: nextRole,
     is_active: nextActive,
   });
+  invalidateTerminalActivityCache(db, existing.terminal_code);
 
   return (await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', id))!;
+}
+
+export async function deleteManagedTerminal(
+  db: DbClient,
+  actor: { id: number | null; username: string },
+  id: number
+): Promise<{ deleted: true; id: number; terminal_code: string }> {
+  const existing = await db.get<TerminalInfo>('SELECT * FROM terminals WHERE id = ?', id);
+  if (!existing) throw new AppError(404, 'Terminal not found');
+
+  const openSession = await db.get<{ id: number }>(
+    "SELECT id FROM cash_sessions WHERE terminal_id = ? AND status = 'open' LIMIT 1",
+    existing.terminal_code
+  );
+  if (openSession) {
+    throw new AppError(
+      400,
+      'Cannot delete a terminal while it has an open cash session',
+      'TERMINAL_HAS_OPEN_SESSION'
+    );
+  }
+
+  await db.run('DELETE FROM terminals WHERE id = ?', id);
+  await logAudit(db, actor, 'DELETE_TERMINAL', 'terminal', id, {
+    terminal_code: existing.terminal_code,
+    name: existing.name,
+  });
+  invalidateTerminalActivityCache(db, existing.terminal_code);
+  return { deleted: true, id, terminal_code: existing.terminal_code };
 }
 
 // ============================================================================
@@ -663,6 +874,10 @@ export async function updateUser(
       );
     }
 
+    if (input.password || nextActive === 0) {
+      await revokeUserRefreshTokens(tx, userId);
+    }
+
     await logAudit(tx, actor, 'UPDATE_USER', 'user', userId, {
       full_name: nextFullName,
       role: nextRole,
@@ -675,6 +890,198 @@ export async function updateUser(
       userId
     ))!;
   });
+}
+
+export async function listStoreAdminUsers(db: DbClient): Promise<User[]> {
+  return db.all<User>(
+    "SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE role = 'admin' ORDER BY id ASC"
+  );
+}
+
+export async function resetStoreAdminPasswordByCompanyAdmin(
+  db: DbClient,
+  actor: { id: number | null; username: string },
+  userId: number,
+  newPassword: string,
+  reactivate = false
+): Promise<User> {
+  if (typeof newPassword !== 'string' || newPassword.length < 6 || newPassword.length > 200) {
+    throw new AppError(400, 'Password must be between 6 and 200 characters', 'WEAK_PASSWORD');
+  }
+
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<User>(
+      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+      userId
+    );
+    if (!existing) {
+      throw new AppError(404, 'Store admin user not found', 'NOT_FOUND');
+    }
+    if (existing.role !== 'admin') {
+      throw new AppError(403, 'Target user is not a store administrator', 'NOT_STORE_ADMIN');
+    }
+
+    const nextActive = reactivate ? 1 : existing.is_active;
+    await tx.run(
+      `UPDATE users SET password_hash = ?, is_active = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
+      hashPassword(newPassword),
+      nextActive,
+      userId
+    );
+    await revokeUserRefreshTokens(tx, userId);
+
+    await logAudit(tx, actor, 'COMPANY_ADMIN_RESET_STORE_ADMIN_PASSWORD', 'user', userId, {
+      username: existing.username,
+      reactivated: Boolean(reactivate && existing.is_active === 0),
+    });
+
+    return (await tx.get<User>(
+      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+      userId
+    ))!;
+  });
+}
+
+export async function issueRefreshToken(
+  db: DbClient,
+  userId: number,
+  terminalId = 'POS-MAIN',
+  ttlMsOverride?: number
+): Promise<{ refreshToken: string; expiresAt: string }> {
+  const ttl =
+    typeof ttlMsOverride === 'number' && Number.isFinite(ttlMsOverride) && ttlMsOverride > 0
+      ? Math.floor(ttlMsOverride)
+      : getRefreshTokenTtlMs();
+  const refreshToken = generateOpaqueRefreshToken();
+  const tokenHash = hashRefreshToken(refreshToken);
+  const expiresAt = new Date(Date.now() + ttl).toISOString();
+  const nowIso = new Date().toISOString();
+
+  await db.run(
+    'DELETE FROM refresh_tokens WHERE user_id = ? AND expires_at <= ?',
+    userId,
+    nowIso
+  );
+  await db.run(
+    `INSERT INTO refresh_tokens (user_id, token_hash, terminal_id, expires_at)
+     VALUES (?, ?, ?, ?)`,
+    userId,
+    tokenHash,
+    terminalId || 'POS-MAIN',
+    expiresAt
+  );
+
+  return { refreshToken, expiresAt };
+}
+
+export async function rotateRefreshToken(
+  db: DbClient,
+  rawRefreshToken: string,
+  terminalCtx?: Partial<TerminalContext>
+): Promise<{ user: User; refreshToken: string; expiresAt: string }> {
+  const cleanToken = typeof rawRefreshToken === 'string' ? rawRefreshToken.trim() : '';
+  if (cleanToken.length < 20) {
+    throw new AppError(401, 'Invalid refresh token', 'REFRESH_TOKEN_INVALID');
+  }
+  const tokenHash = hashRefreshToken(cleanToken);
+  const termCtx = normalizeTerminalContext(terminalCtx);
+
+  return db.transaction(async (tx) => {
+    const row = await tx.get<RefreshTokenRow>(
+      'SELECT id, user_id, token_hash, terminal_id, expires_at, revoked_at FROM refresh_tokens WHERE token_hash = ?',
+      tokenHash
+    );
+    if (!row) {
+      throw new AppError(401, 'Invalid refresh token', 'REFRESH_TOKEN_INVALID');
+    }
+
+    if (row.revoked_at) {
+      await tx.run(
+        `UPDATE refresh_tokens SET revoked_at = ${tx.nowExpr()} WHERE user_id = ? AND revoked_at IS NULL`,
+        row.user_id
+      );
+      throw new AppError(401, 'Refresh token has been revoked', 'REFRESH_TOKEN_REVOKED');
+    }
+
+    const expiresMs = new Date(row.expires_at).getTime();
+    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+      await tx.run(
+        `UPDATE refresh_tokens SET revoked_at = ${tx.nowExpr()} WHERE id = ? AND revoked_at IS NULL`,
+        row.id
+      );
+      throw new AppError(401, 'Refresh token expired', 'REFRESH_TOKEN_EXPIRED');
+    }
+
+    const user = await tx.get<User>(
+      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+      row.user_id
+    );
+    if (!user || !user.is_active) {
+      await tx.run(
+        `UPDATE refresh_tokens SET revoked_at = ${tx.nowExpr()} WHERE user_id = ? AND revoked_at IS NULL`,
+        row.user_id
+      );
+      throw new AppError(401, 'Account unavailable or deactivated', 'USER_INACTIVE');
+    }
+
+    const terminal = await upsertTerminalActivity(tx, termCtx, user, termCtx.ipAddress);
+    if (terminal.is_active === 0) {
+      throw new AppError(403, 'This POS terminal is deactivated', 'TERMINAL_DISABLED');
+    }
+
+    const revokeRes = await tx.run(
+      `UPDATE refresh_tokens SET revoked_at = ${tx.nowExpr()} WHERE id = ? AND revoked_at IS NULL`,
+      row.id
+    );
+    if (!revokeRes || revokeRes.changes === 0) {
+      throw new AppError(401, 'Refresh token already rotated', 'REFRESH_TOKEN_REVOKED');
+    }
+
+    const nextRefreshToken = generateOpaqueRefreshToken();
+    const nextHash = hashRefreshToken(nextRefreshToken);
+    const expiresAt = new Date(Date.now() + getRefreshTokenTtlMs()).toISOString();
+
+    await tx.run(
+      `INSERT INTO refresh_tokens (user_id, token_hash, terminal_id, expires_at)
+       VALUES (?, ?, ?, ?)`,
+      user.id,
+      nextHash,
+      termCtx.terminalId,
+      expiresAt
+    );
+
+    return { user, refreshToken: nextRefreshToken, expiresAt };
+  });
+}
+
+export async function revokeRefreshToken(db: DbClient, rawRefreshToken: string): Promise<void> {
+  const clean = typeof rawRefreshToken === 'string' ? rawRefreshToken.trim() : '';
+  if (!clean) return;
+  const tokenHash = hashRefreshToken(clean);
+  await db.run(
+    `UPDATE refresh_tokens SET revoked_at = ${db.nowExpr()} WHERE token_hash = ? AND revoked_at IS NULL`,
+    tokenHash
+  );
+}
+
+export async function revokeUserRefreshTokens(db: DbClient, userId: number): Promise<void> {
+  await db.run(
+    `UPDATE refresh_tokens SET revoked_at = ${db.nowExpr()} WHERE user_id = ? AND revoked_at IS NULL`,
+    userId
+  );
+}
+
+export async function purgeExpiredRefreshTokens(db: DbClient): Promise<number> {
+  const nowIso = new Date().toISOString();
+  const staleRevokedIso = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const res = await db.run(
+    `DELETE FROM refresh_tokens
+     WHERE expires_at <= ?
+        OR (revoked_at IS NOT NULL AND ${db.tsExpr('revoked_at')} <= ${db.tsParam()})`,
+    nowIso,
+    staleRevokedIso
+  );
+  return Number(res.changes || 0);
 }
 
 // ============================================================================
@@ -1938,217 +2345,259 @@ export interface SaleLineInput {
 export async function createSale(
   db: DbClient,
   actor: User,
-  input: { items: SaleLineInput[]; amount_received_cents: number },
+  input: { items: SaleLineInput[]; amount_received_cents: number; idempotency_key?: string },
   lang: 'fr' | 'ar' = 'fr',
   terminalCtx?: Partial<TerminalContext>
 ) {
+  const idempotencyKey =
+    typeof input.idempotency_key === 'string' ? input.idempotency_key.trim().slice(0, 128) : '';
+
   if (!Array.isArray(input.items) || input.items.length === 0) {
     throw new AppError(400, 'Cart is empty');
   }
 
   const terminal = normalizeTerminalContext(terminalCtx);
 
-  return db.transaction(async (tx) => {
-    const activeSession = await getActiveCashSession(tx, terminal.terminalId);
-    if (!activeSession) {
-      throw new AppError(400, 'Open a cash register session before completing sales', 'NO_OPEN_CASH_SESSION');
-    }
-
-    const settings = await getSettings(tx);
-    const allowNegative = settings.allow_negative_stock === 'true';
-    const prefix = settings.invoice_prefix || 'FAC';
-
-    const requiredByProduct = new Map<number, number>();
-    const preparedLines: Array<{
-      product: Product;
-      qty: number;
-      isPack: boolean;
-      unitsPerPack: number;
-      baseUnitsDeducted: number;
-      unitPriceCents: number;
-      lineTotalCents: number;
-      barcodeScanned: string | null;
-    }> = [];
-
-    let totalCents = 0;
-
-    for (const item of input.items) {
-      const qty = roundQty(Number(item.qty));
-      if (Number.isNaN(qty) || qty <= 0) {
-        throw new AppError(400, 'Quantity must be positive');
+  try {
+    return await db.transaction(async (tx) => {
+      if (idempotencyKey) {
+        const existingSale = await tx.get<{ id: number; user_id: number }>(
+          'SELECT id, user_id FROM sales WHERE idempotency_key = ?',
+          idempotencyKey
+        );
+        if (existingSale) {
+          if (existingSale.user_id !== actor.id && actor.role !== 'admin') {
+            throw new AppError(409, 'Idempotency key belongs to another user', 'IDEMPOTENCY_CONFLICT');
+          }
+          const sale = await getSaleById(tx, existingSale.id);
+          return { ...sale, deduplicated: true };
+        }
       }
 
-      const product = await tx.get<Product>(
-        'SELECT * FROM products WHERE id = ? AND is_active = 1',
-        item.product_id
+      const activeSession = await getActiveCashSession(tx, terminal.terminalId);
+      if (!activeSession) {
+        throw new AppError(400, 'Open a cash register session before completing sales', 'NO_OPEN_CASH_SESSION');
+      }
+
+      const settings = await getSettings(tx);
+      const allowNegative = settings.allow_negative_stock === 'true';
+      const prefix = settings.invoice_prefix || 'FAC';
+
+      const requiredByProduct = new Map<number, number>();
+      const preparedLines: Array<{
+        product: Product;
+        qty: number;
+        isPack: boolean;
+        unitsPerPack: number;
+        baseUnitsDeducted: number;
+        unitPriceCents: number;
+        lineTotalCents: number;
+        barcodeScanned: string | null;
+      }> = [];
+
+      let totalCents = 0;
+
+      for (const item of input.items) {
+        const qty = roundQty(Number(item.qty));
+        if (Number.isNaN(qty) || qty <= 0) {
+          throw new AppError(400, 'Quantity must be positive');
+        }
+
+        const product = await tx.get<Product>(
+          'SELECT * FROM products WHERE id = ? AND is_active = 1',
+          item.product_id
+        );
+        if (!product) {
+          throw new AppError(404, `Product #${item.product_id} not found or inactive`);
+        }
+
+        if (item.is_pack && !product.has_pack) {
+          throw new AppError(400, `Product "${product.name_fr}" is not configured for pack sales`);
+        }
+
+        if (!item.is_pack && !product.allow_decimal && !Number.isInteger(qty)) {
+          throw new AppError(400, `Product "${product.name_fr}" does not allow decimal quantities`);
+        }
+        if (item.is_pack && !Number.isInteger(qty)) {
+          throw new AppError(400, 'Pack quantity must be a whole number');
+        }
+
+        const unitsPerPackSnapshot = product.has_pack ? Math.max(1, product.units_per_pack) : 1;
+        const baseUnits = item.is_pack ? roundQty(qty * Math.max(1, product.units_per_pack)) : qty;
+
+        let unitPrice = product.unit_selling_price_cents;
+        let lineTotal = 0;
+
+        if (item.is_pack) {
+          const packUnits = Math.max(1, product.units_per_pack);
+          unitPrice = Number(product.pack_selling_price_cents ?? product.unit_selling_price_cents * packUnits);
+          lineTotal = Math.round(qty * unitPrice);
+        } else {
+          const pricing = calculateTieredLinePricing(product, qty);
+          unitPrice = pricing.unitPriceCents;
+          lineTotal = pricing.lineTotalCents;
+        }
+
+        requiredByProduct.set(product.id, roundQty((requiredByProduct.get(product.id) || 0) + baseUnits));
+        totalCents += lineTotal;
+
+        preparedLines.push({
+          product,
+          qty,
+          isPack: !!item.is_pack,
+          unitsPerPack: unitsPerPackSnapshot,
+          baseUnitsDeducted: baseUnits,
+          unitPriceCents: unitPrice,
+          lineTotalCents: lineTotal,
+          barcodeScanned: item.barcode_scanned ?? null,
+        });
+      }
+
+      if (!allowNegative) {
+        for (const [productId, needed] of requiredByProduct.entries()) {
+          const prod = (await tx.get<{ name_fr: string; stock_qty: number }>(
+            'SELECT name_fr, stock_qty FROM products WHERE id = ?',
+            productId
+          ))!;
+          if (roundQty(prod.stock_qty) < needed) {
+            throw new AppError(
+              400,
+              `Insufficient stock for ${prod.name_fr}: available ${prod.stock_qty}, requested ${needed}`,
+              'INSUFFICIENT_STOCK'
+            );
+          }
+        }
+      }
+
+      const amountReceived = Math.round(Number(input.amount_received_cents));
+      if (Number.isNaN(amountReceived) || amountReceived < totalCents) {
+        throw new AppError(400, 'Amount received is less than total', 'INSUFFICIENT_PAYMENT');
+      }
+      const changeCents = amountReceived - totalCents;
+
+      const invoiceNumber = await nextSequenceNumber(tx, 'sales', 'invoice_number', prefix);
+      const saleId = await tx.insertReturningId(
+        `INSERT INTO sales (
+          invoice_number, user_id, cashier_name_snapshot, cash_session_id,
+          terminal_id, terminal_name_snapshot, total_cents, amount_received_cents,
+          change_cents, payment_method, idempotency_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'cash', ?)`,
+        invoiceNumber,
+        actor.id,
+        actor.full_name,
+        activeSession.id,
+        terminal.terminalId,
+        terminal.terminalName,
+        totalCents,
+        amountReceived,
+        changeCents,
+        idempotencyKey || null
       );
-      if (!product) {
-        throw new AppError(404, `Product #${item.product_id} not found or inactive`);
-      }
 
-      if (item.is_pack && !product.has_pack) {
-        throw new AppError(400, `Product "${product.name_fr}" is not configured for pack sales`);
-      }
+      const insertItemSql = `INSERT INTO sale_items (
+        sale_id, product_id, product_name_snapshot, barcode_scanned, is_pack,
+        units_per_pack_snapshot, qty, base_units_deducted, unit_price_cents,
+        unit_cost_cents_snapshot, line_total_cents
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
-      if (!item.is_pack && !product.allow_decimal && !Number.isInteger(qty)) {
-        throw new AppError(400, `Product "${product.name_fr}" does not allow decimal quantities`);
-      }
-      if (item.is_pack && !Number.isInteger(qty)) {
-        throw new AppError(400, 'Pack quantity must be a whole number');
-      }
+      const updateStockSql = `UPDATE products SET stock_qty = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`;
 
-      const unitsPerPackSnapshot = product.has_pack ? Math.max(1, product.units_per_pack) : 1;
-      const baseUnits = item.is_pack ? roundQty(qty * Math.max(1, product.units_per_pack)) : qty;
+      const insertMoveSql = `INSERT INTO stock_movements (
+        product_id, movement_type, quantity_delta, previous_stock, new_stock,
+        reference_type, reference_id, user_id, user_name_snapshot, notes
+      ) VALUES (?, 'sale', ?, ?, ?, 'sale', ?, ?, ?, ?)`;
 
-      let unitPrice = product.unit_selling_price_cents;
-      let lineTotal = 0;
-
-      if (item.is_pack) {
-        const packUnits = Math.max(1, product.units_per_pack);
-        unitPrice = Number(product.pack_selling_price_cents ?? product.unit_selling_price_cents * packUnits);
-        lineTotal = Math.round(qty * unitPrice);
-      } else {
-        const pricing = calculateTieredLinePricing(product, qty);
-        unitPrice = pricing.unitPriceCents;
-        lineTotal = pricing.lineTotalCents;
-      }
-
-      requiredByProduct.set(product.id, roundQty((requiredByProduct.get(product.id) || 0) + baseUnits));
-      totalCents += lineTotal;
-
-      preparedLines.push({
-        product,
-        qty,
-        isPack: !!item.is_pack,
-        unitsPerPack: unitsPerPackSnapshot,
-        baseUnitsDeducted: baseUnits,
-        unitPriceCents: unitPrice,
-        lineTotalCents: lineTotal,
-        barcodeScanned: item.barcode_scanned ?? null,
-      });
-    }
-
-    if (!allowNegative) {
-      for (const [productId, needed] of requiredByProduct.entries()) {
-        const prod = (await tx.get<{ name_fr: string; stock_qty: number }>(
-          'SELECT name_fr, stock_qty FROM products WHERE id = ?',
-          productId
+      for (const line of preparedLines) {
+        const currentRow = (await tx.get<{ stock_qty: number }>(
+          'SELECT stock_qty FROM products WHERE id = ?',
+          line.product.id
         ))!;
-        if (roundQty(prod.stock_qty) < needed) {
-          throw new AppError(
-            400,
-            `Insufficient stock for ${prod.name_fr}: available ${prod.stock_qty}, requested ${needed}`,
-            'INSUFFICIENT_STOCK'
-          );
+        const prevStock = roundQty(currentRow.stock_qty);
+        const newStock = roundQty(prevStock - line.baseUnitsDeducted);
+
+        const snapshotName = lang === 'ar' ? line.product.name_ar : line.product.name_fr;
+        await tx.run(
+          insertItemSql,
+          saleId,
+          line.product.id,
+          snapshotName,
+          line.barcodeScanned,
+          line.isPack ? 1 : 0,
+          line.unitsPerPack,
+          line.qty,
+          line.baseUnitsDeducted,
+          line.unitPriceCents,
+          line.product.purchase_price_cents,
+          line.lineTotalCents
+        );
+
+        await tx.run(updateStockSql, newStock, line.product.id);
+        await tx.run(
+          insertMoveSql,
+          line.product.id,
+          -line.baseUnitsDeducted,
+          prevStock,
+          newStock,
+          saleId,
+          actor.id,
+          actor.full_name,
+          `${invoiceNumber} (${line.isPack ? `${line.qty} pack x ${line.unitsPerPack}` : `${line.qty} unit`})`
+        );
+      }
+
+      const nextSales = activeSession.cash_sales_cents + totalCents;
+      const nextExpected = computeExpectedCash({
+        ...activeSession,
+        cash_sales_cents: nextSales,
+      });
+      await tx.run(
+        'UPDATE cash_sessions SET cash_sales_cents = ?, expected_cash_cents = ? WHERE id = ?',
+        nextSales,
+        nextExpected,
+        activeSession.id
+      );
+
+      await tx.run(
+        `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
+         VALUES (?, 'sale', ?, 'sale', ?, ?, ?)`,
+        activeSession.id,
+        totalCents,
+        saleId,
+        actor.id,
+        invoiceNumber
+      );
+
+      await logAudit(tx, actor, 'CREATE_SALE', 'sale', saleId, {
+        invoiceNumber,
+        totalCents,
+        terminalId: terminal.terminalId,
+      });
+
+      const sale = await getSaleById(tx, saleId);
+      return { ...sale, deduplicated: false };
+    });
+  } catch (err: unknown) {
+    if (idempotencyKey) {
+      const code = (err as { code?: string })?.code;
+      const msg = err instanceof Error ? err.message : '';
+      if (
+        code === '23505' ||
+        code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+        msg.includes('idx_sales_idempotency_key') ||
+        msg.includes('UNIQUE constraint failed: sales.idempotency_key')
+      ) {
+        const existing = await db.get<{ id: number; user_id: number }>(
+          'SELECT id, user_id FROM sales WHERE idempotency_key = ?',
+          idempotencyKey
+        );
+        if (existing && (existing.user_id === actor.id || actor.role === 'admin')) {
+          const sale = await getSaleById(db, existing.id);
+          return { ...sale, deduplicated: true };
         }
       }
     }
-
-    const amountReceived = Math.round(Number(input.amount_received_cents));
-    if (Number.isNaN(amountReceived) || amountReceived < totalCents) {
-      throw new AppError(400, 'Amount received is less than total', 'INSUFFICIENT_PAYMENT');
-    }
-    const changeCents = amountReceived - totalCents;
-
-    const invoiceNumber = await nextSequenceNumber(tx, 'sales', 'invoice_number', prefix);
-    const saleId = await tx.insertReturningId(
-      `INSERT INTO sales (
-        invoice_number, user_id, cashier_name_snapshot, cash_session_id,
-        terminal_id, terminal_name_snapshot, total_cents, amount_received_cents,
-        change_cents, payment_method
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'cash')`,
-      invoiceNumber,
-      actor.id,
-      actor.full_name,
-      activeSession.id,
-      terminal.terminalId,
-      terminal.terminalName,
-      totalCents,
-      amountReceived,
-      changeCents
-    );
-
-    const insertItemSql = `INSERT INTO sale_items (
-      sale_id, product_id, product_name_snapshot, barcode_scanned, is_pack,
-      units_per_pack_snapshot, qty, base_units_deducted, unit_price_cents,
-      unit_cost_cents_snapshot, line_total_cents
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-
-    const updateStockSql = `UPDATE products SET stock_qty = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`;
-
-    const insertMoveSql = `INSERT INTO stock_movements (
-      product_id, movement_type, quantity_delta, previous_stock, new_stock,
-      reference_type, reference_id, user_id, user_name_snapshot, notes
-    ) VALUES (?, 'sale', ?, ?, ?, 'sale', ?, ?, ?, ?)`;
-
-    for (const line of preparedLines) {
-      const currentRow = (await tx.get<{ stock_qty: number }>(
-        'SELECT stock_qty FROM products WHERE id = ?',
-        line.product.id
-      ))!;
-      const prevStock = roundQty(currentRow.stock_qty);
-      const newStock = roundQty(prevStock - line.baseUnitsDeducted);
-
-      const snapshotName = lang === 'ar' ? line.product.name_ar : line.product.name_fr;
-      await tx.run(
-        insertItemSql,
-        saleId,
-        line.product.id,
-        snapshotName,
-        line.barcodeScanned,
-        line.isPack ? 1 : 0,
-        line.unitsPerPack,
-        line.qty,
-        line.baseUnitsDeducted,
-        line.unitPriceCents,
-        line.product.purchase_price_cents,
-        line.lineTotalCents
-      );
-
-      await tx.run(updateStockSql, newStock, line.product.id);
-      await tx.run(
-        insertMoveSql,
-        line.product.id,
-        -line.baseUnitsDeducted,
-        prevStock,
-        newStock,
-        saleId,
-        actor.id,
-        actor.full_name,
-        `${invoiceNumber} (${line.isPack ? `${line.qty} pack x ${line.unitsPerPack}` : `${line.qty} unit`})`
-      );
-    }
-
-    const nextSales = activeSession.cash_sales_cents + totalCents;
-    const nextExpected = computeExpectedCash({
-      ...activeSession,
-      cash_sales_cents: nextSales,
-    });
-    await tx.run(
-      'UPDATE cash_sessions SET cash_sales_cents = ?, expected_cash_cents = ? WHERE id = ?',
-      nextSales,
-      nextExpected,
-      activeSession.id
-    );
-
-    await tx.run(
-      `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
-       VALUES (?, 'sale', ?, 'sale', ?, ?, ?)`,
-      activeSession.id,
-      totalCents,
-      saleId,
-      actor.id,
-      invoiceNumber
-    );
-
-    await logAudit(tx, actor, 'CREATE_SALE', 'sale', saleId, {
-      invoiceNumber,
-      totalCents,
-      terminalId: terminal.terminalId,
-    });
-
-    return getSaleById(tx, saleId);
-  });
+    throw err;
+  }
 }
 
 export async function listSales(db: DbClient, limit = 150) {
@@ -3217,9 +3666,12 @@ export async function getDashboardMetrics(
     );
   }
 
-  const netSales = Number(salesAgg.total_sales_cents) - Number(returnsAgg.total_returns_cents);
+  const salesAfterReturns = Number(salesAgg.total_sales_cents) - Number(returnsAgg.total_returns_cents);
+  const totalExpenses = Number(expensesAgg.total_expenses_cents || 0);
+  const paidPurchases = Number(supplierPaymentsAgg.paid_purchases_cents || 0);
+  const netSales = salesAfterReturns - totalExpenses - paidPurchases;
   const netCogs = Math.max(0, Number(cogsSales.cogs_cents) - Number(cogsReturns.returned_cost_cents));
-  const grossProfit = netSales - netCogs;
+  const grossProfit = salesAfterReturns - netCogs;
 
   const productStats = (await db.get<{
     total_products: number;
@@ -3438,7 +3890,10 @@ export async function getDashboardMetrics(
       const rRow = returnsTermMap.get(code);
       const tSales = Number(sRow?.total_sales_cents || 0);
       const tReturns = Number(rRow?.total_returns_cents || 0);
-      const tNet = tSales - tReturns;
+      const tSalesAfterReturns = tSales - tReturns;
+      const tExpenses = expTermMap.get(code) ?? 0;
+      const tPaidPurchases = supPayTermMap.get(code) ?? 0;
+      const tNet = tSalesAfterReturns - tExpenses - tPaidPurchases;
       const tCogs = Math.max(0, (cogsSalesTermMap.get(code) ?? 0) - (cogsRetTermMap.get(code) ?? 0));
       return {
         terminal_id: code,
@@ -3451,9 +3906,9 @@ export async function getDashboardMetrics(
           total_returns_cents: tReturns,
           net_sales_cents: tNet,
           cogs_cents: tCogs,
-          gross_profit_cents: tNet - tCogs,
-          total_expenses_cents: expTermMap.get(code) ?? 0,
-          paid_purchase_cost_cents: supPayTermMap.get(code) ?? 0,
+          gross_profit_cents: tSalesAfterReturns - tCogs,
+          total_expenses_cents: tExpenses,
+          paid_purchase_cost_cents: tPaidPurchases,
           sales_count: Number(sRow?.sales_count || 0),
           returns_count: Number(rRow?.returns_count || 0),
           sessions_count: sessCountTermMap.get(code) ?? 0,
@@ -3786,6 +4241,132 @@ interface PgJsonSnapshot {
   tables: Record<string, Array<Record<string, unknown>>>;
 }
 
+const REQUIRED_BACKUP_TABLES = ['users', 'products', 'sales', 'application_settings'] as const;
+
+function normalizeSqliteBackupValue(val: unknown): string | number | Uint8Array | null {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'boolean') return val ? 1 : 0;
+  if (val instanceof Date) return val.toISOString();
+  if (typeof val === 'bigint') return Number(val);
+  if (typeof val === 'string' || typeof val === 'number' || val instanceof Uint8Array) {
+    return val;
+  }
+  return JSON.stringify(val);
+}
+
+function getSqliteTableColumns(sqliteDb: DatabaseSync, table: string): Set<string> {
+  const rows = sqliteDb.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  return new Set(rows.map((r) => r.name));
+}
+
+function populateSqliteFromTables(
+  sqliteDb: DatabaseSync,
+  tables: Record<string, Array<Record<string, unknown>>>
+): void {
+  for (const reqTable of REQUIRED_BACKUP_TABLES) {
+    if (!Array.isArray(tables?.[reqTable])) {
+      throw new AppError(400, `Invalid backup data: missing table "${reqTable}"`);
+    }
+  }
+
+  sqliteDb.exec('BEGIN IMMEDIATE;');
+  try {
+    for (const table of [...OMNIPOS_TABLES_IN_ORDER].reverse()) {
+      sqliteDb.exec(`DELETE FROM ${table};`);
+    }
+
+    for (const table of OMNIPOS_TABLES_IN_ORDER) {
+      const rows = tables[table];
+      if (!Array.isArray(rows) || rows.length === 0) continue;
+
+      const validCols = getSqliteTableColumns(sqliteDb, table);
+      const colSet = new Set<string>();
+      for (const row of rows) {
+        if (row && typeof row === 'object') {
+          for (const key of Object.keys(row)) {
+            if (validCols.has(key)) colSet.add(key);
+          }
+        }
+      }
+      const cols = Array.from(colSet);
+      if (cols.length === 0) continue;
+
+      const colList = cols.join(', ');
+      const placeholders = cols.map(() => '?').join(', ');
+      const stmt = sqliteDb.prepare(`INSERT INTO ${table} (${colList}) VALUES (${placeholders})`);
+
+      for (const row of rows) {
+        const values = cols.map((c) => normalizeSqliteBackupValue(row[c]));
+        stmt.run(...values);
+      }
+    }
+
+    sqliteDb.exec('COMMIT;');
+  } catch (err) {
+    try {
+      sqliteDb.exec('ROLLBACK;');
+    } catch {
+      // ignore rollback failure
+    }
+    throw err;
+  }
+}
+
+function cleanupSqliteSidecars(filePath: string): void {
+  for (const candidate of [filePath, `${filePath}-wal`, `${filePath}-shm`]) {
+    try {
+      if (fs.existsSync(candidate)) fs.unlinkSync(candidate);
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
+async function exportPostgresToSqliteFile(
+  sourcePgDb: DbClient,
+  backupDir: string,
+  targetPath: string
+): Promise<void> {
+  const stagingName = `omnipos_pg_export_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.db`;
+  const stagingPath = resolveSafeBackupPath(backupDir, stagingName);
+  let stagingDb: DatabaseSync | null = null;
+
+  try {
+    const tables: Record<string, Array<Record<string, unknown>>> = {};
+    for (const table of OMNIPOS_TABLES_IN_ORDER) {
+      tables[table] = await sourcePgDb.all<Record<string, unknown>>(`SELECT * FROM ${table}`);
+    }
+
+    stagingDb = createRawSqliteDatabase(stagingPath);
+    populateSqliteFromTables(stagingDb, tables);
+
+    if (fs.existsSync(targetPath)) {
+      fs.unlinkSync(targetPath);
+    }
+    const escapedPath = targetPath.replace(/'/g, "''");
+    stagingDb.exec(`VACUUM INTO '${escapedPath}';`);
+    stagingDb.close();
+    stagingDb = null;
+
+    const checkDb = new DatabaseSync(targetPath);
+    const ok = verifyDatabaseIntegrity(checkDb);
+    checkDb.close();
+    if (!ok) {
+      cleanupSqliteSidecars(targetPath);
+      throw new AppError(500, 'Backup integrity verification failed');
+    }
+  } finally {
+    if (stagingDb) {
+      try {
+        stagingDb.close();
+      } catch {
+        // ignore
+      }
+    }
+    cleanupSqliteSidecars(stagingPath);
+  }
+}
+
 export async function createDatabaseBackup(
   db: DbClient,
   backupDir: string,
@@ -3796,23 +4377,11 @@ export async function createDatabaseBackup(
     fs.mkdirSync(backupDir, { recursive: true });
   }
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
+  const filename = `omnipos_${label}_${ts}.db`;
+  const targetPath = resolveSafeBackupPath(backupDir, filename);
 
   if (db.dialect === 'postgres') {
-    const filename = `omnipos_${label}_${ts}.json`;
-    const targetPath = resolveSafeBackupPath(backupDir, filename);
-    const tables: Record<string, Array<Record<string, unknown>>> = {};
-
-    for (const table of OMNIPOS_TABLES_IN_ORDER) {
-      tables[table] = await db.all<Record<string, unknown>>(`SELECT * FROM ${table}`);
-    }
-
-    const payload: PgJsonSnapshot = {
-      format: 'omnipos-pg-backup-v1',
-      engine: 'postgres',
-      createdAt: new Date().toISOString(),
-      tables,
-    };
-    fs.writeFileSync(targetPath, JSON.stringify(payload, null, 2), 'utf8');
+    await exportPostgresToSqliteFile(db, backupDir, targetPath);
 
     const stats = fs.statSync(targetPath);
     const id = await db.insertReturningId(
@@ -3828,12 +4397,10 @@ export async function createDatabaseBackup(
       filename,
       size_bytes: stats.size,
       engine: 'postgres',
+      format: 'sqlite-portable',
     });
     return db.get('SELECT * FROM backup_history WHERE id = ?', id);
   }
-
-  const filename = `omnipos_${label}_${ts}.db`;
-  const targetPath = resolveSafeBackupPath(backupDir, filename);
 
   const escapedPath = targetPath.replace(/'/g, "''");
   await db.exec(`VACUUM INTO '${escapedPath}';`);
@@ -3862,8 +4429,7 @@ export async function createDatabaseBackup(
 }
 
 async function restorePgFromJsonSnapshot(targetPgDb: DbClient, snapshot: PgJsonSnapshot): Promise<void> {
-  const requiredTables = ['users', 'products', 'sales', 'application_settings'];
-  for (const reqTable of requiredTables) {
+  for (const reqTable of REQUIRED_BACKUP_TABLES) {
     if (!Array.isArray(snapshot.tables?.[reqTable])) {
       throw new AppError(400, `Invalid backup JSON: missing table "${reqTable}"`);
     }
@@ -3878,7 +4444,23 @@ async function restorePgFromJsonSnapshot(targetPgDb: DbClient, snapshot: PgJsonS
       const rows = snapshot.tables[table];
       if (!Array.isArray(rows) || rows.length === 0) continue;
 
-      const cols = Object.keys(rows[0]);
+      const pgColsRes = await tx.all<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = ?`,
+        table
+      );
+      const validCols = new Set(pgColsRes.map((r) => r.column_name));
+      const colSet = new Set<string>();
+      for (const row of rows) {
+        if (row && typeof row === 'object') {
+          for (const key of Object.keys(row)) {
+            if (validCols.has(key)) colSet.add(key);
+          }
+        }
+      }
+      const cols = Array.from(colSet);
+      if (cols.length === 0) continue;
+
       const colList = cols.join(', ');
       const placeholders = cols.map(() => '?').join(', ');
       const insertSql =
@@ -3887,7 +4469,9 @@ async function restorePgFromJsonSnapshot(targetPgDb: DbClient, snapshot: PgJsonS
           : `INSERT INTO ${table} (${colList}) VALUES (${placeholders})`;
 
       for (const row of rows) {
-        const values = cols.map((c) => row[c]);
+        const values = cols.map((c) =>
+          TIMESTAMP_COLUMNS.has(c) ? normalizeTimestampValue(row[c]) : row[c]
+        );
         await tx.run(insertSql, ...values);
       }
     }
@@ -3898,6 +4482,63 @@ async function restorePgFromJsonSnapshot(targetPgDb: DbClient, snapshot: PgJsonS
       );
     }
   });
+}
+
+function buildVerifiedSqliteFileFromJsonSnapshot(
+  backupDir: string,
+  snapshot: PgJsonSnapshot,
+  outputPath: string
+): void {
+  const stagingName = `omnipos_json_stage_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.db`;
+  const stagingPath = resolveSafeBackupPath(backupDir, stagingName);
+  let stagingDb: DatabaseSync | null = null;
+
+  try {
+    stagingDb = createRawSqliteDatabase(stagingPath);
+    populateSqliteFromTables(stagingDb, snapshot.tables);
+    if (fs.existsSync(outputPath)) {
+      fs.unlinkSync(outputPath);
+    }
+    const escapedOutput = outputPath.replace(/'/g, "''");
+    stagingDb.exec(`VACUUM INTO '${escapedOutput}';`);
+    stagingDb.close();
+    stagingDb = null;
+
+    const verifyDb = new DatabaseSync(outputPath);
+    const ok = verifyDatabaseIntegrity(verifyDb);
+    verifyDb.close();
+    if (!ok) {
+      cleanupSqliteSidecars(outputPath);
+      throw new AppError(400, 'Converted backup failed integrity verification');
+    }
+  } finally {
+    if (stagingDb) {
+      try {
+        stagingDb.close();
+      } catch {
+        // ignore
+      }
+    }
+    cleanupSqliteSidecars(stagingPath);
+  }
+}
+
+function parsePgJsonSnapshotString(rawText: string): PgJsonSnapshot {
+  let parsed: PgJsonSnapshot;
+  try {
+    parsed = JSON.parse(rawText) as PgJsonSnapshot;
+  } catch {
+    throw new AppError(400, 'Selected backup file is not valid JSON');
+  }
+  if (parsed?.format !== 'omnipos-pg-backup-v1' || !parsed.tables) {
+    throw new AppError(400, 'File is not a valid OmniPOS backup snapshot');
+  }
+  for (const reqTable of REQUIRED_BACKUP_TABLES) {
+    if (!Array.isArray(parsed.tables?.[reqTable])) {
+      throw new AppError(400, `Invalid backup JSON: missing table "${reqTable}"`);
+    }
+  }
+  return parsed;
 }
 
 export async function restoreDatabaseFromBackup(
@@ -3911,17 +4552,11 @@ export async function restoreDatabaseFromBackup(
     throw new AppError(404, 'Backup file not found');
   }
 
+  const isJsonBackup = filename.toLowerCase().endsWith('.json');
+
   if (currentDbRef.db.dialect === 'postgres') {
-    if (filename.toLowerCase().endsWith('.json')) {
-      let parsed: PgJsonSnapshot;
-      try {
-        parsed = JSON.parse(fs.readFileSync(targetBackup, 'utf8')) as PgJsonSnapshot;
-      } catch {
-        throw new AppError(400, 'Selected backup file is not valid JSON');
-      }
-      if (parsed?.format !== 'omnipos-pg-backup-v1' || !parsed.tables) {
-        throw new AppError(400, 'File is not a valid OmniPOS PostgreSQL backup');
-      }
+    if (isJsonBackup) {
+      const parsed = parsePgJsonSnapshotString(fs.readFileSync(targetBackup, 'utf8'));
       await createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
       await restorePgFromJsonSnapshot(currentDbRef.db, parsed);
       await logAudit(currentDbRef.db, actor, 'RESTORE_BACKUP', 'backup', filename, {
@@ -3931,7 +4566,7 @@ export async function restoreDatabaseFromBackup(
       return { restored: true, filename };
     }
 
-    // Also allow restoring an SQLite .db backup straight into PostgreSQL!
+    // Restore SQLite .db backup directly into PostgreSQL
     const verifyDb = new DatabaseSync(targetBackup);
     try {
       if (!verifyDatabaseIntegrity(verifyDb)) {
@@ -3954,8 +4589,32 @@ export async function restoreDatabaseFromBackup(
     return { restored: true, filename };
   }
 
-  if (filename.toLowerCase().endsWith('.json')) {
-    throw new AppError(400, 'JSON snapshots can only be restored while PostgreSQL engine is active');
+  // Active engine is SQLite: support restoring BOTH .db and .json backups
+  if (isJsonBackup) {
+    const parsed = parsePgJsonSnapshotString(fs.readFileSync(targetBackup, 'utf8'));
+    const convertedPath = resolveSafeBackupPath(
+      backupDir,
+      `omnipos_json_restore_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.db`
+    );
+    try {
+      buildVerifiedSqliteFileFromJsonSnapshot(backupDir, parsed, convertedPath);
+      await createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
+      await currentDbRef.db.close();
+      fs.copyFileSync(convertedPath, currentDbRef.dbPath);
+      for (const suffix of ['-wal', '-shm']) {
+        if (fs.existsSync(currentDbRef.dbPath + suffix)) {
+          fs.unlinkSync(currentDbRef.dbPath + suffix);
+        }
+      }
+      currentDbRef.db = createDatabase(currentDbRef.dbPath);
+      await logAudit(currentDbRef.db, actor, 'RESTORE_BACKUP', 'backup', filename, {
+        restored_from: filename,
+        format: 'json-to-sqlite',
+      });
+      return { restored: true, filename };
+    } finally {
+      cleanupSqliteSidecars(convertedPath);
+    }
   }
 
   const verifyDb = new DatabaseSync(targetBackup);
@@ -4000,31 +4659,45 @@ export async function importDatabaseFromBuffer(
   const isSqlite =
     fileBuffer.length >= 100 && fileBuffer.subarray(0, 16).toString('utf8') === SQLITE_MAGIC_HEADER;
 
-  if (!isSqlite && currentDbRef.db.dialect === 'postgres') {
-    let parsed: PgJsonSnapshot;
-    try {
-      parsed = JSON.parse(fileBuffer.toString('utf8')) as PgJsonSnapshot;
-    } catch {
-      throw new AppError(400, 'Invalid OmniPOS backup file (expected .db or .json snapshot)');
+  if (!isSqlite) {
+    const parsed = parsePgJsonSnapshotString(fileBuffer.toString('utf8'));
+    const safeOriginalName = path.basename(String(originalFilename || 'imported.json')).slice(0, 120);
+
+    if (currentDbRef.db.dialect === 'postgres') {
+      await createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
+      const storedName = `omnipos_imported_${ts}.json`;
+      const storedPath = resolveSafeBackupPath(backupDir, storedName);
+      fs.writeFileSync(storedPath, fileBuffer);
+
+      await restorePgFromJsonSnapshot(currentDbRef.db, parsed);
+      const stats = fs.statSync(storedPath);
+      await dbInsertImportedBackupHistory(currentDbRef.db, storedName, storedPath, stats.size, actor, safeOriginalName);
+      return { restored: true, filename: storedName };
     }
-    if (parsed?.format !== 'omnipos-pg-backup-v1' || !parsed.tables) {
-      throw new AppError(400, 'File is not a valid OmniPOS PostgreSQL backup');
+
+    // Active engine is SQLite: convert imported .json snapshot into a verified .db backup and restore
+    const storedName = `omnipos_imported_${ts}.db`;
+    const storedPath = resolveSafeBackupPath(backupDir, storedName);
+    try {
+      buildVerifiedSqliteFileFromJsonSnapshot(backupDir, parsed, storedPath);
+    } catch (err) {
+      cleanupSqliteSidecars(storedPath);
+      throw err;
     }
 
     await createDatabaseBackup(currentDbRef.db, backupDir, actor, 'pre_restore');
-    const storedName = `omnipos_imported_${ts}.json`;
-    const storedPath = resolveSafeBackupPath(backupDir, storedName);
-    fs.writeFileSync(storedPath, fileBuffer);
+    await currentDbRef.db.close();
+    fs.copyFileSync(storedPath, currentDbRef.dbPath);
+    for (const suffix of ['-wal', '-shm']) {
+      if (fs.existsSync(currentDbRef.dbPath + suffix)) {
+        fs.unlinkSync(currentDbRef.dbPath + suffix);
+      }
+    }
+    currentDbRef.db = createDatabase(currentDbRef.dbPath);
 
-    await restorePgFromJsonSnapshot(currentDbRef.db, parsed);
-    const safeOriginalName = path.basename(String(originalFilename || storedName)).slice(0, 120);
     const stats = fs.statSync(storedPath);
     await dbInsertImportedBackupHistory(currentDbRef.db, storedName, storedPath, stats.size, actor, safeOriginalName);
     return { restored: true, filename: storedName };
-  }
-
-  if (!isSqlite) {
-    throw new AppError(400, 'Invalid SQLite database file');
   }
 
   const stagingName = `omnipos_staging_${ts}_${Math.random().toString(36).slice(2, 8)}.db`;
@@ -4032,15 +4705,7 @@ export async function importDatabaseFromBuffer(
   const storedName = `omnipos_imported_${ts}.db`;
   const storedPath = resolveSafeBackupPath(backupDir, storedName);
 
-  const cleanupStaging = () => {
-    for (const candidate of [stagingPath, `${stagingPath}-wal`, `${stagingPath}-shm`]) {
-      try {
-        if (fs.existsSync(candidate)) fs.unlinkSync(candidate);
-      } catch {
-        // ignore cleanup failure
-      }
-    }
-  };
+  const cleanupStaging = () => cleanupSqliteSidecars(stagingPath);
 
   try {
     fs.writeFileSync(stagingPath, fileBuffer);
@@ -4079,6 +4744,11 @@ export async function importDatabaseFromBuffer(
         await copyDatabaseContents(sourceRaw, currentDbRef.db);
       } finally {
         await sourceRaw.close();
+        for (const suffix of ['-wal', '-shm']) {
+          if (fs.existsSync(storedPath + suffix)) {
+            fs.unlinkSync(storedPath + suffix);
+          }
+        }
       }
     } else {
       await currentDbRef.db.close();

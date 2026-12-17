@@ -86,28 +86,42 @@ export const ProductsPage: React.FC = () => {
   const [form, setForm] = useState<ProductFormState>(createEmptyProductForm);
   const [extraBarcodeDraft, setExtraBarcodeDraft] = useState('');
 
+  const mountedRef = useRef(true);
+  const productsReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadData = useCallback(async () => {
+    const reqId = ++productsReqSeqRef.current;
     try {
       const [prods, cats] = await Promise.all([
         apiRequest<Product[]>('/products'),
         apiRequest<Category[]>('/categories'),
       ]);
+      if (!mountedRef.current || reqId !== productsReqSeqRef.current) return;
       setProducts(prods);
       setCategories(cats);
     } catch (err) {
+      if (!mountedRef.current || reqId !== productsReqSeqRef.current) return;
       notify('error', err instanceof Error ? err.message : 'Failed to load products');
     }
   }, [notify]);
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData]);
 
   useRealtimeEvent(
     ['product:changed', 'sale:created', 'return:created', 'purchase:changed', 'database:restored'],
     () => {
       void loadData();
-    }
+    },
+    { debounceMs: 350 }
   );
 
   const openCreate = () => {

@@ -8,8 +8,11 @@ import { createDatabase } from './server/db.ts';
 import type { DbClient } from './server/dbClient.ts';
 import { readStoredDbConfig } from './server/dbConfig.ts';
 import { openPostgresDatabase } from './server/dbPostgres.ts';
+import { getLogger, initServerLogger } from './server/logger.ts';
 import { createRealtimeHub } from './server/realtime.ts';
+import { createResourceMonitor } from './server/resourceMonitor.ts';
 import { createApiRouter, type DbContext } from './server/routes.ts';
+import { getConfiguredOriginHosts } from './server/serverConfig.ts';
 import { createDatabaseBackup, getSettings } from './server/services/posService.ts';
 
 const appRoot =
@@ -21,7 +24,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const DB_PATH = process.env.OMNIPOS_DB_PATH || path.resolve(appRoot, 'data', 'omnipos.db');
 const BACKUP_DIR = process.env.OMNIPOS_BACKUP_DIR || path.resolve(appRoot, 'backups');
 
-export function isAllowedLanOrigin(origin: string): boolean {
+export function isAllowedLanOrigin(origin: string, extraAllowedHosts?: Set<string>): boolean {
   try {
     const parsed = new URL(origin);
     if (parsed.protocol === 'file:') return true;
@@ -31,6 +34,7 @@ export function isAllowedLanOrigin(origin: string): boolean {
     if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
     if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
     if (/^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+    if (extraAllowedHosts && extraAllowedHosts.has(host)) return true;
     return host.endsWith('.local');
   } catch {
     return false;
@@ -38,13 +42,15 @@ export function isAllowedLanOrigin(origin: string): boolean {
 }
 
 async function openInitialDatabase(): Promise<{ db: DbClient; startupError: string | null }> {
+  const logger = getLogger();
   const stored = readStoredDbConfig(DB_PATH);
   if (stored.engine === 'postgres') {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       try {
         const pgDb = await openPostgresDatabase(stored.postgres, true);
-        console.log(
-          `[OmniPOS DB] Connected to PostgreSQL at ${stored.postgres.host}:${stored.postgres.port}/${stored.postgres.database}`
+        logger.info(
+          'DB',
+          `Connected to PostgreSQL at ${stored.postgres.host}:${stored.postgres.port}/${stored.postgres.database}`
         );
         return { db: pgDb, startupError: null };
       } catch (err) {
@@ -52,8 +58,9 @@ async function openInitialDatabase(): Promise<{ db: DbClient; startupError: stri
         if (attempt < 2) {
           await new Promise((r) => setTimeout(r, 800));
         } else {
-          console.error(
-            `[OmniPOS DB] PostgreSQL connection failed (${msg}). Falling back to local SQLite so app stays accessible.`
+          logger.error(
+            'DB',
+            `PostgreSQL connection failed (${msg}). Falling back to local SQLite so app stays accessible.`
           );
           return { db: createDatabase(DB_PATH), startupError: msg };
         }
@@ -63,20 +70,30 @@ async function openInitialDatabase(): Promise<{ db: DbClient; startupError: stri
   return { db: createDatabase(DB_PATH), startupError: null };
 }
 
+let processHandlersRegistered = false;
+
 export async function startServer() {
+  const logger = initServerLogger(DB_PATH);
   const app = express();
   const httpServer = http.createServer(app);
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+
+  httpServer.on('error', (err) => {
+    logger.error('HTTPServer', 'HTTP server socket/listen error', { error: err });
+  });
 
   // Allow Electron client terminals and LAN browsers to call this local server
   app.use('/api', (req, res, next) => {
     const origin = req.headers.origin;
-    if (origin && isAllowedLanOrigin(origin)) {
+    const configuredHosts = getConfiguredOriginHosts(DB_PATH);
+    if (origin && isAllowedLanOrigin(origin, configuredHosts)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, Accept-Language, X-Terminal-Id, X-Terminal-Name, X-Backup-Filename'
+        'Content-Type, Authorization, Accept-Language, X-Terminal-Id, X-Terminal-Name, X-Backup-Filename, X-Idempotency-Key'
       );
       if (req.method === 'OPTIONS') {
         res.status(204).end();
@@ -95,11 +112,21 @@ export async function startServer() {
     dbPath: DB_PATH,
     backupDir: BACKUP_DIR,
     cache,
+    logger,
     port: PORT,
     dbStartupError: startupError,
   };
   const realtime = createRealtimeHub(httpServer, ctx);
   ctx.realtime = realtime;
+
+  const monitor = createResourceMonitor({
+    getDb: () => ctx.db,
+    dbPath: DB_PATH,
+    cache,
+    getRealtime: () => ctx.realtime,
+    logger,
+  });
+  ctx.monitor = monitor;
 
   app.use('/api', createApiRouter(ctx));
 
@@ -132,12 +159,14 @@ export async function startServer() {
             },
             'auto'
           );
+          logger.info('AutoBackup', 'Scheduled automatic backup created');
         }
       } catch (err) {
-        console.error('[AutoBackup]', err);
+        logger.error('AutoBackup', 'Scheduled automatic backup failed', { error: err });
       }
     })();
   }, 60 * 60 * 1000);
+  backupInterval.unref?.();
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
@@ -178,47 +207,84 @@ export async function startServer() {
   }
 
   const server = httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`OmniPOS server listening on http://0.0.0.0:${PORT}`);
+    logger.info('Server', `OmniPOS server listening on http://0.0.0.0:${PORT}`, {
+      dbEngine: ctx.db.dialect,
+      logFile: logger.getLogFilePath(),
+    });
   });
 
+  let closingPromise: Promise<void> | null = null;
   const closeResources = async () => {
-    clearInterval(backupInterval);
-    try {
-      await realtime.close();
-    } catch {
-      // ignore
-    }
-    await new Promise<void>((resolve) => {
+    if (closingPromise) return closingPromise;
+    closingPromise = (async () => {
+      clearInterval(backupInterval);
+      monitor.stop();
       try {
-        server.closeAllConnections?.();
+        await realtime.close();
       } catch {
         // ignore
       }
-      server.close(async () => {
+      await new Promise<void>((resolve) => {
         try {
-          await cache.close();
+          server.closeAllConnections?.();
         } catch {
           // ignore
         }
-        try {
-          await ctx.db.close();
-        } catch {
-          // ignore
-        }
-        resolve();
+        server.close(async () => {
+          try {
+            await cache.close();
+          } catch {
+            // ignore
+          }
+          try {
+            await ctx.db.close();
+          } catch {
+            // ignore
+          }
+          resolve();
+        });
       });
-    });
+    })();
+    return closingPromise;
   };
 
   (globalThis as Record<string, unknown>).__omniposStopServer = closeResources;
 
-  const shutdown = () => {
-    void closeResources().finally(() => {
-      process.exit(0);
+  if (!processHandlersRegistered) {
+    processHandlersRegistered = true;
+
+    const shutdown = (signal: string) => {
+      logger.info('Process', `Received ${signal}, shutting down cleanly`);
+      const forceTimer = setTimeout(() => process.exit(0), 5000);
+      forceTimer.unref?.();
+      void closeResources().finally(() => {
+        clearTimeout(forceTimer);
+        process.exit(0);
+      });
+    };
+
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+    process.on('unhandledRejection', (reason) => {
+      logger.error('Process', 'Unhandled promise rejection', { error: reason });
     });
-  };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+
+    let handlingUncaught = false;
+    process.on('uncaughtException', (err) => {
+      if (handlingUncaught) {
+        process.exit(1);
+      }
+      handlingUncaught = true;
+      logger.error('Process', 'Uncaught exception — initiating graceful shutdown', { error: err });
+      const forceTimer = setTimeout(() => process.exit(1), 5000);
+      forceTimer.unref?.();
+      void closeResources().finally(() => {
+        clearTimeout(forceTimer);
+        process.exit(1);
+      });
+    });
+  }
 }
 
 if (!process.env.NODE_TEST_CONTEXT && !process.env.OMNIPOS_NO_LISTEN) {

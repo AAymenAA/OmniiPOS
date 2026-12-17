@@ -12,14 +12,26 @@ import {
   writeStoredDbConfig,
 } from './dbConfig.ts';
 import { copyDatabaseContents, openPostgresDatabase, testPostgresConnection } from './dbPostgres.ts';
+import { getLogger, type Logger } from './logger.ts';
 import type { RealtimeHub } from './realtime.ts';
+import type { ResourceMonitor } from './resourceMonitor.ts';
+import {
+  authenticateCompanyAdmin,
+  changeCompanyAdminPassword,
+  claimCompanyAdmin,
+  getCompanyAdminStatus,
+  isCompanyAdminAccountValid,
+} from './companyAdminAuth.ts';
 import {
   createAuthToken,
+  createCompanyAdminToken,
   hasPermission,
   resolveSafeBackupPath,
   ROLE_PERMISSIONS,
   verifyAuthToken,
+  verifyCompanyAdminToken,
 } from './security.ts';
+import { readServerConfig, writeServerConfig } from './serverConfig.ts';
 import * as svc from './services/posService.ts';
 import { AppError, type TerminalContext } from './services/posService.ts';
 import {
@@ -37,6 +49,8 @@ export interface DbContext {
   localCommitSha?: string | null;
   liveAppDir?: string;
   realtime?: RealtimeHub;
+  logger?: Logger;
+  monitor?: ResourceMonitor;
   port?: number;
   dbStartupError?: string | null;
 }
@@ -45,6 +59,7 @@ declare global {
   namespace Express {
     interface Request {
       currentUser?: User;
+      companyAdminUser?: string;
       terminalContext?: TerminalContext;
     }
   }
@@ -169,21 +184,505 @@ export function createApiRouter(ctx: DbContext) {
     next();
   };
 
+  const requireCompanyAdmin: express.RequestHandler = (req, res, next) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      res.status(401).json({ error: 'Company Admin authentication required', code: 'COMPANY_ADMIN_UNAUTHORIZED' });
+      return;
+    }
+    const payload = verifyCompanyAdminToken(token);
+    if (!payload || !isCompanyAdminAccountValid(ctx.dbPath, payload.username)) {
+      res.status(401).json({ error: 'Invalid or expired Company Admin session', code: 'COMPANY_ADMIN_INVALID_TOKEN' });
+      return;
+    }
+    req.companyAdminUser = payload.username;
+    next();
+  };
+
+  const getDatabaseConfigPayload = () => {
+    const isPostgresEnvForced = Boolean(
+      (process.env.OMNIPOS_DB_ENGINE || '').trim().toLowerCase() === 'postgres' ||
+        (process.env.DATABASE_URL || '').trim() ||
+        (process.env.PGHOST || '').trim()
+    );
+    const stored = readStoredDbConfig(ctx.dbPath);
+    return {
+      activeEngine: ctx.db.dialect,
+      isPostgresEnvForced,
+      dbStartupError: ctx.dbStartupError || null,
+      config: sanitizeDbConfigForApi(stored),
+    };
+  };
+
+  const runDatabaseTest = async (bodyInput: unknown) => {
+    const body = (bodyInput || {}) as Partial<PostgresConnectionParams> & {
+      createDatabaseIfMissing?: boolean;
+    };
+    const stored = readStoredDbConfig(ctx.dbPath);
+    const host = String(body.host || stored.postgres.host || '127.0.0.1').trim();
+    const port = Number(body.port || stored.postgres.port || 5432);
+    const database = String(body.database || stored.postgres.database || 'omnipos').trim();
+    const user = String(body.user || stored.postgres.user || 'postgres').trim();
+    const password =
+      typeof body.password === 'string' && body.password.length > 0
+        ? body.password
+        : stored.postgres.password || '';
+    const ssl = Boolean(body.ssl);
+
+    if (!host) throw new AppError(400, 'PostgreSQL host is required');
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new AppError(400, 'Invalid PostgreSQL port');
+    }
+    if (!database) throw new AppError(400, 'PostgreSQL database name is required');
+    if (!user) throw new AppError(400, 'PostgreSQL username is required');
+
+    return testPostgresConnection(
+      { host, port, database, user, password, ssl },
+      body.createDatabaseIfMissing !== false
+    );
+  };
+
+  const runDatabaseConfigure = async (bodyInput: unknown, actorLabel: string, terminalId?: string) => {
+    const isPostgresEnvForced = Boolean(
+      (process.env.OMNIPOS_DB_ENGINE || '').trim().toLowerCase() === 'postgres' ||
+        (process.env.DATABASE_URL || '').trim() ||
+        (process.env.PGHOST || '').trim()
+    );
+    if (isPostgresEnvForced) {
+      throw new AppError(
+        400,
+        'Database engine is locked by environment variables (OMNIPOS_DB_ENGINE / DATABASE_URL / PGHOST)'
+      );
+    }
+
+    const body = (bodyInput || {}) as {
+      engine?: 'sqlite' | 'postgres';
+      migrateData?: boolean;
+      postgres?: Partial<PostgresConnectionParams> & { createDatabaseIfMissing?: boolean };
+    };
+
+    const targetEngine = body.engine === 'postgres' ? 'postgres' : 'sqlite';
+    const stored = readStoredDbConfig(ctx.dbPath);
+
+    if (targetEngine === 'postgres') {
+      const pgBody = body.postgres || {};
+      const pgParams: PostgresConnectionParams = {
+        host: String(pgBody.host || stored.postgres.host || DEFAULT_POSTGRES_PARAMS.host).trim(),
+        port: Number(pgBody.port || stored.postgres.port || DEFAULT_POSTGRES_PARAMS.port),
+        database: String(pgBody.database || stored.postgres.database || DEFAULT_POSTGRES_PARAMS.database).trim(),
+        user: String(pgBody.user || stored.postgres.user || DEFAULT_POSTGRES_PARAMS.user).trim(),
+        password:
+          typeof pgBody.password === 'string' && pgBody.password.length > 0
+            ? pgBody.password
+            : stored.postgres.password || '',
+        ssl: pgBody.ssl !== undefined ? Boolean(pgBody.ssl) : Boolean(stored.postgres.ssl),
+      };
+
+      if (!pgParams.host || !pgParams.database || !pgParams.user) {
+        throw new AppError(400, 'PostgreSQL host, database name, and user are required');
+      }
+
+      const newPgDb = await openPostgresDatabase(pgParams, pgBody.createDatabaseIfMissing !== false);
+      let migrationCounts: Record<string, number> | null = null;
+      try {
+        if (body.migrateData !== false && ctx.db.dialect === 'sqlite') {
+          migrationCounts = await copyDatabaseContents(ctx.db, newPgDb);
+        }
+        writeStoredDbConfig(ctx.dbPath, {
+          engine: 'postgres',
+          postgres: pgParams,
+        });
+        const oldDb = ctx.db;
+        ctx.db = newPgDb;
+        ctx.dbStartupError = null;
+        await oldDb.close().catch(() => {});
+      } catch (err) {
+        await newPgDb.close().catch(() => {});
+        throw err;
+      }
+
+      await cache.invalidateAll();
+      ctx.realtime?.broadcast('database:reconfigured', {
+        terminalId,
+        actorName: actorLabel,
+      });
+
+      return {
+        activeEngine: 'postgres' as const,
+        migrated: Boolean(migrationCounts),
+        migrationCounts,
+        config: sanitizeDbConfigForApi(readStoredDbConfig(ctx.dbPath)),
+      };
+    }
+
+    const nextConfig = {
+      engine: 'sqlite' as const,
+      postgres: stored.postgres,
+    };
+    if (ctx.db.dialect !== 'sqlite') {
+      const newSqliteDb = createDatabase(ctx.dbPath);
+      writeStoredDbConfig(ctx.dbPath, nextConfig);
+      const oldDb = ctx.db;
+      ctx.db = newSqliteDb;
+      ctx.dbStartupError = null;
+      await oldDb.close().catch(() => {});
+    } else {
+      writeStoredDbConfig(ctx.dbPath, nextConfig);
+    }
+
+    await cache.invalidateAll();
+    ctx.realtime?.broadcast('database:reconfigured', {
+      terminalId,
+      actorName: actorLabel,
+    });
+
+    return {
+      activeEngine: 'sqlite' as const,
+      migrated: false,
+      migrationCounts: null,
+      config: sanitizeDbConfigForApi(readStoredDbConfig(ctx.dbPath)),
+    };
+  };
+
   router.get('/health', (req, res) => {
+    const serverConfig = readServerConfig(ctx.dbPath);
+    const snapshot = ctx.monitor?.collectSnapshot();
     res.json({
       ok: true,
       app: 'OmniPOS',
       timestamp: new Date().toISOString(),
       dbEngine: ctx.db.dialect,
       dbStartupError: ctx.dbStartupError || null,
+      nodeRole: serverConfig.nodeRole,
+      publicServerIp: serverConfig.publicServerIp || null,
       cache: cache.getStats(),
       terminal: req.terminalContext ?? svc.DEFAULT_TERMINAL,
       onlineTerminals: Array.from(ctx.realtime?.getOnlineTerminalIds() ?? []),
       wsClients: ctx.realtime?.getClientCount() ?? 0,
+      ...(snapshot
+        ? {
+            resources: {
+              uptimeSeconds: snapshot.uptimeSeconds,
+              memory: snapshot.memory,
+              eventLoopLagMs: snapshot.eventLoopLagMs,
+              database: snapshot.database,
+              warnings: snapshot.warnings,
+            },
+          }
+        : {}),
     });
   });
 
-  // Network & Terminals
+  // ============================================================================
+  // COMPANY ADMIN CONSOLE API (Separated from Store POS Accounts)
+  // ============================================================================
+  router.get('/company-admin/status', (_req, res) => {
+    res.json(getCompanyAdminStatus(ctx.dbPath));
+  });
+
+  router.post(
+    '/company-admin/claim',
+    asyncHandler(async (req, res) => {
+      const { username, password } = (req.body || {}) as { username?: unknown; password?: unknown };
+      if (typeof username !== 'string' || typeof password !== 'string') {
+        throw new AppError(400, 'Username and password are required');
+      }
+      try {
+        const claimed = claimCompanyAdmin(ctx.dbPath, username, password);
+        const token = createCompanyAdminToken(claimed.username);
+        res.status(201).json({
+          token,
+          admin: {
+            username: claimed.username,
+            role: 'company_admin',
+            envManaged: false,
+          },
+        });
+      } catch (err) {
+        const code = err instanceof Error ? err.message : '';
+        if (code === 'ALREADY_CLAIMED' || code === 'COMPANY_ADMIN_ENV_MANAGED') {
+          throw new AppError(409, 'Company Admin credentials are already configured', code);
+        }
+        if (code === 'INVALID_USERNAME') {
+          throw new AppError(400, 'Company Admin username must be at least 3 characters', code);
+        }
+        if (code === 'WEAK_PASSWORD') {
+          throw new AppError(400, 'Company Admin password must be at least 8 characters', code);
+        }
+        throw err;
+      }
+    })
+  );
+
+  router.post(
+    '/company-admin/login',
+    asyncHandler(async (req, res) => {
+      const status = getCompanyAdminStatus(ctx.dbPath);
+      if (status.needsClaim) {
+        throw new AppError(409, 'Company Admin account must be initialized first', 'COMPANY_ADMIN_NEEDS_CLAIM');
+      }
+      const { username, password } = (req.body || {}) as { username?: unknown; password?: unknown };
+      if (typeof username !== 'string' || typeof password !== 'string') {
+        throw new AppError(400, 'Username and password are required');
+      }
+      const authed = authenticateCompanyAdmin(ctx.dbPath, username, password);
+      if (!authed) {
+        throw new AppError(401, 'Invalid Company Admin credentials', 'INVALID_CREDENTIALS');
+      }
+      const token = createCompanyAdminToken(authed.username);
+      res.json({
+        token,
+        admin: {
+          username: authed.username,
+          role: 'company_admin',
+          envManaged: authed.envManaged,
+        },
+      });
+    })
+  );
+
+  router.get('/company-admin/me', requireCompanyAdmin, (req, res) => {
+    const status = getCompanyAdminStatus(ctx.dbPath);
+    res.json({
+      admin: {
+        username: req.companyAdminUser!,
+        role: 'company_admin',
+        envManaged: status.envManaged,
+      },
+    });
+  });
+
+  router.post(
+    '/company-admin/change-password',
+    requireCompanyAdmin,
+    asyncHandler(async (req, res) => {
+      const { currentPassword, newPassword } = (req.body || {}) as {
+        currentPassword?: unknown;
+        newPassword?: unknown;
+      };
+      if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+        throw new AppError(400, 'Current password and new password are required');
+      }
+      try {
+        const result = changeCompanyAdminPassword(ctx.dbPath, currentPassword, newPassword);
+        res.json({ updated: true, username: result.username });
+      } catch (err) {
+        const code = err instanceof Error ? err.message : '';
+        if (code === 'COMPANY_ADMIN_ENV_MANAGED') {
+          throw new AppError(400, 'Password is managed by environment variables (.env)', code);
+        }
+        if (code === 'INVALID_CURRENT_PASSWORD') {
+          throw new AppError(401, 'Current password is incorrect', code);
+        }
+        if (code === 'WEAK_PASSWORD') {
+          throw new AppError(400, 'New password must be at least 8 characters', code);
+        }
+        throw err;
+      }
+    })
+  );
+
+  router.get(
+    '/company-admin/overview',
+    requireCompanyAdmin,
+    asyncHandler(async (_req, res) => {
+      const serverConfig = readServerConfig(ctx.dbPath);
+      const effectivePort = serverConfig.port || ctx.port || Number(process.env.PORT) || 3000;
+      const lan = svc.getLanNetworkAddresses(effectivePort);
+      const onlineIds = ctx.realtime?.getOnlineTerminalIds();
+      const terminals = await svc.listTerminals(ctx.db, onlineIds);
+      const onlineClients = ctx.realtime?.getOnlineClientsDetails() ?? [];
+      const storeAdmins = await svc.listStoreAdminUsers(ctx.db);
+      res.json({
+        serverConfig,
+        networkInfo: {
+          port: ctx.port || Number(process.env.PORT) || 3000,
+          configuredPort: effectivePort,
+          hostname: lan.hostname,
+          urls: lan.urls,
+          onlineTerminals: Array.from(onlineIds ?? []),
+        },
+        database: getDatabaseConfigPayload(),
+        terminals,
+        onlineClients,
+        wsClients: ctx.realtime?.getClientCount() ?? 0,
+        storeAdmins,
+      });
+    })
+  );
+
+  router.put(
+    '/company-admin/server-config',
+    requireCompanyAdmin,
+    asyncHandler(async (req, res) => {
+      try {
+        const updated = writeServerConfig(ctx.dbPath, (req.body || {}) as Record<string, unknown>);
+        ctx.realtime?.broadcast('terminals:updated', {
+          actorName: `company_admin:${req.companyAdminUser}`,
+        });
+        res.json(updated);
+      } catch (err) {
+        if (err instanceof AppError) throw err;
+        throw new AppError(400, err instanceof Error ? err.message : 'Invalid server configuration');
+      }
+    })
+  );
+
+  router.get(
+    '/company-admin/terminals',
+    requireCompanyAdmin,
+    asyncHandler(async (_req, res) => {
+      const online = ctx.realtime?.getOnlineTerminalIds();
+      res.json(await svc.listTerminals(ctx.db, online));
+    })
+  );
+
+  router.post(
+    '/company-admin/terminals',
+    requireCompanyAdmin,
+    asyncHandler(async (req, res) => {
+      const created = await svc.createManagedTerminal(
+        ctx.db,
+        { id: null, username: `company_admin:${req.companyAdminUser}` },
+        req.body || {}
+      );
+      await cache.onCashSessionChanged();
+      ctx.realtime?.broadcast('terminals:updated', {
+        terminalId: created.terminal_code,
+        actorName: `company_admin:${req.companyAdminUser}`,
+        entityId: created.id,
+      });
+      res.status(201).json(created);
+    })
+  );
+
+  router.put(
+    '/company-admin/terminals/:id',
+    requireCompanyAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid terminal ID');
+      const updated = await svc.updateTerminal(
+        ctx.db,
+        { id: null, username: `company_admin:${req.companyAdminUser}` },
+        id,
+        req.body || {}
+      );
+      if (updated.is_active === 0) {
+        ctx.realtime?.disconnectTerminal(updated.terminal_code);
+      }
+      await cache.onCashSessionChanged();
+      ctx.realtime?.broadcast('terminals:updated', {
+        terminalId: updated.terminal_code,
+        actorName: `company_admin:${req.companyAdminUser}`,
+        entityId: updated.id,
+      });
+      res.json(updated);
+    })
+  );
+
+  router.post(
+    '/company-admin/terminals/:id/disconnect',
+    requireCompanyAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid terminal ID');
+      const list = await svc.listTerminals(ctx.db, ctx.realtime?.getOnlineTerminalIds());
+      const target = list.find((t) => t.id === id);
+      if (!target) throw new AppError(404, 'Terminal not found');
+      const disconnectedCount = ctx.realtime?.disconnectTerminal(target.terminal_code) ?? 0;
+      res.json({ disconnected: disconnectedCount, terminal_code: target.terminal_code });
+    })
+  );
+
+  router.delete(
+    '/company-admin/terminals/:id',
+    requireCompanyAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid terminal ID');
+      const result = await svc.deleteManagedTerminal(
+        ctx.db,
+        { id: null, username: `company_admin:${req.companyAdminUser}` },
+        id
+      );
+      ctx.realtime?.disconnectTerminal(result.terminal_code);
+      await cache.onCashSessionChanged();
+      ctx.realtime?.broadcast('terminals:updated', {
+        terminalId: result.terminal_code,
+        actorName: `company_admin:${req.companyAdminUser}`,
+        entityId: id,
+      });
+      res.json(result);
+    })
+  );
+
+  router.get(
+    '/company-admin/database/config',
+    requireCompanyAdmin,
+    asyncHandler(async (_req, res) => {
+      res.json(getDatabaseConfigPayload());
+    })
+  );
+
+  router.post(
+    '/company-admin/database/test',
+    requireCompanyAdmin,
+    asyncHandler(async (req, res) => {
+      res.json(await runDatabaseTest(req.body));
+    })
+  );
+
+  router.post(
+    '/company-admin/database/configure',
+    requireCompanyAdmin,
+    asyncHandler(async (req, res) => {
+      res.json(
+        await runDatabaseConfigure(
+          req.body,
+          `company_admin:${req.companyAdminUser}`,
+          req.terminalContext?.terminalId
+        )
+      );
+    })
+  );
+
+  router.get(
+    '/company-admin/store-admins',
+    requireCompanyAdmin,
+    asyncHandler(async (_req, res) => {
+      res.json(await svc.listStoreAdminUsers(ctx.db));
+    })
+  );
+
+  router.post(
+    '/company-admin/store-admins/:id/reset-password',
+    requireCompanyAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (!Number.isInteger(id) || id <= 0) {
+        throw new AppError(400, 'Invalid store admin user ID');
+      }
+      const { newPassword, reactivate } = (req.body || {}) as {
+        newPassword?: unknown;
+        reactivate?: unknown;
+      };
+      if (typeof newPassword !== 'string') {
+        throw new AppError(400, 'New password is required');
+      }
+      const updated = await svc.resetStoreAdminPasswordByCompanyAdmin(
+        ctx.db,
+        { id: null, username: `company_admin:${req.companyAdminUser}` },
+        id,
+        newPassword,
+        Boolean(reactivate)
+      );
+      res.json({ user: updated });
+    })
+  );
+
+  // Network & Terminals (Store POS)
   router.get(
     '/network/info',
     requireAuth,
@@ -231,18 +730,7 @@ export function createApiRouter(ctx: DbContext) {
     '/database/config',
     requireSetupOrAdmin,
     asyncHandler(async (_req, res) => {
-      const isPostgresEnvForced = Boolean(
-        (process.env.OMNIPOS_DB_ENGINE || '').trim().toLowerCase() === 'postgres' ||
-          (process.env.DATABASE_URL || '').trim() ||
-          (process.env.PGHOST || '').trim()
-      );
-      const stored = readStoredDbConfig(ctx.dbPath);
-      res.json({
-        activeEngine: ctx.db.dialect,
-        isPostgresEnvForced,
-        dbStartupError: ctx.dbStartupError || null,
-        config: sanitizeDbConfigForApi(stored),
-      });
+      res.json(getDatabaseConfigPayload());
     })
   );
 
@@ -250,32 +738,7 @@ export function createApiRouter(ctx: DbContext) {
     '/database/test',
     requireSetupOrAdmin,
     asyncHandler(async (req, res) => {
-      const body = (req.body || {}) as Partial<PostgresConnectionParams> & {
-        createDatabaseIfMissing?: boolean;
-      };
-      const stored = readStoredDbConfig(ctx.dbPath);
-      const host = String(body.host || stored.postgres.host || '127.0.0.1').trim();
-      const port = Number(body.port || stored.postgres.port || 5432);
-      const database = String(body.database || stored.postgres.database || 'omnipos').trim();
-      const user = String(body.user || stored.postgres.user || 'postgres').trim();
-      const password =
-        typeof body.password === 'string' && body.password.length > 0
-          ? body.password
-          : stored.postgres.password || '';
-      const ssl = Boolean(body.ssl);
-
-      if (!host) throw new AppError(400, 'PostgreSQL host is required');
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        throw new AppError(400, 'Invalid PostgreSQL port');
-      }
-      if (!database) throw new AppError(400, 'PostgreSQL database name is required');
-      if (!user) throw new AppError(400, 'PostgreSQL username is required');
-
-      const result = await testPostgresConnection(
-        { host, port, database, user, password, ssl },
-        body.createDatabaseIfMissing !== false
-      );
-      res.json(result);
+      res.json(await runDatabaseTest(req.body));
     })
   );
 
@@ -283,107 +746,13 @@ export function createApiRouter(ctx: DbContext) {
     '/database/configure',
     requireSetupOrAdmin,
     asyncHandler(async (req, res) => {
-      const isPostgresEnvForced = Boolean(
-        (process.env.OMNIPOS_DB_ENGINE || '').trim().toLowerCase() === 'postgres' ||
-          (process.env.DATABASE_URL || '').trim() ||
-          (process.env.PGHOST || '').trim()
+      res.json(
+        await runDatabaseConfigure(
+          req.body,
+          req.currentUser?.full_name || 'Setup',
+          req.terminalContext?.terminalId
+        )
       );
-      if (isPostgresEnvForced) {
-        throw new AppError(
-          400,
-          'Database engine is locked by environment variables (OMNIPOS_DB_ENGINE / DATABASE_URL / PGHOST)'
-        );
-      }
-
-      const body = (req.body || {}) as {
-        engine?: 'sqlite' | 'postgres';
-        migrateData?: boolean;
-        postgres?: Partial<PostgresConnectionParams> & { createDatabaseIfMissing?: boolean };
-      };
-
-      const targetEngine = body.engine === 'postgres' ? 'postgres' : 'sqlite';
-      const stored = readStoredDbConfig(ctx.dbPath);
-
-      if (targetEngine === 'postgres') {
-        const pgBody = body.postgres || {};
-        const pgParams: PostgresConnectionParams = {
-          host: String(pgBody.host || stored.postgres.host || DEFAULT_POSTGRES_PARAMS.host).trim(),
-          port: Number(pgBody.port || stored.postgres.port || DEFAULT_POSTGRES_PARAMS.port),
-          database: String(pgBody.database || stored.postgres.database || DEFAULT_POSTGRES_PARAMS.database).trim(),
-          user: String(pgBody.user || stored.postgres.user || DEFAULT_POSTGRES_PARAMS.user).trim(),
-          password:
-            typeof pgBody.password === 'string' && pgBody.password.length > 0
-              ? pgBody.password
-              : stored.postgres.password || '',
-          ssl: pgBody.ssl !== undefined ? Boolean(pgBody.ssl) : Boolean(stored.postgres.ssl),
-        };
-
-        if (!pgParams.host || !pgParams.database || !pgParams.user) {
-          throw new AppError(400, 'PostgreSQL host, database name, and user are required');
-        }
-
-        const newPgDb = await openPostgresDatabase(pgParams, pgBody.createDatabaseIfMissing !== false);
-        let migrationCounts: Record<string, number> | null = null;
-        try {
-          if (body.migrateData !== false && ctx.db.dialect === 'sqlite') {
-            migrationCounts = await copyDatabaseContents(ctx.db, newPgDb);
-          }
-          writeStoredDbConfig(ctx.dbPath, {
-            engine: 'postgres',
-            postgres: pgParams,
-          });
-          const oldDb = ctx.db;
-          ctx.db = newPgDb;
-          ctx.dbStartupError = null;
-          await oldDb.close().catch(() => {});
-        } catch (err) {
-          await newPgDb.close().catch(() => {});
-          throw err;
-        }
-
-        await cache.invalidateAll();
-        ctx.realtime?.broadcast('database:reconfigured', {
-          terminalId: req.terminalContext?.terminalId,
-          actorName: req.currentUser?.full_name || 'Setup',
-        });
-
-        res.json({
-          activeEngine: 'postgres',
-          migrated: Boolean(migrationCounts),
-          migrationCounts,
-          config: sanitizeDbConfigForApi(readStoredDbConfig(ctx.dbPath)),
-        });
-        return;
-      }
-
-      // Switch back to local SQLite
-      const nextConfig = {
-        engine: 'sqlite' as const,
-        postgres: stored.postgres,
-      };
-      if (ctx.db.dialect !== 'sqlite') {
-        const newSqliteDb = createDatabase(ctx.dbPath);
-        writeStoredDbConfig(ctx.dbPath, nextConfig);
-        const oldDb = ctx.db;
-        ctx.db = newSqliteDb;
-        ctx.dbStartupError = null;
-        await oldDb.close().catch(() => {});
-      } else {
-        writeStoredDbConfig(ctx.dbPath, nextConfig);
-      }
-
-      await cache.invalidateAll();
-      ctx.realtime?.broadcast('database:reconfigured', {
-        terminalId: req.terminalContext?.terminalId,
-        actorName: req.currentUser?.full_name || 'Setup',
-      });
-
-      res.json({
-        activeEngine: 'sqlite',
-        migrated: false,
-        migrationCounts: null,
-        config: sanitizeDbConfigForApi(readStoredDbConfig(ctx.dbPath)),
-      });
     })
   );
 
@@ -403,9 +772,11 @@ export function createApiRouter(ctx: DbContext) {
       await svc.upsertTerminalActivity(ctx.db, termCtx, admin, termCtx.ipAddress);
       await cache.invalidateAll();
       const token = createAuthToken(admin);
+      const { refreshToken } = await svc.issueRefreshToken(ctx.db, admin.id, termCtx.terminalId);
       res.status(201).json({
         user: admin,
         token,
+        refreshToken,
         permissions: ROLE_PERMISSIONS[admin.role],
         settings: await cache.getSettings(() => svc.getSettings(ctx.db)),
       });
@@ -426,6 +797,7 @@ export function createApiRouter(ctx: DbContext) {
         throw new AppError(403, 'This POS terminal is deactivated', 'TERMINAL_DISABLED');
       }
       const token = createAuthToken(user);
+      const { refreshToken } = await svc.issueRefreshToken(ctx.db, user.id, termCtx.terminalId);
       ctx.realtime?.broadcast('terminals:updated', {
         terminalId: termCtx.terminalId,
         actorName: user.full_name,
@@ -433,9 +805,40 @@ export function createApiRouter(ctx: DbContext) {
       res.json({
         user,
         token,
+        refreshToken,
         permissions: ROLE_PERMISSIONS[user.role],
         settings: await cache.getSettings(() => svc.getSettings(ctx.db)),
       });
+    })
+  );
+
+  router.post(
+    '/auth/refresh',
+    asyncHandler(async (req, res) => {
+      const { refreshToken } = (req.body || {}) as { refreshToken?: unknown };
+      if (typeof refreshToken !== 'string' || !refreshToken.trim()) {
+        throw new AppError(401, 'Refresh token is required', 'REFRESH_TOKEN_INVALID');
+      }
+      const rotated = await svc.rotateRefreshToken(ctx.db, refreshToken, req.terminalContext);
+      const token = createAuthToken(rotated.user);
+      res.json({
+        user: rotated.user,
+        token,
+        refreshToken: rotated.refreshToken,
+        permissions: ROLE_PERMISSIONS[rotated.user.role],
+        settings: await cache.getSettings(() => svc.getSettings(ctx.db)),
+      });
+    })
+  );
+
+  router.post(
+    '/auth/logout',
+    asyncHandler(async (req, res) => {
+      const { refreshToken } = (req.body || {}) as { refreshToken?: unknown };
+      if (typeof refreshToken === 'string' && refreshToken.trim()) {
+        await svc.revokeRefreshToken(ctx.db, refreshToken);
+      }
+      res.json({ ok: true });
     })
   );
 
@@ -842,14 +1245,32 @@ export function createApiRouter(ctx: DbContext) {
     requirePermission('pos.sell'),
     asyncHandler(async (req, res) => {
       const lang = req.headers['accept-language'] === 'ar' ? 'ar' : 'fr';
-      const sale = await svc.createSale(ctx.db, req.currentUser!, req.body || {}, lang, req.terminalContext);
-      await cache.onSaleCreated();
-      ctx.realtime?.broadcast('sale:created', {
-        terminalId: req.terminalContext?.terminalId,
-        actorName: req.currentUser!.full_name,
-        entityId: (sale as { id?: number }).id,
-      });
-      res.status(201).json(sale);
+      const headerKey = decodeHeaderValue(req.headers['x-idempotency-key']);
+      const bodyObj = (req.body || {}) as Record<string, unknown>;
+      const idempotencyKey =
+        headerKey ||
+        (typeof bodyObj.idempotency_key === 'string' ? bodyObj.idempotency_key.trim() : '');
+      const sale = await svc.createSale(
+        ctx.db,
+        req.currentUser!,
+        {
+          items: bodyObj.items as svc.SaleLineInput[],
+          amount_received_cents: bodyObj.amount_received_cents as number,
+          idempotency_key: idempotencyKey || undefined,
+        },
+        lang,
+        req.terminalContext
+      );
+      const isDeduplicated = Boolean((sale as { deduplicated?: boolean }).deduplicated);
+      if (!isDeduplicated) {
+        await cache.onSaleCreated();
+        ctx.realtime?.broadcast('sale:created', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+          entityId: (sale as { id?: number }).id,
+        });
+      }
+      res.status(isDeduplicated ? 200 : 201).json(sale);
     })
   );
 
@@ -1147,6 +1568,7 @@ export function createApiRouter(ctx: DbContext) {
       const { filename } = req.body || {};
       if (typeof filename !== 'string') throw new AppError(400, 'Backup filename is required');
       const result = await svc.restoreDatabaseFromBackup(ctx, ctx.backupDir, filename, req.currentUser!);
+      svc.invalidateTerminalActivityCache(ctx.db);
       await cache.invalidateAll();
       ctx.realtime?.broadcast('database:restored', {
         terminalId: req.terminalContext?.terminalId,
@@ -1181,6 +1603,7 @@ export function createApiRouter(ctx: DbContext) {
         originalFilename,
         req.currentUser!
       );
+      svc.invalidateTerminalActivityCache(ctx.db);
       await cache.invalidateAll();
       ctx.realtime?.broadcast('database:restored', {
         terminalId: req.terminalContext?.terminalId,
@@ -1308,13 +1731,19 @@ export function createApiRouter(ctx: DbContext) {
   );
 
   // Centralized error handler
-  router.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  router.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
     if (err instanceof AppError) {
       res.status(err.status).json({ error: err.message, code: err.code });
       return;
     }
+    const logger = ctx.logger ?? getLogger();
+    logger.error('API', 'Unhandled API request error', {
+      method: req.method,
+      path: req.path,
+      terminalId: req.terminalContext?.terminalId,
+      error: err,
+    });
     const message = err instanceof Error ? err.message : 'Internal server error';
-    console.error('[OmniPOS API Error]', err);
     res.status(500).json({ error: message, code: 'INTERNAL_ERROR' });
   });
 

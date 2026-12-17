@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import pg from 'pg';
+import { getLogger } from './logger.ts';
 
 const { Pool, types } = pg;
 
@@ -102,20 +103,29 @@ export function createSqliteClient(sqliteDb: DatabaseSync): DbClient {
   let txChain: Promise<void> = Promise.resolve();
   let insideTransaction = false;
 
+  const ensureOpen = () => {
+    if (closed) {
+      throw new Error('Database connection is closed');
+    }
+  };
+
   const makeApi = (allowNestedTx: boolean): DbClient => ({
     dialect: 'sqlite',
 
     async get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined> {
+      ensureOpen();
       const row = sqliteDb.prepare(sql).get(...normalizeSqliteParams(params));
       return row as T | undefined;
     },
 
     async all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]> {
+      ensureOpen();
       const rows = sqliteDb.prepare(sql).all(...normalizeSqliteParams(params));
       return rows as T[];
     },
 
     async run(sql: string, ...params: unknown[]): Promise<DbRunResult> {
+      ensureOpen();
       const res = sqliteDb.prepare(sql).run(...normalizeSqliteParams(params));
       return {
         changes: Number(res.changes || 0),
@@ -124,15 +134,18 @@ export function createSqliteClient(sqliteDb: DatabaseSync): DbClient {
     },
 
     async insertReturningId(sql: string, ...params: unknown[]): Promise<number> {
+      ensureOpen();
       const res = sqliteDb.prepare(sql).run(...normalizeSqliteParams(params));
       return Number(res.lastInsertRowid || 0);
     },
 
     async exec(sql: string): Promise<void> {
+      ensureOpen();
       sqliteDb.exec(sql);
     },
 
     async transaction<T>(fn: (tx: DbClient) => Promise<T>): Promise<T> {
+      ensureOpen();
       if (allowNestedTx && insideTransaction) {
         return fn(makeApi(true));
       }
@@ -144,6 +157,7 @@ export function createSqliteClient(sqliteDb: DatabaseSync): DbClient {
       });
 
       await previous;
+      ensureOpen();
       insideTransaction = true;
       sqliteDb.exec('BEGIN IMMEDIATE;');
       try {
@@ -324,8 +338,18 @@ function makePgClientOnQueryable(
   };
 }
 
+export function attachPoolErrorHandler(pool: pg.Pool): pg.Pool {
+  if (typeof pool.listenerCount === 'function' && pool.listenerCount('error') === 0) {
+    pool.on('error', (err) => {
+      getLogger().error('PostgreSQLPool', 'Idle PostgreSQL client error', { error: err });
+    });
+  }
+  return pool;
+}
+
 export function createPostgresClient(pool: pg.Pool): DbClient {
   registerPgTypeParsers();
+  attachPoolErrorHandler(pool);
   return makePgClientOnQueryable(pool, pool, false);
 }
 
@@ -341,24 +365,29 @@ export interface PostgresConnectionParams {
 
 export function createPgPoolFromParams(params: PostgresConnectionParams, max = 16): pg.Pool {
   registerPgTypeParsers();
-  if (params.connectionString && params.connectionString.trim()) {
-    return new Pool({
-      connectionString: params.connectionString.trim(),
-      max,
-      idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 8_000,
-      ssl: params.ssl ? { rejectUnauthorized: false } : undefined,
-    });
-  }
-  return new Pool({
-    host: params.host || '127.0.0.1',
-    port: Number(params.port) || 5432,
-    database: params.database || 'omnipos',
-    user: params.user || 'postgres',
-    password: params.password ?? '',
+  const baseConfig: pg.PoolConfig = {
     max,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 8_000,
+    query_timeout: 45_000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
     ssl: params.ssl ? { rejectUnauthorized: false } : undefined,
-  });
+  };
+  const pool =
+    params.connectionString && params.connectionString.trim()
+      ? new Pool({
+          ...baseConfig,
+          connectionString: params.connectionString.trim(),
+        })
+      : new Pool({
+          ...baseConfig,
+          host: params.host || '127.0.0.1',
+          port: Number(params.port) || 5432,
+          database: params.database || 'omnipos',
+          user: params.user || 'postgres',
+          password: params.password ?? '',
+        });
+
+  return attachPoolErrorHandler(pool);
 }

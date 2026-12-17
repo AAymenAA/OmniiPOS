@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Lock, Monitor, ShieldAlert, Unlock, X } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
 import { useApp } from '../context/AppContext';
@@ -45,14 +45,27 @@ export const CashRegisterPage: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'closed'>('all');
   const [terminalFilter, setTerminalFilter] = useState<string>('ALL');
 
+  const mountedRef = useRef(true);
+  const cashReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadData = useCallback(async () => {
+    const reqId = ++cashReqSeqRef.current;
     await refreshActiveSession();
+    if (!mountedRef.current || reqId !== cashReqSeqRef.current) return;
     if (canViewHistory) {
       try {
         const [allOpen, list] = await Promise.all([
           apiRequest<CashSession[]>('/cash-sessions/active-all'),
           apiRequest<CashSession[]>('/cash-sessions'),
         ]);
+        if (!mountedRef.current || reqId !== cashReqSeqRef.current) return;
         setActiveAll(allOpen);
         setHistory(list);
       } catch {
@@ -72,7 +85,8 @@ export const CashRegisterPage: React.FC = () => {
     ['cash:changed', 'sale:created', 'return:created', 'database:restored'],
     () => {
       void loadData();
-    }
+    },
+    { debounceMs: 350 }
   );
 
   useEffect(() => {

@@ -19,10 +19,54 @@ import { TourProvider } from './tours/TourProvider';
 import { GuidedTourOverlay } from './components/GuidedTourOverlay';
 import { LoginUpdateModal } from './components/LoginUpdateModal';
 import { AboutPage } from './pages/AboutPage';
+import { CompanyAdminPortal } from './pages/CompanyAdminPortal';
+
+function isCompanyAdminUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.location.hash === '#/company-admin' ||
+    window.location.pathname.replace(/\/+$/, '') === '/company-admin'
+  );
+}
 
 const OmniPOSRouter: React.FC = () => {
   const { user, authLoading, hasPerm, t } = useApp();
   const [page, setPage] = useState<NavPage>('dashboard');
+  const [companyAdminMode, setCompanyAdminMode] = useState<boolean>(() => isCompanyAdminUrl());
+
+  useEffect(() => {
+    const syncRoute = () => {
+      setCompanyAdminMode(isCompanyAdminUrl());
+    };
+    window.addEventListener('hashchange', syncRoute);
+    window.addEventListener('popstate', syncRoute);
+    return () => {
+      window.removeEventListener('hashchange', syncRoute);
+      window.removeEventListener('popstate', syncRoute);
+    };
+  }, []);
+
+  const openCompanyAdmin = React.useCallback(() => {
+    try {
+      window.history.pushState(null, '', '#/company-admin');
+    } catch {
+      window.location.hash = '#/company-admin';
+    }
+    setCompanyAdminMode(true);
+  }, []);
+
+  const exitCompanyAdmin = React.useCallback(() => {
+    try {
+      const cleanPath =
+        window.location.pathname.replace(/\/+$/, '') === '/company-admin'
+          ? '/'
+          : window.location.pathname;
+      window.history.pushState(null, '', cleanPath || '/');
+    } catch {
+      window.location.hash = '';
+    }
+    setCompanyAdminMode(false);
+  }, []);
 
   const resolveLandingPage = React.useCallback((): NavPage => {
     if (hasPerm('dashboard.view')) return 'dashboard';
@@ -33,11 +77,21 @@ const OmniPOSRouter: React.FC = () => {
     return 'about';
   }, [hasPerm]);
 
+  const lastUserIdRef = React.useRef<number | null>(null);
   useEffect(() => {
-    if (user) {
+    if (!user) {
+      lastUserIdRef.current = null;
+      return;
+    }
+    if (lastUserIdRef.current !== user.id) {
+      lastUserIdRef.current = user.id;
       setPage(resolveLandingPage());
     }
   }, [user, resolveLandingPage]);
+
+  if (companyAdminMode) {
+    return <CompanyAdminPortal onExit={exitCompanyAdmin} />;
+  }
 
   if (authLoading) {
     return (
@@ -48,7 +102,7 @@ const OmniPOSRouter: React.FC = () => {
   }
 
   if (!user) {
-    return <AuthScreen />;
+    return <AuthScreen onOpenCompanyAdmin={openCompanyAdmin} />;
   }
 
   const renderPage = () => {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Eye, Search } from 'lucide-react';
 import { ThermalReceiptModal } from '../components/ThermalReceiptModal';
 import { useApp } from '../context/AppContext';
@@ -13,23 +13,39 @@ export const InvoicesPage: React.FC = () => {
   const [sales, setSales] = useState<SaleInvoice[]>([]);
   const [query, setQuery] = useState('');
   const [selectedSale, setSelectedSale] = useState<SaleInvoice | null>(null);
+  const mountedRef = useRef(true);
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadSales = useCallback(async () => {
+    const reqId = ++reqSeqRef.current;
     try {
       const list = await apiRequest<SaleInvoice[]>('/sales');
+      if (!mountedRef.current || reqId !== reqSeqRef.current) return;
       setSales(list);
     } catch (err) {
+      if (!mountedRef.current || reqId !== reqSeqRef.current) return;
       notify('error', err instanceof Error ? err.message : 'Failed to load invoices');
     }
   }, [notify]);
 
   useEffect(() => {
-    loadSales();
+    void loadSales();
   }, [loadSales]);
 
-  useRealtimeEvent(['sale:created', 'database:restored'], () => {
-    void loadSales();
-  });
+  useRealtimeEvent(
+    ['sale:created', 'database:restored'],
+    () => {
+      void loadSales();
+    },
+    { debounceMs: 350 }
+  );
 
   const openReceipt = async (id: number) => {
     try {
