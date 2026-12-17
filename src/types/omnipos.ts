@@ -539,6 +539,8 @@ export interface LicenseStatusResponse {
   isLicensed: boolean;
   isBlocked: boolean;
   blockReason: LicenseBlockReason;
+  trialMinutesTotal: number;
+  trialMinutesRemaining: number;
   trialDaysTotal: number;
   trialDaysRemaining: number;
   trialHoursRemaining: number;

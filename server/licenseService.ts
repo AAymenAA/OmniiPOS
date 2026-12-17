@@ -25,8 +25,9 @@ import type {
   LicenseStatusResponse,
 } from '../src/types/omnipos.ts';
 
-export const TRIAL_DURATION_DAYS = 10;
-export const TRIAL_DURATION_MS = TRIAL_DURATION_DAYS * 24 * 60 * 60 * 1000;
+export const TRIAL_DURATION_MINUTES = 5;
+export const TRIAL_DURATION_MS = TRIAL_DURATION_MINUTES * 60 * 1000;
+export const TRIAL_DURATION_DAYS = TRIAL_DURATION_MINUTES / (24 * 60);
 export const DEFAULT_MAX_DEVICES = 4;
 export const CLOCK_ROLLBACK_TOLERANCE_MS = 5 * 60 * 1000; // 5 minutes NTP drift tolerance
 const LICENSE_KEY_PREFIX = 'OMNI1';
@@ -846,6 +847,8 @@ export async function getLicenseStatus(
       isLicensed: true,
       isBlocked: !currentTerminalAllowed,
       blockReason: !currentTerminalAllowed ? 'DEVICE_LIMIT_REACHED' : null,
+      trialMinutesTotal: TRIAL_DURATION_MINUTES,
+      trialMinutesRemaining: 0,
       trialDaysTotal: TRIAL_DURATION_DAYS,
       trialDaysRemaining: 0,
       trialHoursRemaining: 0,
@@ -895,6 +898,7 @@ export async function getLicenseStatus(
   }
 
   const mode = tampered ? 'tampered' : trialExpired ? 'expired' : 'trial';
+  const trialMinutesRemaining = tampered || trialExpired ? 0 : Math.ceil(remainingMs / (60 * 1000));
   const trialHoursRemaining = tampered || trialExpired ? 0 : Math.ceil(remainingMs / (60 * 60 * 1000));
   const trialDaysRemaining = tampered || trialExpired ? 0 : Math.ceil(remainingMs / (24 * 60 * 60 * 1000));
 
@@ -904,6 +908,8 @@ export async function getLicenseStatus(
     isLicensed: false,
     isBlocked: Boolean(blockReason),
     blockReason,
+    trialMinutesTotal: TRIAL_DURATION_MINUTES,
+    trialMinutesRemaining,
     trialDaysTotal: TRIAL_DURATION_DAYS,
     trialDaysRemaining,
     trialHoursRemaining,

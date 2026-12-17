@@ -322,7 +322,7 @@ test('OmniPOS CSV product import handles BOM, multiline quotes, duplicates, RBAC
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const admin = await svc.bootstrapAdmin(db, {
@@ -510,7 +510,7 @@ test('OmniPOS POS cart keeps quantity in units and applies tiered pack pricing a
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const admin = await svc.bootstrapAdmin(db, {
@@ -622,7 +622,7 @@ test('OmniPOS Redis Cache accelerates queries and automatically updates/invalida
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   async function api<T>(endpoint: string, init?: RequestInit & { token?: string }): Promise<{ status: number; data: T }> {
@@ -1073,7 +1073,7 @@ test('OmniPOS supports default favorites flag on products', async (t) => {
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const admin = await svc.bootstrapAdmin(db, {
@@ -1135,7 +1135,7 @@ test('OmniPOS supports multiple additional barcodes per product', async (t) => {
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const admin = await svc.bootstrapAdmin(db, {
@@ -1290,7 +1290,7 @@ test('OmniPOS deleteProduct deletes unused products cleanly and protects invoice
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const admin = await svc.bootstrapAdmin(db, {
@@ -1477,7 +1477,7 @@ test('OmniPOS listInventoryStock and listStockMovementsPage paginate, summarize,
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const admin = await svc.bootstrapAdmin(db, {
@@ -1759,7 +1759,7 @@ test('OmniPOS admin-only data management: reset negative stock, reset all stock,
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const admin = await svc.bootstrapAdmin(db, {
@@ -1935,7 +1935,7 @@ test('OmniPOS Electron userData isolation and clean full-uninstall cleanup prese
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-electron-cleanup-'));
   const userDataDir = path.join(tmpRoot, 'OmniPOS');
   t.after(() => {
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   // 1) Storage paths resolve cleanly inside userData
@@ -2023,7 +2023,7 @@ test('OmniPOS Dashboard Today/Session modes reset on close & Reports include enr
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const admin = await svc.bootstrapAdmin(db, {
@@ -3037,7 +3037,7 @@ test('OmniPOS floating missing-products list enforces auth, saves customer reque
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   async function api<T>(endpoint: string, init?: RequestInit & { token?: string }): Promise<{ status: number; data: T }> {
@@ -3182,7 +3182,7 @@ test('OmniPOS PostgreSQL SQL translator, config persistence, and DbClient dialec
   const db = createDatabase(dbPath);
   t.after(async () => {
     await db.close().catch(() => {});
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const initialCfg = readStoredDbConfig(dbPath);
@@ -3253,7 +3253,7 @@ test('OmniPOS offline LAN multi-terminal isolation: separate cash drawers, share
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await cache.close();
     await db.close().catch(() => {});
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const admin = await svc.bootstrapAdmin(db, {
@@ -3458,7 +3458,7 @@ test('OmniPOS WebSocket /ws real-time LAN sync & LAN CORS origin whitelist', asy
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await cache.close();
     await db.close().catch(() => {});
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const admin = await svc.bootstrapAdmin(db, {
@@ -3563,7 +3563,7 @@ test('OmniPOS /api/database/config and /api/database/test enforce setup-or-admin
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await cache.close();
     await db.close().catch(() => {});
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   // 1) Before initial setup, /database/config is accessible without auth so admin can link existing LAN PostgreSQL on install
@@ -3661,7 +3661,7 @@ test('OmniPOS Admin-only Dashboard (full-day + per-register stats) and Admin-onl
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await cache.close();
     await db.close().catch(() => {});
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const admin = await svc.bootstrapAdmin(db, {
@@ -3984,7 +3984,7 @@ test('OmniPOS Company Admin Console: independent auth, token isolation, LAN serv
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     await cache.close();
     await db.close().catch(() => {});
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const apiReq = async <T = unknown>(
@@ -4400,7 +4400,7 @@ test('OmniPOS Session Refresh: 1-minute token expiry, 401 auto-refresh, single-f
     }
     await new Promise<void>((resolve) => server.close(() => resolve()));
     await db.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   await persistNetworkConfig({
@@ -5009,7 +5009,7 @@ test('OmniPOS License Service: 10-day trial, clock-rollback & file-tamper protec
     } catch {
       // ignore
     }
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   let registryValue: string | undefined;
@@ -5037,21 +5037,21 @@ test('OmniPOS License Service: 10-day trial, clock-rollback & file-tamper protec
   assert.equal(st0.isTrial, true);
   assert.equal(st0.isLicensed, false);
   assert.equal(st0.isBlocked, false);
-  assert.equal(st0.trialDaysTotal, TRIAL_DURATION_DAYS);
-  assert.equal(st0.trialDaysRemaining, 10);
+  assert.equal(st0.trialMinutesTotal, 5);
+  assert.equal(st0.trialMinutesRemaining, 5);
   assert.ok(st0.serverFingerprint.startsWith('OMNI-SRV-'));
   assert.equal(st0.serverFingerprint, getServerFingerprint('TEST-MACHINE-SERVER-01'));
   assert.ok(registryValue && registryValue.length > 20, '4th Registry anchor must be populated');
 
-  // 2) Advance 3 days -> 7 days remaining
-  fakeNow += 3 * 24 * 60 * 60 * 1000;
-  fakeMono += 3 * 24 * 60 * 60 * 1000;
-  const stDay3 = await getLicenseStatus(db1, dbPath1, 'POS-MAIN', opts);
-  assert.equal(stDay3.isTrial, true);
-  assert.equal(stDay3.trialDaysRemaining, 7);
+  // 2) Advance 2 minutes -> 3 minutes remaining
+  fakeNow += 2 * 60 * 1000;
+  fakeMono += 2 * 60 * 1000;
+  const stMin2 = await getLicenseStatus(db1, dbPath1, 'POS-MAIN', opts);
+  assert.equal(stMin2.isTrial, true);
+  assert.equal(stMin2.trialMinutesRemaining, 3);
 
-  // 3) Roll back system clock by 2 days -> must detect CLOCK_TAMPERED and block
-  fakeNow -= 2 * 24 * 60 * 60 * 1000;
+  // 3) Roll back system clock by 10 minutes -> must detect CLOCK_TAMPERED and block
+  fakeNow -= 10 * 60 * 1000;
   const stRollback = await getLicenseStatus(db1, dbPath1, 'POS-MAIN', opts);
   assert.equal(stRollback.mode, 'tampered');
   assert.equal(stRollback.isBlocked, true);
@@ -5062,7 +5062,7 @@ test('OmniPOS License Service: 10-day trial, clock-rollback & file-tamper protec
   );
 
   // 4) Reinstalling on a fresh DB folder AND even deleting osAnchorPath MUST recover tamper state from 4th Registry anchor!
-  fakeNow += 2 * 24 * 60 * 60 * 1000; // restore clock forward
+  fakeNow += 10 * 60 * 1000; // restore clock forward
   fs.rmSync(osAnchorPath, { force: true });
   const dbPath2 = path.join(tmpRoot, 'install-2', 'omnipos.db');
   const db2 = createDatabase(dbPath2);
@@ -5182,7 +5182,7 @@ test('OmniPOS License HTTP/WS Integration: disabled client key issuer, offline a
     } catch {
       // ignore
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   // 1) Bootstrap store admin & claim Company Admin
@@ -5206,14 +5206,14 @@ test('OmniPOS License HTTP/WS Integration: disabled client key issuer, offline a
   const trialStatus = (await trialRes.json()) as {
     mode: string;
     isTrial: boolean;
-    trialDaysRemaining: number;
+    trialMinutesRemaining: number;
     serverFingerprint: string;
     maxDevices: number;
     usedDevices: number;
   };
   assert.equal(trialStatus.mode, 'trial');
   assert.equal(trialStatus.isTrial, true);
-  assert.equal(trialStatus.trialDaysRemaining, 10);
+  assert.equal(trialStatus.trialMinutesRemaining, 5);
   assert.equal(trialStatus.maxDevices, 4);
 
   // 3) Client build MUST block in-app license issuance (403 LICENSE_ISSUER_DISABLED)
@@ -5404,7 +5404,7 @@ test('OmniPOS License HTTP/WS Integration: disabled client key issuer, offline a
     } catch {
       // ignore
     }
-    fs.rmSync(expiredDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   await svc.bootstrapAdmin(expiredDb, {
@@ -5490,7 +5490,7 @@ test('OmniPOS Security Hardening: V8 bytecode compilation (server.jsc), loader t
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-jsc-tamper-'));
   t.after(() => {
     clearLicenseMemoryCache();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   fs.copyFileSync(cjsPath, path.join(tmpDir, 'server.cjs'));
   const tamperedJsc = Buffer.from(jscBytes);
@@ -5674,7 +5674,7 @@ test('OmniPOS Device Cryptographic Identity: TPM/CNG challenge-response, DPAPI s
     } catch {
       // ignore
     }
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   const tpmA = makeMockTpmDevice('windows-cng-tpm');
