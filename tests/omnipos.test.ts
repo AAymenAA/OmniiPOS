@@ -5009,6 +5009,16 @@ test('OmniPOS License Service: 10-day trial, clock-rollback & file-tamper protec
     } catch {
       // ignore
     }
+    try {
+      await db2?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      await db3?.close();
+    } catch {
+      // ignore
+    }
     fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
@@ -5671,6 +5681,16 @@ test('OmniPOS Device Cryptographic Identity: TPM/CNG challenge-response, DPAPI s
     clearLicenseMemoryCache();
     try {
       await dbA.close();
+    } catch {
+      // ignore
+    }
+    try {
+      await dbB?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      await dbForged?.close();
     } catch {
       // ignore
     }
