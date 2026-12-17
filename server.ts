@@ -13,6 +13,7 @@ import { createRealtimeHub } from './server/realtime.ts';
 import { createResourceMonitor } from './server/resourceMonitor.ts';
 import { createApiRouter, type DbContext } from './server/routes.ts';
 import { getConfiguredOriginHosts } from './server/serverConfig.ts';
+import { getLicenseStatus } from './server/licenseService.ts';
 import { createDatabaseBackup, getSettings } from './server/services/posService.ts';
 
 const appRoot =
@@ -130,6 +131,15 @@ export async function startServer() {
 
   app.use('/api', createApiRouter(ctx));
 
+  // Initialize license/trial anchor on boot & track monotonic wall-clock heartbeat every 5 minutes
+  void getLicenseStatus(ctx.db, DB_PATH).catch((err) => {
+    logger.warn('License', 'Initial license anchor sync warning', { error: err });
+  });
+  const licenseHeartbeatInterval = setInterval(() => {
+    void getLicenseStatus(ctx.db, DB_PATH).catch(() => {});
+  }, 5 * 60 * 1000);
+  licenseHeartbeatInterval.unref?.();
+
   // Scheduled automatic backup check every hour
   const backupInterval = setInterval(() => {
     void (async () => {
@@ -218,6 +228,7 @@ export async function startServer() {
     if (closingPromise) return closingPromise;
     closingPromise = (async () => {
       clearInterval(backupInterval);
+      clearInterval(licenseHeartbeatInterval);
       monitor.stop();
       try {
         await realtime.close();

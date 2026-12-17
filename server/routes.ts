@@ -39,6 +39,13 @@ import {
   checkGitHubUpdates,
   downloadGitHubUpdatePackage,
 } from './services/updateService.ts';
+import {
+  activateLicenseKey,
+  assertCanActivateNewDevice,
+  assertLicenseAllowsOperation,
+  getLicenseStatus,
+  type LicenseRuntimeOptions,
+} from './licenseService.ts';
 
 export interface DbContext {
   db: DbClient;
@@ -53,6 +60,7 @@ export interface DbContext {
   monitor?: ResourceMonitor;
   port?: number;
   dbStartupError?: string | null;
+  licenseOptions?: LicenseRuntimeOptions;
 }
 
 declare global {
@@ -130,6 +138,7 @@ export function createApiRouter(ctx: DbContext) {
     }
     req.currentUser = user;
     const termCtx = req.terminalContext ?? svc.DEFAULT_TERMINAL;
+    await assertLicenseAllowsOperation(ctx.db, ctx.dbPath, termCtx.terminalId, ctx.licenseOptions);
     const terminal = await svc.upsertTerminalActivity(ctx.db, termCtx, user, termCtx.ipAddress);
     if (terminal.is_active === 0) {
       res.status(403).json({ error: 'This POS terminal is deactivated', code: 'TERMINAL_DISABLED' });
@@ -374,6 +383,43 @@ export function createApiRouter(ctx: DbContext) {
     });
   });
 
+  // Public License Status & Offline Activation (for Store Login / Trial Gate)
+  router.get(
+    '/license/status',
+    asyncHandler(async (req, res) => {
+      const terminalId = req.terminalContext?.terminalId ?? 'POS-MAIN';
+      res.json(await getLicenseStatus(ctx.db, ctx.dbPath, terminalId, ctx.licenseOptions));
+    })
+  );
+
+  router.post(
+    '/license/activate',
+    asyncHandler(async (req, res) => {
+      const { activationKey } = (req.body || {}) as { activationKey?: unknown };
+      if (typeof activationKey !== 'string' || !activationKey.trim()) {
+        throw new AppError(400, 'Activation key is required', 'INVALID_LICENSE_KEY');
+      }
+      const terminalId = req.terminalContext?.terminalId ?? 'POS-MAIN';
+      const status = await activateLicenseKey(ctx.db, ctx.dbPath, activationKey, terminalId, ctx.licenseOptions);
+      await svc.logAudit(
+        ctx.db,
+        { id: null, username: `terminal:${terminalId}` },
+        'ACTIVATE_LICENSE',
+        'license',
+        status.license?.licenseId ?? null,
+        {
+          customerName: status.license?.customerName,
+          maxDevices: status.maxDevices,
+          serverFingerprint: status.serverFingerprint,
+        }
+      );
+      await cache.invalidateAll();
+      ctx.realtime?.broadcast('settings:changed', { terminalId });
+      ctx.realtime?.broadcast('terminals:updated', { terminalId });
+      res.json(status);
+    })
+  );
+
   // ============================================================================
   // COMPANY ADMIN CONSOLE API (Separated from Store POS Accounts)
   // ============================================================================
@@ -486,7 +532,7 @@ export function createApiRouter(ctx: DbContext) {
   router.get(
     '/company-admin/overview',
     requireCompanyAdmin,
-    asyncHandler(async (_req, res) => {
+    asyncHandler(async (req, res) => {
       const serverConfig = readServerConfig(ctx.dbPath);
       const effectivePort = serverConfig.port || ctx.port || Number(process.env.PORT) || 3000;
       const lan = svc.getLanNetworkAddresses(effectivePort);
@@ -494,6 +540,12 @@ export function createApiRouter(ctx: DbContext) {
       const terminals = await svc.listTerminals(ctx.db, onlineIds);
       const onlineClients = ctx.realtime?.getOnlineClientsDetails() ?? [];
       const storeAdmins = await svc.listStoreAdminUsers(ctx.db);
+      const license = await getLicenseStatus(
+        ctx.db,
+        ctx.dbPath,
+        req.terminalContext?.terminalId ?? 'POS-MAIN',
+        ctx.licenseOptions
+      );
       res.json({
         serverConfig,
         networkInfo: {
@@ -508,7 +560,69 @@ export function createApiRouter(ctx: DbContext) {
         onlineClients,
         wsClients: ctx.realtime?.getClientCount() ?? 0,
         storeAdmins,
+        license,
       });
+    })
+  );
+
+  router.get(
+    '/company-admin/license',
+    requireCompanyAdmin,
+    asyncHandler(async (req, res) => {
+      res.json(
+        await getLicenseStatus(
+          ctx.db,
+          ctx.dbPath,
+          req.terminalContext?.terminalId ?? 'POS-MAIN',
+          ctx.licenseOptions
+        )
+      );
+    })
+  );
+
+  router.post(
+    '/company-admin/license/issue',
+    requireCompanyAdmin,
+    asyncHandler(async () => {
+      throw new AppError(
+        403,
+        'License key issuance is disabled in client builds. Use the standalone vendor license CLI.',
+        'LICENSE_ISSUER_DISABLED'
+      );
+    })
+  );
+
+  router.post(
+    '/company-admin/license/activate',
+    requireCompanyAdmin,
+    asyncHandler(async (req, res) => {
+      const { activationKey } = (req.body || {}) as { activationKey?: unknown };
+      if (typeof activationKey !== 'string' || !activationKey.trim()) {
+        throw new AppError(400, 'Activation key is required', 'INVALID_LICENSE_KEY');
+      }
+      const terminalId = req.terminalContext?.terminalId ?? 'POS-MAIN';
+      const licenseStatus = await activateLicenseKey(ctx.db, ctx.dbPath, activationKey, terminalId, ctx.licenseOptions);
+      await svc.logAudit(
+        ctx.db,
+        { id: null, username: `company_admin:${req.companyAdminUser}` },
+        'ACTIVATE_LICENSE_COMPANY_ADMIN',
+        'license',
+        licenseStatus.license?.licenseId ?? null,
+        {
+          customerName: licenseStatus.license?.customerName,
+          maxDevices: licenseStatus.maxDevices,
+        }
+      );
+      await cache.invalidateAll();
+      ctx.realtime?.broadcast('settings:changed', {
+        terminalId,
+        actorName: `company_admin:${req.companyAdminUser}`,
+      });
+      ctx.realtime?.broadcast('terminals:updated', {
+        terminalId,
+        actorName: `company_admin:${req.companyAdminUser}`,
+      });
+      res.json(licenseStatus);
     })
   );
 
@@ -542,6 +656,18 @@ export function createApiRouter(ctx: DbContext) {
     '/company-admin/terminals',
     requireCompanyAdmin,
     asyncHandler(async (req, res) => {
+      const body = (req.body || {}) as {
+        terminal_code?: string;
+        is_active?: number | boolean;
+      };
+      const willBeActive = body.is_active !== false && body.is_active !== 0;
+      const cleanCode = String(body.terminal_code || '')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 40);
+      if (willBeActive && cleanCode) {
+        await assertCanActivateNewDevice(ctx.db, ctx.dbPath, cleanCode, ctx.licenseOptions);
+      }
       const created = await svc.createManagedTerminal(
         ctx.db,
         { id: null, username: `company_admin:${req.companyAdminUser}` },
@@ -563,6 +689,16 @@ export function createApiRouter(ctx: DbContext) {
     asyncHandler(async (req, res) => {
       const id = Number.parseInt(req.params.id, 10);
       if (Number.isNaN(id)) throw new AppError(400, 'Invalid terminal ID');
+      const body = (req.body || {}) as { is_active?: number | boolean };
+      if (body.is_active) {
+        const existing = await ctx.db.get<{ terminal_code: string; is_active: number }>(
+          'SELECT terminal_code, is_active FROM terminals WHERE id = ?',
+          id
+        );
+        if (existing && Number(existing.is_active) === 0) {
+          await assertCanActivateNewDevice(ctx.db, ctx.dbPath, existing.terminal_code, ctx.licenseOptions);
+        }
+      }
       const updated = await svc.updateTerminal(
         ctx.db,
         { id: null, username: `company_admin:${req.companyAdminUser}` },
@@ -714,6 +850,16 @@ export function createApiRouter(ctx: DbContext) {
     asyncHandler(async (req, res) => {
       const id = Number.parseInt(req.params.id, 10);
       if (Number.isNaN(id)) throw new AppError(400, 'Invalid terminal ID');
+      const body = (req.body || {}) as { is_active?: number | boolean };
+      if (body.is_active) {
+        const existing = await ctx.db.get<{ terminal_code: string; is_active: number }>(
+          'SELECT terminal_code, is_active FROM terminals WHERE id = ?',
+          id
+        );
+        if (existing && Number(existing.is_active) === 0) {
+          await assertCanActivateNewDevice(ctx.db, ctx.dbPath, existing.terminal_code, ctx.licenseOptions);
+        }
+      }
       const updated = await svc.updateTerminal(ctx.db, req.currentUser!, id, req.body || {});
       await cache.onCashSessionChanged();
       ctx.realtime?.broadcast('terminals:updated', {
@@ -767,8 +913,9 @@ export function createApiRouter(ctx: DbContext) {
   router.post(
     '/setup/bootstrap',
     asyncHandler(async (req, res) => {
-      const admin = await svc.bootstrapAdmin(ctx.db, req.body || {});
       const termCtx = req.terminalContext ?? svc.DEFAULT_TERMINAL;
+      await assertLicenseAllowsOperation(ctx.db, ctx.dbPath, termCtx.terminalId, ctx.licenseOptions);
+      const admin = await svc.bootstrapAdmin(ctx.db, req.body || {});
       await svc.upsertTerminalActivity(ctx.db, termCtx, admin, termCtx.ipAddress);
       await cache.invalidateAll();
       const token = createAuthToken(admin);
@@ -790,8 +937,9 @@ export function createApiRouter(ctx: DbContext) {
       if (typeof username !== 'string' || typeof password !== 'string') {
         throw new AppError(400, 'Username and password are required');
       }
-      const user = await svc.authenticateUser(ctx.db, username, password);
       const termCtx = req.terminalContext ?? svc.DEFAULT_TERMINAL;
+      await assertLicenseAllowsOperation(ctx.db, ctx.dbPath, termCtx.terminalId, ctx.licenseOptions);
+      const user = await svc.authenticateUser(ctx.db, username, password);
       const terminal = await svc.upsertTerminalActivity(ctx.db, termCtx, user, termCtx.ipAddress);
       if (terminal.is_active === 0) {
         throw new AppError(403, 'This POS terminal is deactivated', 'TERMINAL_DISABLED');
@@ -819,6 +967,8 @@ export function createApiRouter(ctx: DbContext) {
       if (typeof refreshToken !== 'string' || !refreshToken.trim()) {
         throw new AppError(401, 'Refresh token is required', 'REFRESH_TOKEN_INVALID');
       }
+      const termCtx = req.terminalContext ?? svc.DEFAULT_TERMINAL;
+      await assertLicenseAllowsOperation(ctx.db, ctx.dbPath, termCtx.terminalId, ctx.licenseOptions);
       const rotated = await svc.rotateRefreshToken(ctx.db, refreshToken, req.terminalContext);
       const token = createAuthToken(rotated.user);
       res.json({

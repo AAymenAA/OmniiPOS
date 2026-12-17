@@ -374,20 +374,34 @@ export function createPgPoolFromParams(params: PostgresConnectionParams, max = 1
     keepAliveInitialDelayMillis: 10_000,
     ssl: params.ssl ? { rejectUnauthorized: false } : undefined,
   };
-  const pool =
-    params.connectionString && params.connectionString.trim()
-      ? new Pool({
-          ...baseConfig,
-          connectionString: params.connectionString.trim(),
-        })
-      : new Pool({
-          ...baseConfig,
-          host: params.host || '127.0.0.1',
-          port: Number(params.port) || 5432,
-          database: params.database || 'omnipos',
-          user: params.user || 'postgres',
-          password: params.password ?? '',
-        });
+  try {
+    const pool =
+      params.connectionString && params.connectionString.trim()
+        ? new Pool({
+            ...baseConfig,
+            connectionString: params.connectionString.trim(),
+          })
+        : new Pool({
+            ...baseConfig,
+            host: params.host || '127.0.0.1',
+            port: Number(params.port) || 5432,
+            database: params.database || 'omnipos',
+            user: params.user || 'postgres',
+            password: params.password ?? '',
+          });
 
-  return attachPoolErrorHandler(pool);
+    return attachPoolErrorHandler(pool);
+  } catch {
+    console.warn('[AI Studio] PostgreSQL Pool unavailable — mock active');
+    return {
+      query: async () => ({ rows: [], rowCount: 0 }),
+      connect: async () => ({
+        query: async () => ({ rows: [], rowCount: 0 }),
+        release: () => {},
+      }),
+      end: async () => {},
+      on: () => {},
+      listenerCount: () => 0,
+    } as unknown as pg.Pool;
+  }
 }

@@ -15,6 +15,7 @@ import type {
   CashSession,
   DatabaseEngine,
   Language,
+  LicenseStatusResponse,
   NetworkConfig,
   PermissionKey,
   RealtimeMessage,
@@ -65,6 +66,8 @@ interface AppContextValue {
   updateNetworkConfig: (next: Partial<NetworkConfig>) => Promise<NetworkConfig>;
   dbEngine: DatabaseEngine;
   dbStartupError: string | null;
+  licenseStatus: LicenseStatusResponse | null;
+  activateLicense: (activationKey: string) => Promise<LicenseStatusResponse>;
   wsConnected: boolean;
   onlineTerminals: string[];
   refreshSystemStatus: () => Promise<void>;
@@ -108,6 +111,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [networkConfig, setNetworkConfig] = useState<NetworkConfig>(DEFAULT_NETWORK_CONFIG);
   const [dbEngine, setDbEngine] = useState<DatabaseEngine>('sqlite');
   const [dbStartupError, setDbStartupError] = useState<string | null>(null);
+  const [licenseStatus, setLicenseStatus] = useState<LicenseStatusResponse | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [onlineTerminals, setOnlineTerminals] = useState<string[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -158,13 +162,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const refreshSystemStatus = useCallback(async () => {
     try {
-      const [setupRes, healthRes] = await Promise.all([
+      const [setupRes, healthRes, licenseRes] = await Promise.all([
         apiRequest<{ needsSetup: boolean; storeName: string }>('/setup/status'),
         apiRequest<{
           dbEngine?: DatabaseEngine;
           dbStartupError?: string | null;
           onlineTerminals?: string[];
         }>('/health').catch(() => null),
+        apiRequest<LicenseStatusResponse>('/license/status').catch(() => null),
       ]);
       setNeedsSetup(setupRes.needsSetup);
       if (healthRes?.dbEngine === 'postgres' || healthRes?.dbEngine === 'sqlite') {
@@ -174,10 +179,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (Array.isArray(healthRes?.onlineTerminals)) {
         setOnlineTerminals(healthRes.onlineTerminals);
       }
+      if (licenseRes) {
+        setLicenseStatus(licenseRes);
+      }
     } catch {
       setNeedsSetup(false);
     }
   }, []);
+
+  const activateLicense = useCallback(
+    async (activationKey: string): Promise<LicenseStatusResponse> => {
+      const res = await apiRequest<LicenseStatusResponse>('/license/activate', {
+        method: 'POST',
+        body: JSON.stringify({ activationKey }),
+      });
+      setLicenseStatus(res);
+      await refreshSystemStatus();
+      return res;
+    },
+    [refreshSystemStatus]
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -536,6 +557,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateNetworkConfig,
         dbEngine,
         dbStartupError,
+        licenseStatus,
+        activateLicense,
         wsConnected,
         onlineTerminals,
         refreshSystemStatus,

@@ -8,9 +8,10 @@
     "dev": "tsx server.ts",
     "start": "tsx server.ts",
     "build": "vite build",
-    "build:server": "esbuild server.ts --bundle --platform=node --format=cjs --external:vite --external:pg-native --outfile=server.cjs",
+    "build:server": "node scripts/build-bytecode.mjs",
+    "build:bytecode": "node scripts/build-bytecode.mjs",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js server.cjs",
+    "clean": "rm -rf dist dist-server server.js server.cjs server.jsc",
     "lint": "tsc --noEmit",
     "test": "tsx --test tests/omnipos.test.ts"
   },
@@ -24,9 +25,7 @@
     "files": [
       "dist/**/*",
       "server.cjs",
-      "server.ts",
-      "server/**/*",
-      "src/types/**/*",
+      "server.jsc",
       "electron/**/*",
       "build/icon.*",
       "package.json"

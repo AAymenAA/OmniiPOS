@@ -1,0 +1,13 @@
+node_modules/
+release/
+dist/
+vendor-secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.vault.json
+issued-ledger.json
+.env*
+*.log
+.DS_Store

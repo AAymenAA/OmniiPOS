@@ -132,7 +132,9 @@ export async function logAudit(
 }
 
 export async function getSettings(db: DbClient): Promise<ApplicationSettings> {
-  const rows = await db.all<{ key: string; value: string }>('SELECT key, value FROM application_settings');
+  const rows = await db.all<{ key: string; value: string }>(
+    "SELECT key, value FROM application_settings WHERE key != 'omnipos_license_anchor'"
+  );
   const map: Record<string, string> = {};
   for (const r of rows) map[r.key] = r.value;
   return map as unknown as ApplicationSettings;

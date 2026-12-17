@@ -511,6 +511,71 @@ export interface OnlineClientDetail {
   userId: number;
 }
 
+export type LicenseMode = 'trial' | 'licensed' | 'expired' | 'tampered';
+
+export type LicenseBlockReason =
+  | 'TRIAL_EXPIRED'
+  | 'CLOCK_TAMPERED'
+  | 'LICENSE_FILE_TAMPERED'
+  | 'DEVICE_IDENTITY_MISMATCH'
+  | 'DEVICE_LIMIT_REACHED'
+  | null;
+
+export interface ActiveLicenseDetails {
+  licenseId: string;
+  customerName: string;
+  serverFingerprint: string;
+  deviceKeyId?: string;
+  devicePublicKeyHash?: string;
+  maxDevices: number;
+  issuedAt: string;
+  activatedAt: string;
+  notes?: string;
+}
+
+export interface LicenseStatusResponse {
+  mode: LicenseMode;
+  isTrial: boolean;
+  isLicensed: boolean;
+  isBlocked: boolean;
+  blockReason: LicenseBlockReason;
+  trialDaysTotal: number;
+  trialDaysRemaining: number;
+  trialHoursRemaining: number;
+  trialStartedAt: string;
+  trialExpiresAt: string;
+  clockTampered: boolean;
+  tamperReason: string | null;
+  serverFingerprint: string;
+  serverRegistrationCode: string;
+  deviceKeyId: string;
+  deviceKeyBackend: 'windows-cng-tpm' | 'windows-cng-software' | 'local-sealed-ecdsa' | 'custom-adapter';
+  tpmHardwareBacked: boolean;
+  dpapiProtected: boolean;
+  deviceIdentityVerified: boolean;
+  maxDevices: number;
+  usedDevices: number;
+  remainingDevices: number;
+  currentTerminalId: string;
+  currentTerminalAllowed: boolean;
+  license: ActiveLicenseDetails | null;
+  lastCheckedAt: string;
+}
+
+export interface IssuedLicenseResponse {
+  activationKey: string;
+  payload: {
+    licenseId: string;
+    customerName: string;
+    serverFingerprint: string;
+    deviceKeyId?: string;
+    devicePublicKeyHash?: string;
+    maxDevices: number;
+    issuedAt: string;
+    notes?: string;
+  };
+}
+
 export interface CompanyAdminOverview {
   serverConfig: ServerNodeConfig;
   networkInfo: {
@@ -525,6 +590,7 @@ export interface CompanyAdminOverview {
   onlineClients: OnlineClientDetail[];
   wsClients: number;
   storeAdmins: User[];
+  license: LicenseStatusResponse;
 }
 
 export type RealtimeEventType =

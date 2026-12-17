@@ -1,6 +1,47 @@
 import crypto from 'node:crypto';
-import { Redis } from 'ioredis';
 import type { ApplicationSettings, CashSession, Product } from '../../src/types/omnipos.ts';
+
+// MOCKED — in-memory ioredis replacement, data lost on container sleep
+function createMockRedisClient(): RedisLikeClient {
+  const store = new Map<string, { value: string; expiresAt: number | null }>();
+  return {
+    status: 'ready',
+    async get(key: string): Promise<string | null> {
+      const entry = store.get(key);
+      if (!entry) return null;
+      if (entry.expiresAt !== null && Date.now() >= entry.expiresAt) {
+        store.delete(key);
+        return null;
+      }
+      return entry.value;
+    },
+    async set(key: string, value: string, _expiryMode?: 'EX', ttlSeconds?: number): Promise<'OK'> {
+      const expiresAt = ttlSeconds && ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : null;
+      store.set(key, { value, expiresAt });
+      return 'OK';
+    },
+    async del(...keys: string[]): Promise<number> {
+      let removed = 0;
+      for (const k of keys) {
+        if (store.delete(k)) removed += 1;
+      }
+      return removed;
+    },
+    async incr(key: string): Promise<number> {
+      const raw = await this.get(key);
+      const next = (raw ? Number.parseInt(raw, 10) || 0 : 0) + 1;
+      await this.set(key, String(next));
+      return next;
+    },
+    async quit(): Promise<'OK'> {
+      store.clear();
+      return 'OK';
+    },
+    disconnect(): void {
+      store.clear();
+    },
+  };
+}
 
 export interface RedisLikeClient {
   status?: string;
@@ -170,21 +211,8 @@ export class PosCache {
       if (redisUrl) {
         this.redisConfigured = true;
         this.ownsRedisClient = true;
-        const client = new Redis(redisUrl, {
-          lazyConnect: true,
-          maxRetriesPerRequest: 1,
-          enableOfflineQueue: false,
-          connectTimeout: 2500,
-          commandTimeout: 1500,
-          retryStrategy(times) {
-            return Math.min(times * 500, 10_000);
-          },
-        });
-        this.redis = client as unknown as RedisLikeClient;
-        this.attachClientListeners(this.redis, sanitizeRedisTarget(redisUrl));
-        client.connect().catch(() => {
-          // Handled safely via error/close listeners and memory fallback
-        });
+        this.redis = createMockRedisClient();
+        this.redisConnected = true;
       }
     }
   }

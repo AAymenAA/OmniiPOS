@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self';"
+    />
+    <title>OmniPOS License Studio</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700&family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="studio-shell">
+      <aside class="studio-sidebar">
+        <div class="brand-lockup">
+          <span class="brand-wordmark">OmniPOS License Studio</span>
+        </div>
+
+        <nav class="sidebar-nav" aria-label="Primary">
+          <button type="button" class="nav-link active" data-view="issue">
+            <span data-i18n="navIssue">إصدار ترخيص</span>
+          </button>
+          <button type="button" class="nav-link" data-view="verify">
+            <span data-i18n="navVerify">التحقق من مفتاح</span>
+          </button>
+          <button type="button" class="nav-link" data-view="vault">
+            <span data-i18n="navVault">خزنة المفتاح والسجل</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <div class="vault-summary" id="sidebarVaultState">
+            <div class="meta-label" data-i18n="vaultStatusLabel">حالة خزنة التوقيع</div>
+            <div class="meta-value" id="sidebarVaultValue">—</div>
+          </div>
+
+          <button type="button" class="lang-btn" id="toggleLangBtn">
+            Français
+          </button>
+        </div>
+      </aside>
+
+      <main class="studio-main">
+        <header class="top-header">
+          <h1 class="page-title" id="pageTitle" data-i18n="issuePageTitle">
+            إصدار مفتاح تفعيل دائم
+          </h1>
+          <div class="header-actions">
+            <button type="button" class="btn-secondary" id="headerVaultShortcut" data-i18n="manageVaultBtn">
+              إدارة المفتاح الخاص
+            </button>
+          </div>
+        </header>
+
+        <div id="toastBanner" class="toast-banner hidden" role="status"></div>
+
+        <!-- VIEW 1: ISSUE LICENSE -->
+        <section id="view-issue" class="view-section">
+          <div id="vaultMissingAlert" class="notice-bar hidden">
+            <p class="notice-text" data-i18n="vaultMissingBanner">
+              لم يتم استيراد المفتاح الخاص بعد. استورد ملف المفتاح الخاص (omnipos-vendor-private.pem) لتتمكن من توقيع التراخيص.
+            </p>
+            <button type="button" class="btn-primary" id="goToVaultBtn" data-i18n="importKeyNowBtn">
+              فتح خزنة المفتاح
+            </button>
+          </div>
+
+          <div class="split-workspace">
+            <form id="issueForm" class="surface-panel form-stack" novalidate>
+              <div class="panel-header">
+                <h2 class="panel-title" data-i18n="clientDetailsHeading">بيانات العميل وجهاز السيرفر</h2>
+                <p class="panel-sub" data-i18n="clientDetailsSub">
+                  الصق رمز هوية الجهاز المنسوخ من شاشة OmniPOS ليتم ربط الترخيص بالبصمة وشريحة TPM/CNG.
+                </p>
+              </div>
+
+              <div class="field-group">
+                <label for="customerNameInput" class="field-label" data-i18n="customerLabel">
+                  اسم العميل / المتجر
+                </label>
+                <input
+                  id="customerNameInput"
+                  type="text"
+                  maxlength="80"
+                  required
+                  data-i18n-placeholder="customerPlaceholder"
+                  placeholder="مثال: سوبر ماركت النور"
+                  class="text-input"
+                />
+              </div>
+
+              <div class="field-group">
+                <label for="serverIdentityInput" class="field-label" data-i18n="identityLabel">
+                  رمز هوية السيرفر (OMNI-ID-... أو OMNI-SRV-...)
+                </label>
+                <textarea
+                  id="serverIdentityInput"
+                  rows="3"
+                  dir="ltr"
+                  required
+                  placeholder="OMNI-ID-eyJ2IjoyLCJmcCI6Ik9NTkktU1JW..."
+                  class="text-input mono-input"
+                ></textarea>
+                <div id="identityPreview" class="identity-preview hidden"></div>
+              </div>
+
+              <div class="field-group">
+                <div class="field-row-header">
+                  <label for="maxDevicesInput" class="field-label" data-i18n="maxDevicesLabel">
+                    عدد الأجهزة المسموح بها
+                  </label>
+                  <div class="preset-group" role="group" aria-label="Device presets">
+                    <button type="button" class="preset-btn" data-devices="1">1</button>
+                    <button type="button" class="preset-btn" data-devices="2">2</button>
+                    <button type="button" class="preset-btn active" data-devices="4">4</button>
+                    <button type="button" class="preset-btn" data-devices="8">8</button>
+                    <button type="button" class="preset-btn" data-devices="16">16</button>
+                  </div>
+                </div>
+                <input
+                  id="maxDevicesInput"
+                  type="number"
+                  min="1"
+                  max="500"
+                  value="4"
+                  dir="ltr"
+                  required
+                  class="text-input mono-input tabular-nums"
+                />
+              </div>
+
+              <div class="field-group">
+                <label for="notesInput" class="field-label" data-i18n="notesLabel">
+                  ملاحظات (اختياري)
+                </label>
+                <input
+                  id="notesInput"
+                  type="text"
+                  maxlength="200"
+                  data-i18n-placeholder="notesPlaceholder"
+                  placeholder="1 Server + 3 POS LAN"
+                  class="text-input"
+                />
+              </div>
+
+              <div class="form-footer">
+                <button type="submit" id="issueSubmitBtn" class="btn-primary btn-block" data-i18n="generateBtn">
+                  توليد مفتاح التفعيل (OMNI1)
+                </button>
+              </div>
+            </form>
+
+            <div class="surface-panel result-panel">
+              <div class="panel-header">
+                <h2 class="panel-title" data-i18n="issuedOutputHeading">الترخيص الصادر</h2>
+                <p class="panel-sub" data-i18n="issuedOutputSub">
+                  المفتاح موقع رقمياً بخوارزمية Ed25519 ويعمل لدى العميل بدون إنترنت.
+                </p>
+              </div>
+
+              <div id="issuedEmptyState" class="empty-state">
+                <p data-i18n="issuedEmptyText">
+                  أدخل بيانات العميل ورمز الهوية واضغط «توليد مفتاح التفعيل» لإصدار المفتاح وتصديره.
+                </p>
+              </div>
+
+              <div id="issuedResultContent" class="result-content hidden">
+                <dl class="kv-grid">
+                  <div>
+                    <dt data-i18n="outLicenseId">معرّف الترخيص</dt>
+                    <dd class="mono-text tabular-nums" id="resLicenseId">—</dd>
+                  </div>
+                  <div>
+                    <dt data-i18n="outCustomer">العميل / المتجر</dt>
+                    <dd id="resCustomer">—</dd>
+                  </div>
+                  <div>
+                    <dt data-i18n="outFingerprint">بصمة السيرفر</dt>
+                    <dd class="mono-text" dir="ltr" id="resFingerprint">—</dd>
+                  </div>
+                  <div>
+                    <dt data-i18n="outDeviceKey">معرّف مفتاح TPM/CNG</dt>
+                    <dd class="mono-text" dir="ltr" id="resDeviceKey">—</dd>
+                  </div>
+                  <div>
+                    <dt data-i18n="outMaxDevices">الأجهزة المسموح بها</dt>
+                    <dd class="mono-text tabular-nums" id="resMaxDevices">—</dd>
+                  </div>
+                  <div>
+                    <dt data-i18n="outIssuedAt">تاريخ الإصدار</dt>
+                    <dd class="mono-text tabular-nums" dir="ltr" id="resIssuedAt">—</dd>
+                  </div>
+                </dl>
+
+                <div class="field-group">
+                  <label for="resKeyOutput" class="field-label" data-i18n="outActivationKey">
+                    مفتاح التفعيل النهائي (OMNI1)
+                  </label>
+                  <textarea
+                    id="resKeyOutput"
+                    rows="5"
+                    dir="ltr"
+                    readonly
+                    class="text-input mono-input"
+                  ></textarea>
+                </div>
+
+                <div class="action-row">
+                  <button type="button" class="btn-primary" id="copyIssuedKeyBtn" data-i18n="copyKeyBtn">
+                    نسخ مفتاح التفعيل
+                  </button>
+                  <button type="button" class="btn-secondary" id="exportIssuedFileBtn" data-i18n="exportFileBtn">
+                    تصدير كملف للعميل (.txt)
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: VERIFY LICENSE -->
+        <section id="view-verify" class="view-section hidden">
+          <form id="verifyForm" class="surface-panel form-stack narrow-panel" novalidate>
+            <div class="panel-header">
+              <h2 class="panel-title" data-i18n="verifyHeading">التحقق من مفتاح تفعيل</h2>
+              <p class="panel-sub" data-i18n="verifySub">
+                تحقق من صحة التوقيع الرقمي ومحتويات أي مفتاح تفعيل ومطابقته لهوية جهاز محدد.
+              </p>
+            </div>
+
+            <div class="field-group">
+              <label for="verifyKeyInput" class="field-label" data-i18n="verifyKeyLabel">
+                مفتاح التفعيل (OMNI1-...)
+              </label>
+              <textarea
+                id="verifyKeyInput"
+                rows="4"
+                dir="ltr"
+                required
+                placeholder="OMNI1-..."
+                class="text-input mono-input"
+              ></textarea>
+            </div>
+
+            <div class="field-group">
+              <label for="verifyIdentityInput" class="field-label" data-i18n="verifyIdentityLabel">
+                رمز هوية الجهاز للمطابقة (اختياري)
+              </label>
+              <textarea
+                id="verifyIdentityInput"
+                rows="2"
+                dir="ltr"
+                placeholder="OMNI-ID-... / OMNI-SRV-..."
+                class="text-input mono-input"
+              ></textarea>
+            </div>
+
+            <div class="form-footer">
+              <button type="submit" class="btn-primary" data-i18n="verifySubmitBtn">
+                فحص التوقيع والبيانات
+              </button>
+            </div>
+
+            <div id="verifyResultBox" class="verify-result hidden"></div>
+          </form>
+        </section>
+
+        <!-- VIEW 3: KEY VAULT & LEDGER -->
+        <section id="view-vault" class="view-section hidden">
+          <div class="vault-stack">
+            <div class="surface-panel form-stack">
+              <div class="panel-header">
+                <h2 class="panel-title" data-i18n="vaultTitle">خزنة المفتاح الخاص (محلي ومشفّر)</h2>
+                <p class="panel-sub" data-i18n="vaultSub">
+                  المفتاح الخاص يُحفظ مشفراً محلياً عبر حماية نظام التشغيل (Windows DPAPI) ولا يُرفع إلى GitHub أو تطبيق العملاء.
+                </p>
+              </div>
+
+              <dl class="kv-grid">
+                <div>
+                  <dt data-i18n="vaultConfiguredDt">حالة المفتاح الخاص</dt>
+                  <dd id="vaultConfiguredDd">—</dd>
+                </div>
+                <div>
+                  <dt data-i18n="vaultProtectionDt">آلية التشفير المحلية</dt>
+                  <dd class="mono-text" id="vaultProtectionDd">—</dd>
+                </div>
+                <div>
+                  <dt data-i18n="vaultKeyFpDt">بصمة المفتاح المحفوظ</dt>
+                  <dd class="mono-text" dir="ltr" id="vaultKeyFpDd">—</dd>
+                </div>
+                <div>
+                  <dt data-i18n="vaultClientMatchDt">التطابق مع نسخة العملاء</dt>
+                  <dd id="vaultClientMatchDd">—</dd>
+                </div>
+              </dl>
+
+              <div class="action-row">
+                <button type="button" class="btn-primary" id="importPemFileBtn" data-i18n="importFileBtn">
+                  استيراد ملف المفتاح (.pem)
+                </button>
+                <button type="button" class="btn-secondary" id="togglePastePemBtn" data-i18n="pastePemBtn">
+                  لصق نص PEM
+                </button>
+                <button type="button" class="btn-secondary" id="generateKeypairBtn" data-i18n="generateKeypairBtn">
+                  إنشاء زوج مفاتيح جديد
+                </button>
+                <button type="button" class="btn-danger" id="clearVaultBtn" data-i18n="clearVaultBtn">
+                  حذف المفتاح من الخزنة
+                </button>
+              </div>
+
+              <div id="pastePemDrawer" class="sub-drawer hidden">
+                <div class="field-group">
+                  <label for="pastePemInput" class="field-label" data-i18n="pastePemLabel">
+                    الصق محتوى omnipos-vendor-private.pem
+                  </label>
+                  <textarea
+                    id="pastePemInput"
+                    rows="4"
+                    dir="ltr"
+                    placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
+                    class="text-input mono-input"
+                  ></textarea>
+                </div>
+                <div class="action-row">
+                  <button type="button" class="btn-primary" id="savePastedPemBtn" data-i18n="savePemBtn">
+                    حفظ وتشفير في الخزنة
+                  </button>
+                </div>
+              </div>
+
+              <div id="generatedPairDrawer" class="sub-drawer hidden">
+                <p class="panel-sub" data-i18n="generatedPairNote">
+                  احفظ المفتاح الخاص على جهازك فقط. وإذا أردت اعتماده في نسخ العملاء الجديدة، ضع كود المفتاح العام في server/licensePublicKey.ts.
+                </p>
+                <div class="field-group">
+                  <label for="generatedPublicTs" class="field-label" data-i18n="generatedPublicLabel">
+                    كود المفتاح العام (server/licensePublicKey.ts)
+                  </label>
+                  <textarea id="generatedPublicTs" rows="4" dir="ltr" readonly class="text-input mono-input"></textarea>
+                </div>
+                <div class="action-row">
+                  <button type="button" class="btn-primary" id="saveGenPrivBtn" data-i18n="saveGenPrivBtn">
+                    حفظ ملف المفتاح الخاص (.pem) واستيراده للخزنة
+                  </button>
+                  <button type="button" class="btn-secondary" id="copyGenPubBtn" data-i18n="copyGenPubBtn">
+                    نسخ كود المفتاح العام
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="surface-panel form-stack">
+              <div class="ledger-header">
+                <div>
+                  <h2 class="panel-title" data-i18n="ledgerTitle">سجل التراخيص الصادرة محلياً</h2>
+                  <p class="panel-sub" data-i18n="ledgerSub">سجل للرجوع السريع وإعادة التصدير على جهازك فقط.</p>
+                </div>
+                <input
+                  id="ledgerSearchInput"
+                  type="search"
+                  data-i18n-placeholder="ledgerSearchPlaceholder"
+                  placeholder="بحث بالعميل أو معرّف الترخيص..."
+                  class="text-input search-input"
+                />
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="colLicenseId">المعرّف</th>
+                      <th data-i18n="colCustomer">العميل</th>
+                      <th data-i18n="colServerId">هوية السيرفر</th>
+                      <th data-i18n="colDevices">الأجهزة</th>
+                      <th data-i18n="colDate">التاريخ</th>
+                      <th data-i18n="colActions">الإجراءات</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ledgerTableBody"></tbody>
+                </table>
+                <div id="ledgerEmptyState" class="empty-state hidden">
+                  <p data-i18n="ledgerEmpty">لا توجد تراخيص مصدرة مسجلة على هذا الجهاز بعد.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>

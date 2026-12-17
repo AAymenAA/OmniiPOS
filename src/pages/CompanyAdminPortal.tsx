@@ -3,8 +3,10 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  Award,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Database,
   Edit3,
@@ -42,6 +44,7 @@ import type {
   CompanyAdminUser,
   DatabaseConfigureResponse,
   DatabaseEngine,
+  LicenseStatusResponse,
   NetworkConnectionMode,
   PostgresTestResponse,
   ServerNodeConfig,
@@ -55,7 +58,7 @@ import {
   sanitizeTerminalName,
 } from '../utils/networkConfig';
 
-type ConsoleTab = 'server' | 'devices' | 'database' | 'security';
+type ConsoleTab = 'server' | 'devices' | 'license' | 'database' | 'security';
 
 interface CompanyAdminPortalProps {
   onExit: () => void;
@@ -161,6 +164,11 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
     password: string;
   } | null>(null);
   const [copiedStorePwd, setCopiedStorePwd] = useState(false);
+
+  // License management state
+  const [activateKeyInput, setActivateKeyInput] = useState('');
+  const [activatingKey, setActivatingKey] = useState(false);
+  const [copiedLicenseText, setCopiedLicenseText] = useState<string | null>(null);
 
   const loadStatusAndSession = useCallback(async () => {
     setCheckingStatus(true);
@@ -423,7 +431,7 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
       }
       notify('success', ca.deviceSaved);
       setDeviceModalOpen(false);
-      await loadOverview();
+      await Promise.all([loadOverview(), refreshSystemStatus()]);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to save device');
     } finally {
@@ -438,7 +446,7 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
         method: 'PUT',
         body: JSON.stringify({ is_active: term.is_active === 1 ? 0 : 1 }),
       });
-      await loadOverview();
+      await Promise.all([loadOverview(), refreshSystemStatus()]);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to update device');
     } finally {
@@ -468,7 +476,7 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
         try {
           await companyAdminRequest(`/terminals/${term.id}`, { method: 'DELETE' });
           notify('success', ca.deviceDeleted);
-          await loadOverview();
+          await Promise.all([loadOverview(), refreshSystemStatus()]);
         } catch (err) {
           notify('error', err instanceof Error ? err.message : 'Failed to delete device');
         } finally {
@@ -644,6 +652,40 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
       window.setTimeout(() => setCopiedStorePwd(false), 1800);
     } catch {
       // ignore clipboard errors
+    }
+  };
+
+  const handleCopyLicenseText = async (tag: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedLicenseText(tag);
+      window.setTimeout(() => setCopiedLicenseText((prev) => (prev === tag ? null : prev)), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleActivateLicenseKey = async (keyOverride?: string) => {
+    const key = (keyOverride ?? activateKeyInput).trim();
+    if (!key) {
+      notify('error', `${t.validation.requiredField}: ${ca.license.activationKeyLabel}`);
+      return;
+    }
+    setActivatingKey(true);
+    try {
+      await companyAdminRequest<LicenseStatusResponse>('/license/activate', {
+        method: 'POST',
+        body: JSON.stringify({ activationKey: key }),
+      });
+      if (!keyOverride) {
+        setActivateKeyInput('');
+      }
+      notify('success', ca.license.activateSuccess);
+      await Promise.all([loadOverview(), refreshSystemStatus()]);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to activate license');
+    } finally {
+      setActivatingKey(false);
     }
   };
 
@@ -875,7 +917,7 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
         {/* Overview KPI Row */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
           <div className="rounded-xl border border-slate-200 bg-white p-4">
             <div className="text-xs font-medium text-slate-500">{ca.summary.serverRole}</div>
             <div className="mt-1.5 flex items-center gap-2 text-base font-bold text-slate-900">
@@ -907,12 +949,56 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white p-4">
-            <div className="text-xs font-medium text-slate-500">{ca.summary.devicesCount}</div>
-            <div className="mt-1.5 flex items-center gap-2 text-base font-bold text-slate-900 font-mono tabular-nums">
+            <div className="text-xs font-medium text-slate-500">{ca.summary.deviceQuota}</div>
+            <div
+              dir="ltr"
+              className={`mt-1.5 flex items-center gap-2 text-base font-bold font-mono tabular-nums ${
+                overview?.license && overview.license.usedDevices >= overview.license.maxDevices
+                  ? 'text-red-700'
+                  : 'text-slate-900'
+              }`}
+            >
               <Network className="h-4 w-4 text-sky-600" />
-              <span>{overview?.terminals.length ?? 0}</span>
+              <span>
+                {overview?.license
+                  ? `${overview.license.usedDevices} / ${overview.license.maxDevices}`
+                  : `${overview?.terminals.length ?? 0}`}
+              </span>
             </div>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('license')}
+            className="text-start rounded-xl border border-slate-200 bg-white p-4 hover:border-slate-300 hover:bg-slate-50/70 transition-colors cursor-pointer"
+          >
+            <div className="text-xs font-medium text-slate-500">{ca.summary.licenseStatus}</div>
+            <div className="mt-1.5 flex items-center gap-2 text-sm font-bold text-slate-900 truncate">
+              <Award
+                className={`h-4 w-4 shrink-0 ${
+                  overview?.license.isLicensed
+                    ? 'text-emerald-600'
+                    : overview?.license.isBlocked
+                      ? 'text-red-600'
+                      : 'text-sky-600'
+                }`}
+              />
+              <span className="truncate">
+                {!overview?.license
+                  ? '—'
+                  : overview.license.isLicensed
+                    ? ca.license.permanentBadge
+                    : overview.license.mode === 'trial'
+                      ? ca.license.storeTrialBanner.replace(
+                          '{days}',
+                          String(overview.license.trialDaysRemaining)
+                        )
+                      : overview.license.mode === 'tampered'
+                        ? ca.license.tamperedBadge
+                        : ca.license.expiredBadge}
+              </span>
+            </div>
+          </button>
         </div>
 
         {/* Navigation Tabs */}
@@ -921,6 +1007,7 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
             [
               { key: 'server', label: ca.tabs.server, icon: Server },
               { key: 'devices', label: ca.tabs.devices, icon: Monitor },
+              { key: 'license', label: ca.tabs.license, icon: Award },
               { key: 'database', label: ca.tabs.database, icon: Database },
               { key: 'security', label: ca.tabs.security, icon: ShieldCheck },
             ] as const
@@ -1277,9 +1364,21 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
             {/* Registered Devices Table */}
             <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
               <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <Monitor className="h-4 w-4 text-slate-700" />
                   <h2 className="text-sm font-bold text-slate-900">{t.network.terminalsTitle}</h2>
+                  {overview?.license && (
+                    <span
+                      dir="ltr"
+                      className={`rounded-full border px-2.5 py-0.5 font-mono text-xs font-bold ${
+                        overview.license.usedDevices >= overview.license.maxDevices
+                          ? 'border-red-200 bg-red-50 text-red-700'
+                          : 'border-sky-200 bg-sky-50 text-sky-800'
+                      }`}
+                    >
+                      {overview.license.usedDevices} / {overview.license.maxDevices}
+                    </span>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -1290,6 +1389,15 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
                   <span>{ca.addDeviceBtn}</span>
                 </button>
               </div>
+
+              {overview?.license && overview.license.usedDevices >= overview.license.maxDevices && (
+                <div className="mx-5 mt-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 flex items-start gap-2.5">
+                  <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span className="font-medium leading-relaxed">
+                    {ca.license.deviceLimitReachedWarning}
+                  </span>
+                </div>
+              )}
 
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
@@ -1434,7 +1542,359 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
           </div>
         )}
 
-        {/* TAB 3: DATABASE ENGINE */}
+        {/* TAB 3: LICENSE & OFFLINE ACTIVATION */}
+        {activeTab === 'license' && (
+          <div className="space-y-6">
+            {/* Top Status & Server Fingerprint Card */}
+            <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <Award className="h-4 w-4 text-emerald-600" />
+                    <span>{ca.license.title}</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">{ca.license.subtitle}</p>
+                </div>
+
+                {overview?.license && (
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-bold ${
+                      overview.license.isLicensed
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                        : overview.license.isBlocked
+                          ? 'border-red-200 bg-red-50 text-red-700'
+                          : 'border-sky-200 bg-sky-50 text-sky-800'
+                    }`}
+                  >
+                    {overview.license.isLicensed ? (
+                      <CheckCircle2 className="h-4 w-4" />
+                    ) : overview.license.isBlocked ? (
+                      <AlertTriangle className="h-4 w-4" />
+                    ) : (
+                      <Clock className="h-4 w-4" />
+                    )}
+                    <span>
+                      {overview.license.isLicensed
+                        ? ca.license.permanentBadge
+                        : overview.license.mode === 'trial'
+                          ? ca.license.trialBadge
+                          : overview.license.mode === 'tampered'
+                            ? ca.license.tamperedBadge
+                            : ca.license.expiredBadge}
+                    </span>
+                  </span>
+                )}
+              </div>
+
+              {overview?.license && (
+                <>
+                  <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                    {/* Server Cryptographic Identity Code (Hardware Fingerprint + TPM/CNG Public Key) */}
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2.5 lg:col-span-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-semibold text-slate-600">
+                          {ca.license.serverRegistrationCodeLabel}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                            <ShieldCheck className="h-3 w-3" />
+                            <span>
+                              {overview.license.tpmHardwareBacked
+                                ? ca.license.tpmHardwareBadge
+                                : overview.license.deviceKeyBackend === 'windows-cng-software'
+                                  ? ca.license.cngSoftwareBadge
+                                  : ca.license.localSealedBadge}
+                            </span>
+                          </span>
+                          <span className="inline-flex items-center gap-1 rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-bold text-sky-800">
+                            <Lock className="h-3 w-3" />
+                            <span>{ca.license.dpapiProtectedBadge}</span>
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <code dir="ltr" className="font-mono text-xs font-bold text-slate-900 break-all">
+                          {overview.license.serverRegistrationCode || overview.license.serverFingerprint}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopyLicenseText(
+                              'reg',
+                              overview.license.serverRegistrationCode || overview.license.serverFingerprint
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 shrink-0 cursor-pointer"
+                        >
+                          {copiedLicenseText === 'reg' ? (
+                            <Check className="h-3.5 w-3.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {copiedLicenseText === 'reg'
+                              ? ca.license.registrationCodeCopied
+                              : ca.license.copyRegistrationCodeBtn}
+                          </span>
+                        </button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-1 border-t border-slate-200/70 text-[11px] text-slate-600">
+                        <span>
+                          {ca.license.serverFingerprintLabel}:{' '}
+                          <code dir="ltr" className="font-mono font-semibold text-slate-800">
+                            {overview.license.serverFingerprint}
+                          </code>
+                        </span>
+                        {overview.license.deviceKeyId && (
+                          <span>
+                            {ca.license.deviceKeyIdLabel}:{' '}
+                            <code dir="ltr" className="font-mono font-semibold text-slate-800">
+                              {overview.license.deviceKeyId}
+                            </code>
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Device Quota Counter */}
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-slate-600">
+                          {ca.license.deviceQuotaLabel}
+                        </span>
+                        <span
+                          dir="ltr"
+                          className={`font-mono text-sm font-extrabold ${
+                            overview.license.usedDevices >= overview.license.maxDevices
+                              ? 'text-red-700'
+                              : 'text-slate-900'
+                          }`}
+                        >
+                          {overview.license.usedDevices} / {overview.license.maxDevices}
+                        </span>
+                      </div>
+                      <div className="h-2.5 w-full rounded-full bg-slate-200 overflow-hidden">
+                        <div
+                          className={`h-full transition-all ${
+                            overview.license.usedDevices >= overview.license.maxDevices
+                              ? 'bg-red-600'
+                              : 'bg-emerald-600'
+                          }`}
+                          style={{
+                            width: `${Math.min(
+                              100,
+                              Math.round(
+                                (overview.license.usedDevices /
+                                  Math.max(1, overview.license.maxDevices)) *
+                                  100
+                              )
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {overview.license.usedDevices >= overview.license.maxDevices && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 flex items-start gap-2.5">
+                      <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                      <span className="font-medium leading-relaxed">
+                        {ca.license.deviceLimitReachedWarning}
+                      </span>
+                    </div>
+                  )}
+
+                  {overview.license.isLicensed && overview.license.license ? (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 space-y-3">
+                      <div className="text-xs font-bold text-emerald-900">
+                        {ca.license.activeLicenseDetailsTitle}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                        <div className="rounded-lg bg-white border border-emerald-200 px-3 py-2">
+                          <div className="text-[11px] text-slate-500">{ca.license.licenseIdLabel}</div>
+                          <div dir="ltr" className="font-mono font-bold text-slate-900 mt-0.5">
+                            {overview.license.license.licenseId}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white border border-emerald-200 px-3 py-2">
+                          <div className="text-[11px] text-slate-500">{ca.license.customerNameLabel}</div>
+                          <div className="font-bold text-slate-900 mt-0.5 truncate">
+                            {overview.license.license.customerName || 'OmniPOS Store'}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white border border-emerald-200 px-3 py-2">
+                          <div className="text-[11px] text-slate-500">{ca.license.issuedAtLabel}</div>
+                          <div className="font-medium text-slate-900 mt-0.5 tabular-nums">
+                            {formatDateTime(overview.license.license.issuedAt, lang)}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white border border-emerald-200 px-3 py-2">
+                          <div className="text-[11px] text-slate-500">{ca.license.activatedAtLabel}</div>
+                          <div className="font-medium text-slate-900 mt-0.5 tabular-nums">
+                            {formatDateTime(overview.license.license.activatedAt, lang)}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                        <div className="text-[11px] text-slate-500">{ca.license.trialDaysRemaining}</div>
+                        <div className="font-mono text-base font-extrabold text-slate-900 mt-0.5">
+                          {overview.license.trialDaysRemaining} / {overview.license.trialDaysTotal}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                        <div className="text-[11px] text-slate-500">{ca.license.trialStartedAt}</div>
+                        <div className="font-medium text-slate-900 mt-0.5 tabular-nums">
+                          {formatDateTime(overview.license.trialStartedAt, lang)}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                        <div className="text-[11px] text-slate-500">{ca.license.trialExpiresAt}</div>
+                        <div className="font-medium text-slate-900 mt-0.5 tabular-nums">
+                          {formatDateTime(overview.license.trialExpiresAt, lang)}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 flex items-center gap-2">
+                    <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
+                    <span>{ca.license.offlineReadyNote}</span>
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* Activate License & Licensed Devices */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+              {/* Activate / Update License on This Server */}
+              <form
+                noValidate
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleActivateLicenseKey();
+                }}
+                className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
+              >
+                <div className="border-b border-slate-100 pb-3">
+                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <KeyRound className="h-4 w-4 text-sky-600" />
+                    <span>{ca.license.activateSectionTitle}</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">{ca.license.activateSectionDesc}</p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {ca.license.activationKeyLabel}
+                  </label>
+                  <textarea
+                    rows={4}
+                    dir="ltr"
+                    value={activateKeyInput}
+                    onChange={(e) => setActivateKeyInput(e.target.value)}
+                    placeholder={ca.license.activationKeyPlaceholder}
+                    className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-xs"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={activatingKey}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 hover:bg-slate-800 px-4 py-2.5 text-xs font-bold text-white disabled:opacity-50 cursor-pointer"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  <span>{activatingKey ? t.loading : ca.license.activateBtn}</span>
+                </button>
+              </form>
+
+              {/* Licensed Devices / Seat Removal Card */}
+              <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                      <Monitor className="h-4 w-4 text-slate-700" />
+                      <span>{ca.license.seatsTitle}</span>
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-0.5">{ca.license.seatsDesc}</p>
+                  </div>
+                  {overview?.license && (
+                    <span
+                      dir="ltr"
+                      className={`rounded-full border px-2.5 py-0.5 font-mono text-xs font-bold ${
+                        overview.license.usedDevices >= overview.license.maxDevices
+                          ? 'border-red-200 bg-red-50 text-red-700'
+                          : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      }`}
+                    >
+                      {overview.license.usedDevices} / {overview.license.maxDevices}
+                    </span>
+                  )}
+                </div>
+
+                <div className="divide-y divide-slate-100">
+                  {(overview?.terminals || []).map((term) => {
+                    const busy = deviceBusyId === term.id;
+                    const isServerRole = term.device_role === 'server';
+                    return (
+                      <div
+                        key={term.id}
+                        className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs hover:bg-slate-50"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-mono font-bold text-slate-900">
+                              {term.terminal_code}
+                            </span>
+                            <span className="font-medium text-slate-700">{term.name}</span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                isServerRole
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-sky-50 text-sky-700 border border-sky-200'
+                              }`}
+                            >
+                              {isServerRole ? 'Server PC' : 'Client PC'}
+                            </span>
+                            {term.is_active === 0 ? (
+                              <span className="rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700">
+                                {t.inactive}
+                              </span>
+                            ) : (
+                              <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                {t.active}
+                              </span>
+                            )}
+                          </div>
+                          <div dir="ltr" className="text-[11px] font-mono text-slate-500 mt-0.5">
+                            {term.ip_address || 'LAN'}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={busy || Boolean(term.has_open_session)}
+                          onClick={() => handleDeleteDevice(term)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100 cursor-pointer disabled:opacity-40"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>{ca.license.removeSeatBtn}</span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {(!overview || overview.terminals.length === 0) && (
+                    <div className="py-6 text-center text-xs text-slate-400">{t.noData}</div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: DATABASE ENGINE */}
         {activeTab === 'database' && (
           <form
             noValidate

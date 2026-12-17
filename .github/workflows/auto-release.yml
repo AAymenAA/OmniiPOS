@@ -6,6 +6,7 @@ on:
       - main
     paths-ignore:
       - 'README.md'
+      - 'tools/**'
   workflow_dispatch:
 
 permissions:
@@ -39,17 +40,21 @@ jobs:
           npm run lint
           npm test
 
-      - name: Build frontend & server bundle
-        shell: bash
-        run: |
-          npm run build
-          npm run build:server
-
-      - name: Build Windows installer (.exe)
+      - name: Install Electron & packaging tools
         shell: bash
         run: |
           node scripts/ensure-build-icons.mjs
           npm install --save-dev --legacy-peer-deps electron@^36.0.0 electron-builder@^25.1.8
+
+      - name: Build frontend & server V8 bytecode
+        shell: bash
+        run: |
+          npm run build
+          ELECTRON_RUN_AS_NODE=1 ./node_modules/.bin/electron scripts/build-bytecode.mjs
+
+      - name: Build Windows installer (.exe)
+        shell: bash
+        run: |
           npx electron-builder --win nsis --publish never -c.directories.output=release
 
       - name: Read stamped version
@@ -63,7 +68,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p release
-          tar -czf "release/omnipos-patch-${{ steps.meta.outputs.version }}.tar.gz" dist server.cjs package.json
+          tar -czf "release/omnipos-patch-${{ steps.meta.outputs.version }}.tar.gz" dist server.cjs server.jsc package.json
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

@@ -2461,6 +2461,7 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
   const validPatchTarGz = buildTarGz([
     { name: 'package.json', content: JSON.stringify({ name: 'omnipos', version: '1.2.0' }) },
     { name: 'server.cjs', content: 'module.exports = {};\n'.repeat(10) },
+    { name: 'server.jsc', content: 'MOCK_V8_BYTECODE_PAYLOAD' },
     { name: 'dist/index.html', content: '<html><body>v1.2.0</body></html>' },
   ]);
 
@@ -2675,6 +2676,7 @@ test('OmniPOS GitHub update checker validates repo/branch, blocks unsafe hosts, 
   assert.equal(applyJson.relaunchRequired, true);
   assert.equal(fs.existsSync(path.join(liveAppDir, 'dist', 'index.html')), true);
   assert.equal(fs.existsSync(path.join(liveAppDir, 'server.cjs')), true);
+  assert.equal(fs.existsSync(path.join(liveAppDir, 'server.jsc')), true);
 
   const dlRes = await fetch(
     `http://127.0.0.1:${port}/api/updates/download?repo=aymen%2Fomnipos&branch=main`,
@@ -4975,6 +4977,829 @@ test('OmniPOS universal cross-engine backup & restore supports portable .db expo
   assert.ok(translations.ar.set.importBackupInvalidExt.includes('.json'));
   assert.ok(translations.fr.set.importBackupInvalidExt.includes('.json'));
 });
+
+test('OmniPOS License Service: 10-day trial, clock-rollback & file-tamper protection, 4-anchor persistence (incl. Registry), and verify-only Ed25519 keys', async (t) => {
+  const crypto = await import('node:crypto');
+  const {
+    TRIAL_DURATION_DAYS,
+    TRIAL_DURATION_MS,
+    activateLicenseKey,
+    assertLicenseAllowsOperation,
+    clearLicenseMemoryCache,
+    getAppLicenseAnchorPath,
+    getLicenseStatus,
+    getServerFingerprint,
+    signPermanentLicenseKey,
+  } = await import('../server/licenseService.ts');
+
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-license-svc-'));
+  const osAnchorPath = path.join(tmpRoot, 'os-persist', 'omnipos-license-state.lic');
+  const dbPath1 = path.join(tmpRoot, 'install-1', 'omnipos.db');
+  const db1 = createDatabase(dbPath1);
+
+  t.after(async () => {
+    clearLicenseMemoryCache();
+    try {
+      await db1.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  let registryValue: string | undefined;
+  const registryAdapter = {
+    read: () => registryValue,
+    write: (serializedEnvelope: string) => {
+      registryValue = Buffer.from(serializedEnvelope, 'utf8').toString('base64url');
+    },
+  };
+
+  let fakeNow = Date.UTC(2026, 0, 1, 10, 0, 0);
+  let fakeMono = 1000;
+  const opts = {
+    nowFn: () => fakeNow,
+    monotonicNowFn: () => fakeMono,
+    osAnchorPath,
+    machineIdOverride: 'TEST-MACHINE-SERVER-01',
+    publicKeyPemOverride: publicKey,
+    registryAdapter,
+  };
+
+  // 1) Initial boot starts 10-day free trial and mirrors sealed state into all anchors incl. Registry
+  const st0 = await getLicenseStatus(db1, dbPath1, 'POS-MAIN', opts);
+  assert.equal(st0.mode, 'trial');
+  assert.equal(st0.isTrial, true);
+  assert.equal(st0.isLicensed, false);
+  assert.equal(st0.isBlocked, false);
+  assert.equal(st0.trialDaysTotal, TRIAL_DURATION_DAYS);
+  assert.equal(st0.trialDaysRemaining, 10);
+  assert.ok(st0.serverFingerprint.startsWith('OMNI-SRV-'));
+  assert.equal(st0.serverFingerprint, getServerFingerprint('TEST-MACHINE-SERVER-01'));
+  assert.ok(registryValue && registryValue.length > 20, '4th Registry anchor must be populated');
+
+  // 2) Advance 3 days -> 7 days remaining
+  fakeNow += 3 * 24 * 60 * 60 * 1000;
+  fakeMono += 3 * 24 * 60 * 60 * 1000;
+  const stDay3 = await getLicenseStatus(db1, dbPath1, 'POS-MAIN', opts);
+  assert.equal(stDay3.isTrial, true);
+  assert.equal(stDay3.trialDaysRemaining, 7);
+
+  // 3) Roll back system clock by 2 days -> must detect CLOCK_TAMPERED and block
+  fakeNow -= 2 * 24 * 60 * 60 * 1000;
+  const stRollback = await getLicenseStatus(db1, dbPath1, 'POS-MAIN', opts);
+  assert.equal(stRollback.mode, 'tampered');
+  assert.equal(stRollback.isBlocked, true);
+  assert.equal(stRollback.blockReason, 'CLOCK_TAMPERED');
+  await assert.rejects(
+    () => assertLicenseAllowsOperation(db1, dbPath1, 'POS-MAIN', opts),
+    /System date tampering detected/
+  );
+
+  // 4) Reinstalling on a fresh DB folder AND even deleting osAnchorPath MUST recover tamper state from 4th Registry anchor!
+  fakeNow += 2 * 24 * 60 * 60 * 1000; // restore clock forward
+  fs.rmSync(osAnchorPath, { force: true });
+  const dbPath2 = path.join(tmpRoot, 'install-2', 'omnipos.db');
+  const db2 = createDatabase(dbPath2);
+  t.after(async () => {
+    try {
+      await db2.close();
+    } catch {
+      // ignore
+    }
+  });
+  const stReinstall = await getLicenseStatus(db2, dbPath2, 'POS-MAIN', opts);
+  assert.equal(stReinstall.mode, 'tampered');
+  assert.equal(stReinstall.isBlocked, true);
+  assert.equal(stReinstall.trialStartedAt, st0.trialStartedAt);
+
+  // 5) Wrong machine key is rejected (403), tampered key is rejected (400)
+  const wrongKey = signPermanentLicenseKey(
+    privateKey,
+    { serverFingerprint: getServerFingerprint('DIFFERENT-SERVER-99'), maxDevices: 4, customerName: 'Other' },
+    fakeNow
+  );
+  await assert.rejects(
+    () => activateLicenseKey(db2, dbPath2, wrongKey.activationKey, 'POS-MAIN', opts),
+    /different server machine/
+  );
+  await assert.rejects(
+    () => activateLicenseKey(db2, dbPath2, `${wrongKey.activationKey}tamper`, 'POS-MAIN', opts),
+    /Invalid activation key/
+  );
+
+  // 6) Sign & activate offline permanent license for this server (unlocks tampered state forever)
+  const issued = signPermanentLicenseKey(
+    privateKey,
+    { serverFingerprint: stReinstall.serverFingerprint, maxDevices: 4, customerName: 'Supermarche Test' },
+    fakeNow
+  );
+  const activated = await activateLicenseKey(db2, dbPath2, issued.activationKey, 'POS-MAIN', opts);
+  assert.equal(activated.mode, 'licensed');
+  assert.equal(activated.isLicensed, true);
+  assert.equal(activated.isBlocked, false);
+  assert.equal(activated.maxDevices, 4);
+  assert.equal(activated.license?.customerName, 'Supermarche Test');
+
+  // Even 365 days later, OS anchor/DB/Registry keeps permanent license active
+  fakeNow += TRIAL_DURATION_MS * 40;
+  const stFuture = await getLicenseStatus(db2, dbPath2, 'POS-MAIN', opts);
+  assert.equal(stFuture.mode, 'licensed');
+  assert.equal(stFuture.isBlocked, false);
+
+  // Check file tampering detection on a fresh un-licensed installation
+  const dbPath3 = path.join(tmpRoot, 'install-3', 'omnipos.db');
+  const db3 = createDatabase(dbPath3);
+  t.after(async () => {
+    try {
+      await db3.close();
+    } catch {
+      // ignore
+    }
+  });
+  const opts3 = {
+    nowFn: () => fakeNow,
+    monotonicNowFn: () => fakeMono,
+    osAnchorPath: path.join(tmpRoot, 'os-persist-3', 'omnipos-license-state.lic'),
+    machineIdOverride: 'TEST-MACHINE-SERVER-03',
+    publicKeyPemOverride: publicKey,
+    registryAdapter: null,
+  };
+  await getLicenseStatus(db3, dbPath3, 'POS-MAIN', opts3);
+  fs.writeFileSync(getAppLicenseAnchorPath(dbPath3), '{"corrupted":true}', 'utf8');
+  const stCorrupted = await getLicenseStatus(db3, dbPath3, 'POS-MAIN', opts3);
+  assert.equal(stCorrupted.mode, 'tampered');
+  assert.equal(stCorrupted.blockReason, 'LICENSE_FILE_TAMPERED');
+});
+
+test('OmniPOS License HTTP/WS Integration: disabled client key issuer, offline activation, maxDevices enforcement, and device slot freeing', async (t) => {
+  const crypto = await import('node:crypto');
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { WebSocket } = await import('ws');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createRealtimeHub } = await import('../server/realtime.ts');
+  const {
+    clearLicenseMemoryCache,
+    getAppLicenseAnchorPath,
+    signPermanentLicenseKey,
+  } = await import('../server/licenseService.ts');
+
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const licenseOptions = { publicKeyPemOverride: publicKey, registryAdapter: null };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-license-http-'));
+  const dbPath = path.join(tmpDir, 'license-http.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const db = createDatabase(dbPath);
+  const cache = new PosCache();
+
+  const app = express();
+  app.use(express.json());
+  const httpServer = http.createServer(app);
+  const realtime = createRealtimeHub(httpServer, { db, dbPath, backupDir, licenseOptions });
+  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache, realtime, licenseOptions }));
+
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const port = (httpServer.address() as { port: number }).port;
+
+  t.after(async () => {
+    clearLicenseMemoryCache();
+    await realtime.close();
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await cache.close();
+    try {
+      await db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1) Bootstrap store admin & claim Company Admin
+  await svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Store Owner',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  const claimRes = await fetch(`http://127.0.0.1:${port}/api/company-admin/claim`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'compadmin', password: 'SuperAdminPass123!' }),
+  });
+  assert.equal(claimRes.status, 201);
+  const caClaim = (await claimRes.json()) as { token: string };
+
+  // 2) Verify trial status on /api/license/status
+  const trialRes = await fetch(`http://127.0.0.1:${port}/api/license/status`);
+  assert.equal(trialRes.status, 200);
+  const trialStatus = (await trialRes.json()) as {
+    mode: string;
+    isTrial: boolean;
+    trialDaysRemaining: number;
+    serverFingerprint: string;
+    maxDevices: number;
+    usedDevices: number;
+  };
+  assert.equal(trialStatus.mode, 'trial');
+  assert.equal(trialStatus.isTrial, true);
+  assert.equal(trialStatus.trialDaysRemaining, 10);
+  assert.equal(trialStatus.maxDevices, 4);
+
+  // 3) Client build MUST block in-app license issuance (403 LICENSE_ISSUER_DISABLED)
+  const issueRes = await fetch(`http://127.0.0.1:${port}/api/company-admin/license/issue`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${caClaim.token}`,
+    },
+    body: JSON.stringify({
+      serverFingerprint: trialStatus.serverFingerprint,
+      customerName: 'Magasin Central',
+      maxDevices: 4,
+    }),
+  });
+  assert.equal(issueRes.status, 403);
+  const issueErrJson = (await issueRes.json()) as { code?: string };
+  assert.equal(issueErrJson.code, 'LICENSE_ISSUER_DISABLED');
+
+  // Vendor generates key offline using private signing key
+  const issued = signPermanentLicenseKey(privateKey, {
+    serverFingerprint: trialStatus.serverFingerprint,
+    customerName: 'Magasin Central',
+    maxDevices: 4,
+    notes: '1 Server + 3 LAN Clients',
+  });
+  assert.equal(issued.payload.maxDevices, 4);
+  assert.ok(issued.activationKey.startsWith('OMNI1-'));
+
+  // Activate offline via public /api/license/activate endpoint
+  const actRes = await fetch(`http://127.0.0.1:${port}/api/license/activate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ activationKey: issued.activationKey }),
+  });
+  assert.equal(actRes.status, 200);
+  const actStatus = (await actRes.json()) as {
+    mode: string;
+    isLicensed: boolean;
+    maxDevices: number;
+    usedDevices: number;
+  };
+  assert.equal(actStatus.mode, 'licensed');
+  assert.equal(actStatus.isLicensed, true);
+  assert.equal(actStatus.maxDevices, 4);
+
+  // 4) Register/login 4 devices total (POS-MAIN + 3 Client PCs: POS-02, POS-03, POS-04)
+  const loginDevice = async (terminalId: string, terminalName: string) => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Terminal-Id': terminalId,
+        'X-Terminal-Name': terminalName,
+      },
+      body: JSON.stringify({ username: 'admin', password: 'StrongPassword123' }),
+    });
+    return { status: res.status, json: (await res.json()) as { error?: string; code?: string; token?: string } };
+  };
+
+  let mainToken = '';
+  for (const [id, name] of [
+    ['POS-MAIN', 'Serveur Principal'],
+    ['POS-02', 'Caisse 2'],
+    ['POS-03', 'Caisse 3'],
+    ['POS-04', 'Caisse 4'],
+  ]) {
+    const r = await loginDevice(id, name);
+    assert.equal(r.status, 200, `Device ${id} should be within 4-device quota`);
+    assert.ok(r.json.token);
+    if (id === 'POS-MAIN') mainToken = r.json.token;
+  }
+
+  // 5) Adding or connecting a 5th device (POS-05) MUST be blocked with DEVICE_LIMIT_REACHED
+  const create5th = await fetch(`http://127.0.0.1:${port}/api/company-admin/terminals`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${caClaim.token}`,
+    },
+    body: JSON.stringify({
+      terminal_code: 'POS-05',
+      name: 'Caisse 5',
+      device_role: 'client',
+      is_active: 1,
+    }),
+  });
+  assert.equal(create5th.status, 403);
+  const create5thJson = (await create5th.json()) as { code?: string; error?: string };
+  assert.equal(create5thJson.code, 'DEVICE_LIMIT_REACHED');
+
+  const login5th = await loginDevice('POS-05', 'Caisse 5');
+  assert.equal(login5th.status, 403);
+  assert.equal(login5th.json.code, 'DEVICE_LIMIT_REACHED');
+
+  const status5thRes = await fetch(`http://127.0.0.1:${port}/api/license/status`, {
+    headers: { 'X-Terminal-Id': 'POS-05' },
+  });
+  const status5th = (await status5thRes.json()) as {
+    usedDevices: number;
+    maxDevices: number;
+    currentTerminalAllowed: boolean;
+    blockReason: string | null;
+  };
+  assert.equal(status5th.usedDevices, 4);
+  assert.equal(status5th.maxDevices, 4);
+  assert.equal(status5th.currentTerminalAllowed, false);
+  assert.equal(status5th.blockReason, 'DEVICE_LIMIT_REACHED');
+
+  // WebSocket upgrade from 5th device must also be rejected cleanly
+  await assert.rejects(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(mainToken)}&terminalId=POS-05`
+        );
+        ws.on('open', () => {
+          ws.close();
+          resolve();
+        });
+        ws.on('error', (err) => reject(err));
+        ws.on('unexpected-response', (_req, res) => {
+          reject(new Error(`WS_REJECTED_${res.statusCode}`));
+        });
+      }),
+    /WS_REJECTED_403/
+  );
+
+  // 6) Company Admin overview lists license + 4 devices; removing POS-04 frees 1 slot WITHOUT losing permanent license
+  const ovRes = await fetch(`http://127.0.0.1:${port}/api/company-admin/overview`, {
+    headers: { Authorization: `Bearer ${caClaim.token}` },
+  });
+  assert.equal(ovRes.status, 200);
+  const ov = (await ovRes.json()) as {
+    terminals: Array<{ id: number; terminal_code: string }>;
+    license: { isLicensed: boolean; maxDevices: number; usedDevices: number };
+  };
+  assert.equal(ov.license.isLicensed, true);
+  assert.equal(ov.license.usedDevices, 4);
+  const pos4 = ov.terminals.find((term) => term.terminal_code === 'POS-04');
+  assert.ok(pos4);
+
+  const delPos4 = await fetch(`http://127.0.0.1:${port}/api/company-admin/terminals/${pos4.id}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${caClaim.token}` },
+  });
+  assert.equal(delPos4.status, 200);
+
+  // Permanent license stays active and 5th device (POS-05) can now connect cleanly
+  const login5thAfterFree = await loginDevice('POS-05', 'Caisse 5');
+  assert.equal(login5thAfterFree.status, 200);
+  assert.ok(login5thAfterFree.json.token);
+
+  const afterFreeStatus = (await (await fetch(`http://127.0.0.1:${port}/api/license/status`)).json()) as {
+    isLicensed: boolean;
+    usedDevices: number;
+    maxDevices: number;
+  };
+  assert.equal(afterFreeStatus.isLicensed, true);
+  assert.equal(afterFreeStatus.usedDevices, 4);
+  assert.equal(afterFreeStatus.maxDevices, 4);
+
+  // 7) Verify expired/tampered trial blocks /api/auth/login with 403 LICENSE_FILE_TAMPERED
+  const expiredDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-license-expired-'));
+  const expiredDbPath = path.join(expiredDir, 'expired.db');
+  const expiredDb = createDatabase(expiredDbPath);
+  const expiredCache = new PosCache();
+  const expiredApp = express();
+  expiredApp.use(express.json());
+  expiredApp.use(
+    '/api',
+    createApiRouter({
+      db: expiredDb,
+      dbPath: expiredDbPath,
+      backupDir: path.join(expiredDir, 'b'),
+      cache: expiredCache,
+      licenseOptions,
+    })
+  );
+  const expiredServer = http.createServer(expiredApp);
+  await new Promise<void>((resolve) => expiredServer.listen(0, '127.0.0.1', resolve));
+  const expiredPort = (expiredServer.address() as { port: number }).port;
+  t.after(async () => {
+    await new Promise<void>((resolve) => expiredServer.close(() => resolve()));
+    await expiredCache.close();
+    try {
+      await expiredDb.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(expiredDir, { recursive: true, force: true });
+  });
+
+  await svc.bootstrapAdmin(expiredDb, {
+    username: 'admin',
+    full_name: 'Expired Store',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  await fetch(`http://127.0.0.1:${expiredPort}/api/company-admin/claim`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'compadmin', password: 'SuperAdminPass123!' }),
+  });
+  await fetch(`http://127.0.0.1:${expiredPort}/api/license/status`);
+  fs.writeFileSync(getAppLicenseAnchorPath(expiredDbPath), '{"tampered":true}', 'utf8');
+
+  const blockedLogin = await fetch(`http://127.0.0.1:${expiredPort}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: 'StrongPassword123' }),
+  });
+  assert.equal(blockedLogin.status, 403);
+  const blockedJson = (await blockedLogin.json()) as { code?: string };
+  assert.equal(blockedJson.code, 'LICENSE_FILE_TAMPERED');
+
+  // Verify bilingual translations exist
+  assert.ok(translations.ar.companyAdmin.license.activateBtn.length > 0);
+  assert.ok(translations.fr.companyAdmin.license.activateBtn.length > 0);
+  assert.ok(translations.ar.companyAdmin.license.storeGateDeviceLimitDesc.includes('{used}'));
+  assert.ok(translations.fr.companyAdmin.license.storeGateDeviceLimitDesc.includes('{used}'));
+  assert.ok(translations.ar.companyAdmin.license.storeGateDeviceIdentityDesc.length > 10);
+  assert.ok(translations.fr.companyAdmin.license.storeGateDeviceIdentityDesc.length > 10);
+});
+
+test('OmniPOS Security Hardening: V8 bytecode compilation (server.jsc), loader tamper rejection, and standalone CLI issuer', async (t) => {
+  const { execFileSync, spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const { activateLicenseKey, clearLicenseMemoryCache, getLicenseStatus } = await import(
+    '../server/licenseService.ts'
+  );
+
+  const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const jscPath = path.join(projectRoot, 'server.jsc');
+  const cjsPath = path.join(projectRoot, 'server.cjs');
+
+  // 1) Compile backend to V8 bytecode
+  execFileSync(process.execPath, [path.join(projectRoot, 'scripts', 'build-bytecode.mjs')], {
+    cwd: projectRoot,
+    stdio: 'pipe',
+  });
+
+  assert.equal(fs.existsSync(jscPath), true, 'server.jsc must be produced');
+  assert.equal(fs.existsSync(cjsPath), true, 'server.cjs loader must be produced');
+  assert.equal(
+    fs.existsSync(path.join(projectRoot, 'dist-server')),
+    false,
+    'Temporary dist-server JS bundle must be removed after bytecode build'
+  );
+
+  const jscBytes = fs.readFileSync(jscPath);
+  const cjsText = fs.readFileSync(cjsPath, 'utf8');
+  assert.ok(jscBytes.length > 200_000, 'server.jsc must hold full compiled V8 bytecode');
+  assert.ok(cjsText.length < 2048, 'server.cjs must stay a tiny loader wrapper');
+  assert.equal(cjsText.includes('INTERNAL_ANCHOR_PEPPER'), false);
+  assert.equal(cjsText.includes('signPermanentLicenseKey'), false);
+
+  // 2) Execute compiled V8 bytecode in a fresh Node process and confirm exported API
+  const runValid = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      "const m = require('./server.cjs'); if (typeof m.startServer !== 'function' || typeof m.isAllowedLanOrigin !== 'function') process.exit(2); if (!m.isAllowedLanOrigin('http://192.168.1.10:3000')) process.exit(3);",
+    ],
+    {
+      cwd: projectRoot,
+      env: { ...process.env, OMNIPOS_NO_LISTEN: '1' },
+      encoding: 'utf8',
+    }
+  );
+  assert.equal(runValid.status, 0, `Bytecode execution failed: ${runValid.stderr}`);
+
+  // 3) Tampering 1 byte of server.jsc MUST fail integrity check and refuse execution
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-jsc-tamper-'));
+  t.after(() => {
+    clearLicenseMemoryCache();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+  fs.copyFileSync(cjsPath, path.join(tmpDir, 'server.cjs'));
+  const tamperedJsc = Buffer.from(jscBytes);
+  tamperedJsc[tamperedJsc.length - 10] ^= 0xff;
+  fs.writeFileSync(path.join(tmpDir, 'server.jsc'), tamperedJsc);
+
+  const runTampered = spawnSync(process.execPath, ['-e', "require('./server.cjs')"], {
+    cwd: tmpDir,
+    env: { ...process.env, OMNIPOS_NO_LISTEN: '1' },
+    encoding: 'utf8',
+  });
+  assert.notEqual(runTampered.status, 0, 'Tampered server.jsc must be rejected');
+
+  // 4) Standalone vendor CLI check: issue & verify v2 OMNI-ID license binding both Hardware Fingerprint and Device Public Key
+  const vendorPrivPath = path.join(projectRoot, 'vendor-secrets', 'omnipos-vendor-private.pem');
+  if (fs.existsSync(vendorPrivPath)) {
+    const cliDbPath = path.join(tmpDir, 'cli.db');
+    const cliDb = createDatabase(cliDbPath);
+    t.after(async () => {
+      try {
+        await cliDb.close();
+      } catch {
+        // ignore
+      }
+    });
+    const cliOpts = {
+      machineIdOverride: 'CLI-TEST-MACHINE',
+      osAnchorPath: path.join(tmpDir, 'os.lic'),
+      osKeyDir: path.join(tmpDir, 'keys'),
+      registryAdapter: null,
+    };
+    const preStatus = await getLicenseStatus(cliDb, cliDbPath, 'POS-MAIN', cliOpts);
+    assert.ok(preStatus.serverRegistrationCode.startsWith('OMNI-ID-'));
+    assert.ok(preStatus.deviceKeyId.startsWith('DK-'));
+
+    const issueOut = execFileSync(
+      process.execPath,
+      [
+        path.join(projectRoot, 'scripts', 'license-tool.mjs'),
+        'issue',
+        '--device-id',
+        preStatus.serverRegistrationCode,
+        '--max-devices',
+        '6',
+        '--customer',
+        'CLI Test Store',
+      ],
+      { cwd: projectRoot, encoding: 'utf8' }
+    );
+    assert.ok(issueOut.includes('License Version: v2'));
+    assert.ok(issueOut.includes(preStatus.deviceKeyId));
+    const keyMatch = issueOut.match(/(OMNI1-[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/);
+    assert.ok(keyMatch?.[1], 'Standalone CLI must emit OMNI1 activation key');
+
+    const verifyOut = execFileSync(
+      process.execPath,
+      [
+        path.join(projectRoot, 'scripts', 'license-tool.mjs'),
+        'verify',
+        '--license',
+        keyMatch[1],
+        '--device-id',
+        preStatus.serverRegistrationCode,
+      ],
+      { cwd: projectRoot, encoding: 'utf8' }
+    );
+    assert.ok(verifyOut.includes('Valid permanent OmniPOS license'));
+
+    const activated = await activateLicenseKey(cliDb, cliDbPath, keyMatch[1], 'POS-MAIN', cliOpts);
+    assert.equal(activated.isLicensed, true);
+    assert.equal(activated.maxDevices, 6);
+    assert.equal(activated.license?.customerName, 'CLI Test Store');
+    assert.equal(activated.license?.deviceKeyId, preStatus.deviceKeyId);
+    assert.ok(activated.license?.devicePublicKeyHash);
+  } else {
+    const helpOut = execFileSync(process.execPath, [path.join(projectRoot, 'scripts', 'license-tool.mjs'), 'help'], {
+      cwd: projectRoot,
+      encoding: 'utf8',
+    });
+    assert.ok(helpOut.includes('OmniPOS Standalone License Generator'));
+  }
+});
+
+test('OmniPOS Device Cryptographic Identity: TPM/CNG challenge-response, DPAPI sealing, and clone rejection even with spoofed hardware fingerprint', async (t) => {
+  const crypto = await import('node:crypto');
+  const {
+    normalizeEccPublicBlobToSpkiB64,
+    verifyChallengeSignature,
+  } = await import('../server/deviceIdentity.ts');
+  const {
+    activateLicenseKey,
+    assertLicenseAllowsOperation,
+    clearLicenseMemoryCache,
+    getAppLicenseAnchorPath,
+    getLicenseStatus,
+    signPermanentLicenseKey,
+  } = await import('../server/licenseService.ts');
+
+  const { publicKey: vendorPub, privateKey: vendorPriv } = crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+
+  const makeMockTpmDevice = (backend: 'windows-cng-tpm' | 'windows-cng-software', forged = false) => {
+    const pair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const spkiB64 = pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url');
+    return {
+      spkiB64,
+      adapter: {
+        getIdentityWithProof(challengeBytes: Buffer) {
+          const signer = crypto.createSign('sha256');
+          signer.update(challengeBytes);
+          signer.end();
+          const sig = signer.sign({ key: pair.privateKey, dsaEncoding: 'ieee-p1363' });
+          if (forged) sig[0] ^= 0xff;
+          return {
+            devicePublicKeySpkiB64: spkiB64,
+            signatureIeeeP1363: sig,
+            backend,
+            tpmHardwareBacked: backend === 'windows-cng-tpm',
+          };
+        },
+      },
+    };
+  };
+
+  const makeMockDpapi = (secret: string) => ({
+    protectCalls: 0,
+    unprotectCalls: 0,
+    protect(plainUtf8: string, entropy: string) {
+      this.protectCalls += 1;
+      const key = crypto.createHash('sha256').update(`${secret}|${entropy}`).digest();
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+      const enc = Buffer.concat([cipher.update(plainUtf8, 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return JSON.stringify({
+        fmt: 'windows-dpapi',
+        blob: Buffer.concat([iv, tag, enc]).toString('base64'),
+      });
+    },
+    unprotect(sealedJson: string, entropy: string) {
+      this.unprotectCalls += 1;
+      try {
+        const parsed = JSON.parse(sealedJson) as { fmt?: string; blob?: string };
+        if (parsed.fmt !== 'windows-dpapi' || !parsed.blob) return null;
+        const raw = Buffer.from(parsed.blob, 'base64');
+        const key = crypto.createHash('sha256').update(`${secret}|${entropy}`).digest();
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12));
+        decipher.setAuthTag(raw.subarray(12, 28));
+        return Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8');
+      } catch {
+        return null;
+      }
+    },
+  });
+
+  // 1) Verify BCRYPT_ECCKEY_BLOB -> SPKI DER conversion produces valid P-256 verifier
+  const testEc = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const jwk = testEc.publicKey.export({ format: 'jwk' }) as { x: string; y: string };
+  const fakeCngBlob = Buffer.concat([
+    Buffer.from('ECK1', 'ascii'),
+    Buffer.from([0x20, 0x00, 0x00, 0x00]),
+    Buffer.from(jwk.x, 'base64url'),
+    Buffer.from(jwk.y, 'base64url'),
+  ]);
+  const convertedSpki = normalizeEccPublicBlobToSpkiB64(fakeCngBlob);
+  const cngChallenge = crypto.randomBytes(32);
+  const cngSig = crypto.sign('sha256', cngChallenge, { key: testEc.privateKey, dsaEncoding: 'ieee-p1363' });
+  assert.equal(verifyChallengeSignature(convertedSpki, cngChallenge, cngSig), true);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-devid-'));
+  const dbPathA = path.join(tmpRoot, 'machine-a', 'omnipos.db');
+  const osAnchorA = path.join(tmpRoot, 'machine-a-os', 'omnipos-license-state.lic');
+  const dbA = createDatabase(dbPathA);
+
+  t.after(async () => {
+    clearLicenseMemoryCache();
+    try {
+      await dbA.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  const tpmA = makeMockTpmDevice('windows-cng-tpm');
+  const dpapiA = makeMockDpapi('TPM-DPAPI-MASTER-SECRET-A');
+  let regA: string | undefined;
+  const regAdapterA = {
+    read: () => regA,
+    write: (s: string) => {
+      regA = s;
+    },
+  };
+
+  const optsA = {
+    machineIdOverride: 'SPOOFABLE-HW-FP-001',
+    publicKeyPemOverride: vendorPub,
+    osAnchorPath: osAnchorA,
+    registryAdapter: regAdapterA,
+    deviceCryptoAdapter: tpmA.adapter,
+    dpapiAdapter: dpapiA,
+  };
+
+  // 2) Machine A activates using v2 OMNI-ID license bound to TPM A's public key
+  const statusA0 = await getLicenseStatus(dbA, dbPathA, 'POS-MAIN', optsA);
+  assert.equal(statusA0.deviceIdentityVerified, true);
+  assert.equal(statusA0.tpmHardwareBacked, true);
+  assert.equal(statusA0.dpapiProtected, true);
+  assert.ok(statusA0.serverRegistrationCode.startsWith('OMNI-ID-'));
+  assert.ok(dpapiA.protectCalls >= 1);
+
+  const v2License = signPermanentLicenseKey(vendorPriv, {
+    serverRegistrationCode: statusA0.serverRegistrationCode,
+    maxDevices: 4,
+    customerName: 'TPM Protected Pharmacy',
+  });
+  assert.ok(v2License.payload.deviceKeyId);
+  assert.ok(v2License.payload.devicePublicKeyHash);
+
+  const activatedA = await activateLicenseKey(dbA, dbPathA, v2License.activationKey, 'POS-MAIN', optsA);
+  assert.equal(activatedA.isLicensed, true);
+  assert.equal(activatedA.tpmHardwareBacked, true);
+  assert.equal(activatedA.license?.deviceKeyId, statusA0.deviceKeyId);
+
+  // Verify raw anchor files & registry blob are DPAPI-encrypted (do NOT contain plaintext JSON keys)
+  const rawAppLic = fs.readFileSync(getAppLicenseAnchorPath(dbPathA), 'utf8');
+  assert.ok(rawAppLic.includes('"windows-dpapi"'));
+  assert.equal(rawAppLic.includes('TPM Protected Pharmacy'), false);
+  assert.ok(regA && regA.includes('"windows-dpapi"'));
+
+  // 3) CLONE ATTACK SIMULATION:
+  // Attacker copies ALL files (DB, app .lic, OS .lic, Registry blob) to Machine B AND even spoofs identical hardware fingerprint!
+  // Machine B does NOT have Machine A's TPM private key or Machine A's DPAPI local machine key.
+  const dbPathB = path.join(tmpRoot, 'machine-b-cloned', 'omnipos.db');
+  const osAnchorB = path.join(tmpRoot, 'machine-b-os', 'omnipos-license-state.lic');
+  fs.mkdirSync(path.dirname(dbPathB), { recursive: true });
+  fs.mkdirSync(path.dirname(osAnchorB), { recursive: true });
+  await dbA.close(); // flush SQLite file cleanly before copying
+  fs.copyFileSync(dbPathA, dbPathB);
+  fs.copyFileSync(getAppLicenseAnchorPath(dbPathA), getAppLicenseAnchorPath(dbPathB));
+  fs.copyFileSync(osAnchorA, osAnchorB);
+  const dbB = createDatabase(dbPathB);
+  t.after(async () => {
+    try {
+      await dbB.close();
+    } catch {
+      // ignore
+    }
+  });
+
+  const tpmB = makeMockTpmDevice('windows-cng-tpm'); // Different ECDSA hardware identity!
+  const dpapiB = makeMockDpapi('DIFFERENT-MACHINE-DPAPI-SECRET-B');
+  let regB = regA; // Even copied Registry StateBlob!
+  const regAdapterB = {
+    read: () => regB,
+    write: (s: string) => {
+      regB = s;
+    },
+  };
+
+  const optsB = {
+    machineIdOverride: 'SPOOFABLE-HW-FP-001', // Spoofed identical hardware fingerprint!
+    publicKeyPemOverride: vendorPub,
+    osAnchorPath: osAnchorB,
+    registryAdapter: regAdapterB,
+    deviceCryptoAdapter: tpmB.adapter,
+    dpapiAdapter: dpapiB,
+  };
+
+  const clonedStatus = await getLicenseStatus(dbB, dbPathB, 'POS-MAIN', optsB);
+  assert.equal(clonedStatus.isLicensed, false, 'Cloned installation must NEVER be licensed on Machine B');
+  assert.equal(clonedStatus.isBlocked, true);
+  assert.equal(clonedStatus.mode, 'tampered');
+  await assert.rejects(() => assertLicenseAllowsOperation(dbB, dbPathB, 'POS-MAIN', optsB));
+
+  // Even trying to re-enter Machine A's v2 license key on Machine B MUST fail DEVICE_IDENTITY_MISMATCH
+  await assert.rejects(
+    () => activateLicenseKey(dbB, dbPathB, v2License.activationKey, 'POS-MAIN', optsB),
+    /TPM\/CNG/
+  );
+
+  // 4) Forged/invalid live proof-of-possession signature MUST immediately fail with DEVICE_IDENTITY_MISMATCH
+  const forgedTpm = makeMockTpmDevice('windows-cng-software', true);
+  const dbPathForged = path.join(tmpRoot, 'forged', 'omnipos.db');
+  const dbForged = createDatabase(dbPathForged);
+  t.after(async () => {
+    try {
+      await dbForged.close();
+    } catch {
+      // ignore
+    }
+  });
+  const forgedStatus = await getLicenseStatus(dbForged, dbPathForged, 'POS-MAIN', {
+    machineIdOverride: 'FORGED-CHALLENGE-MACHINE',
+    publicKeyPemOverride: vendorPub,
+    osAnchorPath: path.join(tmpRoot, 'forged-os', 'omnipos-license-state.lic'),
+    registryAdapter: null,
+    deviceCryptoAdapter: forgedTpm.adapter,
+    dpapiAdapter: dpapiA,
+  });
+  assert.equal(forgedStatus.deviceIdentityVerified, false);
+  assert.equal(forgedStatus.mode, 'tampered');
+  assert.equal(forgedStatus.blockReason, 'DEVICE_IDENTITY_MISMATCH');
+});
+
+
+
 
 
 

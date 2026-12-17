@@ -34,6 +34,8 @@ const PUBLIC_STORE_PATHS = new Set([
   '/setup/bootstrap',
   '/setup/status',
   '/health',
+  '/license/status',
+  '/license/activate',
 ]);
 
 const PUBLIC_COMPANY_ADMIN_PATHS = new Set(['/status', '/claim', '/login']);

@@ -506,6 +506,7 @@ function sanitizePatchEntryPath(rawPath: string): string {
   const allowed =
     normalized === 'package.json' ||
     normalized === 'server.cjs' ||
+    normalized === 'server.jsc' ||
     normalized === 'dist' ||
     normalized.startsWith('dist/');
   if (!allowed) {

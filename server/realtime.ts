@@ -171,51 +171,76 @@ export function createRealtimeHub(httpServer: http.Server, _ctx?: DbContext): Re
       const terminalName =
         parsed.searchParams.get('terminalName')?.trim().slice(0, 60) || 'Caisse Principale';
 
-      wss.handleUpgrade(req, socket, head, (ws) => {
-        if (isClosing) {
-          ws.terminate();
+      const completeUpgrade = () => {
+        if (isClosing || socket.destroyed) {
+          socket.destroy();
           return;
         }
-        const client: ConnectedClient = {
-          ws,
-          userId: payload.userId,
-          username: payload.username,
-          terminalId,
-          terminalName,
-          isAlive: true,
-        };
-        clients.add(client);
-
-        ws.on('pong', () => {
-          client.isAlive = true;
-        });
-
-        ws.on('close', () => {
-          clients.delete(client);
-          if (!isClosing) {
-            broadcast('terminals:updated', { terminalId });
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          if (isClosing) {
+            ws.terminate();
+            return;
           }
+          const client: ConnectedClient = {
+            ws,
+            userId: payload.userId,
+            username: payload.username,
+            terminalId,
+            terminalName,
+            isAlive: true,
+          };
+          clients.add(client);
+
+          ws.on('pong', () => {
+            client.isAlive = true;
+          });
+
+          ws.on('close', () => {
+            clients.delete(client);
+            if (!isClosing) {
+              broadcast('terminals:updated', { terminalId });
+            }
+          });
+
+          ws.on('error', () => {
+            dropClient(client, true);
+          });
+
+          try {
+            ws.send(
+              JSON.stringify({
+                event: 'connected',
+                timestamp: new Date().toISOString(),
+                terminalId,
+              } satisfies RealtimeMessage)
+            );
+          } catch {
+            dropClient(client, true);
+            return;
+          }
+
+          broadcast('terminals:updated', { terminalId, actorName: payload.username });
         });
+      };
 
-        ws.on('error', () => {
-          dropClient(client, true);
-        });
+      if (_ctx) {
+        void import('./licenseService.ts')
+          .then(({ assertLicenseAllowsOperation }) =>
+            assertLicenseAllowsOperation(_ctx.db, _ctx.dbPath, terminalId, _ctx.licenseOptions)
+          )
+          .then(() => {
+            completeUpgrade();
+          })
+          .catch(() => {
+            if (!socket.destroyed) {
+              socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+              socket.destroy();
+            }
+          });
+        return;
+      }
 
-        try {
-          ws.send(
-            JSON.stringify({
-              event: 'connected',
-              timestamp: new Date().toISOString(),
-              terminalId,
-            } satisfies RealtimeMessage)
-          );
-        } catch {
-          dropClient(client, true);
-          return;
-        }
-
-        broadcast('terminals:updated', { terminalId, actorName: payload.username });
-      });
+      completeUpgrade();
     } catch {
       socket.destroy();
     }
