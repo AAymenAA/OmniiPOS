@@ -1364,7 +1364,147 @@ export function createApiRouter(ctx: DbContext) {
         actorName: req.currentUser!.full_name,
         entityId: session.id,
       });
+      if (session.destination_cash_box_id) {
+        ctx.realtime?.broadcast('cash_box:changed', {
+          terminalId: session.terminal_id,
+          actorName: req.currentUser!.full_name,
+          entityId: session.destination_cash_box_id,
+        });
+      }
       res.json(session);
+    })
+  );
+
+  // Cash Boxes Management (Immutable Ledger)
+  router.get(
+    '/cash-boxes/active',
+    requireAuth,
+    asyncHandler(async (_req, res) => {
+      res.json(await svc.listActiveCashBoxes(ctx.db));
+    })
+  );
+
+  router.get(
+    '/cash-boxes/stats',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const cashBoxId = req.query.cashBoxId ? Number.parseInt(String(req.query.cashBoxId), 10) : null;
+      res.json(
+        await svc.getCashBoxesStats(ctx.db, {
+          cashBoxId: cashBoxId && Number.isInteger(cashBoxId) && cashBoxId > 0 ? cashBoxId : null,
+          txType: req.query.txType ? String(req.query.txType) : null,
+          startDate: req.query.startDate ? String(req.query.startDate) : null,
+          endDate: req.query.endDate ? String(req.query.endDate) : null,
+        })
+      );
+    })
+  );
+
+  router.get(
+    '/cash-boxes/transactions',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const cashBoxId = req.query.cashBoxId ? Number.parseInt(String(req.query.cashBoxId), 10) : null;
+      res.json(
+        await svc.listCashBoxTransactions(ctx.db, {
+          cashBoxId: cashBoxId && Number.isInteger(cashBoxId) && cashBoxId > 0 ? cashBoxId : null,
+          txType: req.query.txType ? String(req.query.txType) : null,
+          startDate: req.query.startDate ? String(req.query.startDate) : null,
+          endDate: req.query.endDate ? String(req.query.endDate) : null,
+          page: req.query.page ? Number(req.query.page) : 1,
+          pageSize: req.query.pageSize ? Number(req.query.pageSize) : 50,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/cash-boxes/transfer',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const result = await svc.transferBetweenCashBoxes(ctx.db, req.currentUser!, req.body || {});
+      ctx.realtime?.broadcast('cash_box:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: result.transfer_group_id,
+      });
+      res.status(201).json(result);
+    })
+  );
+
+  router.get(
+    '/cash-boxes',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (_req, res) => {
+      res.json(await svc.listCashBoxes(ctx.db));
+    })
+  );
+
+  router.post(
+    '/cash-boxes',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const created = await svc.createCashBox(ctx.db, req.currentUser!, req.body || {});
+      ctx.realtime?.broadcast('cash_box:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: created.id,
+      });
+      res.status(201).json(created);
+    })
+  );
+
+  const handleUpdateCashBox = asyncHandler(async (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (Number.isNaN(id)) throw new AppError(400, 'Invalid cash box ID');
+    const updated = await svc.updateCashBox(ctx.db, req.currentUser!, id, req.body || {});
+    ctx.realtime?.broadcast('cash_box:changed', {
+      terminalId: req.terminalContext?.terminalId,
+      actorName: req.currentUser!.full_name,
+      entityId: updated.id,
+    });
+    res.json(updated);
+  });
+
+  router.put('/cash-boxes/:id', requireAuth, requireAdmin, handleUpdateCashBox);
+  router.patch('/cash-boxes/:id', requireAuth, requireAdmin, handleUpdateCashBox);
+
+  router.post(
+    '/cash-boxes/:id/deposit',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid cash box ID');
+      const result = await svc.depositToCashBox(ctx.db, req.currentUser!, id, req.body || {});
+      ctx.realtime?.broadcast('cash_box:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.status(201).json(result);
+    })
+  );
+
+  router.post(
+    '/cash-boxes/:id/withdraw',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid cash box ID');
+      const result = await svc.withdrawFromCashBox(ctx.db, req.currentUser!, id, req.body || {});
+      ctx.realtime?.broadcast('cash_box:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.status(201).json(result);
     })
   );
 
@@ -1535,6 +1675,13 @@ export function createApiRouter(ctx: DbContext) {
         actorName: req.currentUser!.full_name,
         entityId: id,
       });
+      if ((payment as { cash_box_id?: number | null })?.cash_box_id) {
+        ctx.realtime?.broadcast('cash_box:changed', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+          entityId: (payment as { cash_box_id?: number | null }).cash_box_id!,
+        });
+      }
       res.status(201).json(payment);
     })
   );
@@ -1578,6 +1725,13 @@ export function createApiRouter(ctx: DbContext) {
         actorName: req.currentUser!.full_name,
         entityId: (purchase as { id?: number }).id,
       });
+      if ((purchase as { cash_box_id?: number | null })?.cash_box_id) {
+        ctx.realtime?.broadcast('cash_box:changed', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+          entityId: (purchase as { cash_box_id?: number | null }).cash_box_id!,
+        });
+      }
       res.status(201).json(purchase);
     })
   );
@@ -1610,6 +1764,13 @@ export function createApiRouter(ctx: DbContext) {
         terminalId: req.terminalContext?.terminalId,
         actorName: req.currentUser!.full_name,
       });
+      if ((created as { cash_box_id?: number | null })?.cash_box_id) {
+        ctx.realtime?.broadcast('cash_box:changed', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+          entityId: (created as { cash_box_id?: number | null }).cash_box_id!,
+        });
+      }
       res.status(201).json(created);
     })
   );

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Layout, type NavPage } from './components/Layout';
 import { AuthScreen } from './pages/AuthScreen';
+import { CashBoxesPage } from './pages/CashBoxesPage';
 import { CashRegisterPage } from './pages/CashRegisterPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { ExpensesPage } from './pages/ExpensesPage';
@@ -128,6 +129,8 @@ const OmniPOSRouter: React.FC = () => {
         return <ExpensesPage />;
       case 'cashRegister':
         return <CashRegisterPage />;
+      case 'cashBoxes':
+        return <CashBoxesPage />;
       case 'reports':
         return <ReportsPage />;
       case 'users':

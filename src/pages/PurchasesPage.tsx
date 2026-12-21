@@ -3,7 +3,7 @@ import { Barcode, Eye, Plus, Search, Trash2, X } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
-import type { Category, Product, PurchaseInvoice, Supplier } from '../types/omnipos';
+import type { CashBox, Category, Product, PurchaseInvoice, Supplier } from '../types/omnipos';
 import {
   centsToInput,
   formatDZD,
@@ -22,6 +22,7 @@ export const PurchasesPage: React.FC = () => {
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
+  const [activeCashBoxes, setActiveCashBoxes] = useState<CashBox[]>([]);
   const [detail, setDetail] = useState<PurchaseInvoice | null>(null);
   const [showCreate, setShowCreate] = useState(false);
 
@@ -29,7 +30,8 @@ export const PurchasesPage: React.FC = () => {
   const [supplierRef, setSupplierRef] = useState('');
   const [invoiceDate, setInvoiceDate] = useState(todayDateInput());
   const [paidAmount, setPaidAmount] = useState('');
-  const [payFromCash, setPayFromCash] = useState(true);
+  const [paymentSource, setPaymentSource] = useState<'register' | 'cashBox' | 'none'>('register');
+  const [cashBoxId, setCashBoxId] = useState('');
   const [notes, setNotes] = useState('');
 
   const [productSearch, setProductSearch] = useState('');
@@ -46,16 +48,18 @@ export const PurchasesPage: React.FC = () => {
 
   const loadData = useCallback(async () => {
     try {
-      const [purList, supList, prodList, catList] = await Promise.all([
+      const [purList, supList, prodList, catList, boxList] = await Promise.all([
         apiRequest<PurchaseInvoice[]>('/purchases'),
         apiRequest<Supplier[]>('/suppliers'),
         apiRequest<Product[]>('/products?active=true'),
         apiRequest<Category[]>('/categories'),
+        apiRequest<CashBox[]>('/cash-boxes/active').catch(() => [] as CashBox[]),
       ]);
       setPurchases(purList);
       setSuppliers(supList);
       setProducts(prodList);
       setCategories(catList);
+      setActiveCashBoxes(boxList);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load purchases');
     }
@@ -222,6 +226,11 @@ export const PurchasesPage: React.FC = () => {
       notify('error', paidErr);
       return;
     }
+    const paidCents = inputToCents(paidAmount);
+    if (paidCents > 0 && paymentSource === 'cashBox' && !cashBoxId) {
+      notify('error', t.cash.selectCashBox);
+      return;
+    }
     try {
       await apiRequest('/purchases', {
         method: 'POST',
@@ -229,8 +238,9 @@ export const PurchasesPage: React.FC = () => {
           supplier_id: Number(supplierId),
           supplier_ref: supplierRef.trim() || null,
           invoice_date: invoiceDate,
-          paid_cents: inputToCents(paidAmount),
-          pay_from_cash_register: payFromCash,
+          paid_cents: paidCents,
+          pay_from_cash_register: paymentSource === 'register',
+          cash_box_id: paymentSource === 'cashBox' && cashBoxId ? Number(cashBoxId) : null,
           notes,
           items: items.map((it) => ({
             product_id: it.product.id,
@@ -244,6 +254,8 @@ export const PurchasesPage: React.FC = () => {
       setSupplierId('');
       setSupplierRef('');
       setPaidAmount('');
+      setPaymentSource('register');
+      setCashBoxId('');
       setLineQty('');
       setLineCost('');
       setSelectedProdId('');
@@ -277,6 +289,8 @@ export const PurchasesPage: React.FC = () => {
               setLineQty('');
               setLineCost('');
               setPaidAmount('');
+              setPaymentSource('register');
+              setCashBoxId(activeCashBoxes[0] ? String(activeCashBoxes[0].id) : '');
               setSupplierId('');
               setSupplierRef('');
               setInvoiceDate(todayDateInput());
@@ -592,15 +606,43 @@ export const PurchasesPage: React.FC = () => {
                     placeholder={t.placeholders.paidAmount}
                     className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                   />
-                  <label className="mt-2 inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={payFromCash}
-                      onChange={(e) => setPayFromCash(e.target.checked)}
-                      className="rounded border-slate-300 text-emerald-600"
-                    />
-                    <span>{t.sup.payFromCash}</span>
-                  </label>
+                  <div className="mt-2.5 space-y-2">
+                    <label className="block text-[11px] font-medium text-slate-600">
+                      {t.cash.paymentSource}
+                    </label>
+                    <select
+                      value={paymentSource}
+                      onChange={(e) => {
+                        const next = e.target.value as 'register' | 'cashBox' | 'none';
+                        setPaymentSource(next);
+                        if (next === 'cashBox' && !cashBoxId && activeCashBoxes[0]) {
+                          setCashBoxId(String(activeCashBoxes[0].id));
+                        }
+                      }}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+                    >
+                      <option value="register">{t.cash.sourceCashRegister}</option>
+                      {activeCashBoxes.length > 0 && (
+                        <option value="cashBox">{t.cash.sourceCashBox}</option>
+                      )}
+                      <option value="none">{t.cash.sourceExternal}</option>
+                    </select>
+
+                    {paymentSource === 'cashBox' && (
+                      <select
+                        value={cashBoxId}
+                        onChange={(e) => setCashBoxId(e.target.value)}
+                        className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-xs"
+                      >
+                        <option value="">{t.cash.selectCashBox}</option>
+                        {activeCashBoxes.map((b) => (
+                          <option key={b.id} value={String(b.id)}>
+                            {b.name} — {formatDZD(b.current_balance_cents, lang, currency)}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
                 </div>
 
                 <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 space-y-1 text-xs">
@@ -670,6 +712,12 @@ export const PurchasesPage: React.FC = () => {
                   {formatDZD(detail.total_cents, lang, currency)}
                 </span>
               </div>
+              {detail.cash_box_name && (
+                <div className="flex justify-between text-xs text-slate-600 pt-1 border-t border-slate-100">
+                  <span>{t.cash.paidViaBox}</span>
+                  <span className="font-semibold text-emerald-700">{detail.cash_box_name}</span>
+                </div>
+              )}
             </div>
           </div>
         </div>

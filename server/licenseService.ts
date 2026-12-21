@@ -25,9 +25,9 @@ import type {
   LicenseStatusResponse,
 } from '../src/types/omnipos.ts';
 
-export const TRIAL_DURATION_MINUTES = 5;
-export const TRIAL_DURATION_MS = TRIAL_DURATION_MINUTES * 60 * 1000;
-export const TRIAL_DURATION_DAYS = TRIAL_DURATION_MINUTES / (24 * 60);
+export const TRIAL_DURATION_DAYS = 3;
+export const TRIAL_DURATION_MINUTES = TRIAL_DURATION_DAYS * 24 * 60;
+export const TRIAL_DURATION_MS = TRIAL_DURATION_DAYS * 24 * 60 * 60 * 1000;
 export const DEFAULT_MAX_DEVICES = 4;
 export const CLOCK_ROLLBACK_TOLERANCE_MS = 5 * 60 * 1000; // 5 minutes NTP drift tolerance
 const LICENSE_KEY_PREFIX = 'OMNI1';
@@ -1200,7 +1200,7 @@ export async function assertLicenseAllowsOperation(
           ? 'System date tampering detected. Please enter a valid Activation Key to unlock OmniPOS.'
           : status.blockReason === 'LICENSE_FILE_TAMPERED'
             ? 'License integrity check failed. Please enter a valid Activation Key.'
-            : 'Your 10-day free trial has expired. Please enter an Activation Key to continue.';
+            : 'Your 3-day free trial has expired. Please enter an Activation Key to continue.';
     throw new AppError(403, msg, status.blockReason || 'TRIAL_EXPIRED');
   }
 

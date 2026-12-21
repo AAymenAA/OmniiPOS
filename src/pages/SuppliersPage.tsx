@@ -3,7 +3,7 @@ import { Banknote, FileText, Plus, X } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
-import type { PurchaseInvoice, Supplier, SupplierPayment } from '../types/omnipos';
+import type { CashBox, PurchaseInvoice, Supplier, SupplierPayment } from '../types/omnipos';
 import {
   formatDZD,
   inputToCents,
@@ -17,6 +17,7 @@ export const SuppliersPage: React.FC = () => {
   const canManage = hasPerm('suppliers.manage');
 
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [activeCashBoxes, setActiveCashBoxes] = useState<CashBox[]>([]);
   const [showSupplierModal, setShowSupplierModal] = useState(false);
   const [showPaymentModal, setShowPaymentModal] = useState<Supplier | null>(null);
   const [statement, setStatement] = useState<{
@@ -37,14 +38,19 @@ export const SuppliersPage: React.FC = () => {
   const [payForm, setPayForm] = useState({
     amount: '',
     payment_date: todayDateInput(),
-    pay_from_cash_register: true,
+    payment_source: 'register' as 'register' | 'cashBox' | 'none',
+    cash_box_id: '',
     notes: '',
   });
 
   const loadSuppliers = useCallback(async () => {
     try {
-      const list = await apiRequest<Supplier[]>('/suppliers');
+      const [list, boxList] = await Promise.all([
+        apiRequest<Supplier[]>('/suppliers'),
+        apiRequest<CashBox[]>('/cash-boxes/active').catch(() => [] as CashBox[]),
+      ]);
       setSuppliers(list);
+      setActiveCashBoxes(boxList);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to load suppliers');
     }
@@ -105,6 +111,10 @@ export const SuppliersPage: React.FC = () => {
       notify('error', `${t.validation.requiredField}: ${t.date}`);
       return;
     }
+    if (payForm.payment_source === 'cashBox' && !payForm.cash_box_id) {
+      notify('error', t.cash.selectCashBox);
+      return;
+    }
     const amountCents = inputToCents(payForm.amount);
     try {
       await apiRequest(`/suppliers/${showPaymentModal.id}/payments`, {
@@ -112,7 +122,11 @@ export const SuppliersPage: React.FC = () => {
         body: JSON.stringify({
           amount_cents: amountCents,
           payment_date: payForm.payment_date,
-          pay_from_cash_register: payForm.pay_from_cash_register,
+          pay_from_cash_register: payForm.payment_source === 'register',
+          cash_box_id:
+            payForm.payment_source === 'cashBox' && payForm.cash_box_id
+              ? Number(payForm.cash_box_id)
+              : null,
           notes: payForm.notes,
         }),
       });
@@ -212,7 +226,8 @@ export const SuppliersPage: React.FC = () => {
                           setPayForm({
                             amount: '',
                             payment_date: todayDateInput(),
-                            pay_from_cash_register: true,
+                            payment_source: 'register',
+                            cash_box_id: activeCashBoxes[0] ? String(activeCashBoxes[0].id) : '',
                             notes: '',
                           });
                           setShowPaymentModal(s);
@@ -357,17 +372,46 @@ export const SuppliersPage: React.FC = () => {
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 font-mono text-sm"
                 />
               </div>
-              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={payForm.pay_from_cash_register}
-                  onChange={(e) =>
-                    setPayForm({ ...payForm, pay_from_cash_register: e.target.checked })
-                  }
-                  className="rounded border-slate-300 text-emerald-600"
-                />
-                <span>{t.sup.payFromCash}</span>
-              </label>
+              <div className="space-y-2">
+                <label className="block text-xs font-medium text-slate-700">
+                  {t.cash.paymentSource}
+                </label>
+                <select
+                  value={payForm.payment_source}
+                  onChange={(e) => {
+                    const next = e.target.value as 'register' | 'cashBox' | 'none';
+                    setPayForm({
+                      ...payForm,
+                      payment_source: next,
+                      cash_box_id:
+                        next === 'cashBox' && !payForm.cash_box_id && activeCashBoxes[0]
+                          ? String(activeCashBoxes[0].id)
+                          : payForm.cash_box_id,
+                    });
+                  }}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                >
+                  <option value="register">{t.cash.sourceCashRegister}</option>
+                  {activeCashBoxes.length > 0 && (
+                    <option value="cashBox">{t.cash.sourceCashBox}</option>
+                  )}
+                  <option value="none">{t.cash.sourceExternal}</option>
+                </select>
+                {payForm.payment_source === 'cashBox' && (
+                  <select
+                    value={payForm.cash_box_id}
+                    onChange={(e) => setPayForm({ ...payForm, cash_box_id: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                  >
+                    <option value="">{t.cash.selectCashBox}</option>
+                    {activeCashBoxes.map((b) => (
+                      <option key={b.id} value={String(b.id)}>
+                        {b.name} — {formatDZD(b.current_balance_cents, lang, currency)}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">{t.notes}</label>
                 <input
@@ -447,7 +491,10 @@ export const SuppliersPage: React.FC = () => {
                     <div key={pay.id} className="p-3 flex justify-between">
                       <div>
                         <div className="font-mono">{pay.payment_date}</div>
-                        <div className="text-slate-500">{pay.notes || '—'}</div>
+                        <div className="text-slate-500">
+                          {pay.notes || '—'}
+                          {pay.cash_box_name ? ` · ${pay.cash_box_name}` : ''}
+                        </div>
                       </div>
                       <div className="font-mono font-semibold text-emerald-700 tabular-nums">
                         {formatDZD(pay.amount_cents, lang, currency)}

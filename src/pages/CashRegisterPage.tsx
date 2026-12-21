@@ -4,7 +4,7 @@ import { NumericKeypadInput } from '../components/NumericKeypad';
 import { useApp } from '../context/AppContext';
 import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
-import type { CashSession } from '../types/omnipos';
+import type { CashBox, CashSession } from '../types/omnipos';
 import {
   formatDateTime,
   formatDZD,
@@ -35,11 +35,14 @@ export const CashRegisterPage: React.FC = () => {
 
   const [actualCash, setActualCash] = useState('');
   const [closeNotes, setCloseNotes] = useState('');
+  const [activeCashBoxes, setActiveCashBoxes] = useState<CashBox[]>([]);
+  const [selectedBoxId, setSelectedBoxId] = useState('');
 
   // Admin modal for closing any session across registers
   const [closingTarget, setClosingTarget] = useState<CashSession | null>(null);
   const [modalActualCash, setModalActualCash] = useState('');
   const [modalCloseNotes, setModalCloseNotes] = useState('');
+  const [modalSelectedBoxId, setModalSelectedBoxId] = useState('');
 
   // Admin filters for all sessions table
   const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'closed'>('all');
@@ -59,6 +62,23 @@ export const CashRegisterPage: React.FC = () => {
     const reqId = ++cashReqSeqRef.current;
     await refreshActiveSession();
     if (!mountedRef.current || reqId !== cashReqSeqRef.current) return;
+    if (canCloseSession) {
+      try {
+        const boxes = await apiRequest<CashBox[]>('/cash-boxes/active');
+        if (mountedRef.current && reqId === cashReqSeqRef.current) {
+          setActiveCashBoxes(boxes);
+          setSelectedBoxId((prev) =>
+            prev && boxes.some((b) => String(b.id) === prev)
+              ? prev
+              : boxes[0]
+                ? String(boxes[0].id)
+                : ''
+          );
+        }
+      } catch {
+        // ignore if not permitted
+      }
+    }
     if (canViewHistory) {
       try {
         const [allOpen, list] = await Promise.all([
@@ -75,14 +95,14 @@ export const CashRegisterPage: React.FC = () => {
       setActiveAll([]);
       setHistory([]);
     }
-  }, [canViewHistory, refreshActiveSession]);
+  }, [canCloseSession, canViewHistory, refreshActiveSession]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
   useRealtimeEvent(
-    ['cash:changed', 'sale:created', 'return:created', 'database:restored'],
+    ['cash:changed', 'cash_box:changed', 'sale:created', 'return:created', 'database:restored'],
     () => {
       void loadData();
     },
@@ -132,8 +152,14 @@ export const CashRegisterPage: React.FC = () => {
       notify('error', actualErr);
       return;
     }
+    const chosenBox = activeCashBoxes.find((b) => String(b.id) === selectedBoxId) || null;
+    if (activeCashBoxes.length > 0 && !chosenBox) {
+      notify('error', t.cash.selectDestinationCashBox);
+      return;
+    }
+    const boxNote = chosenBox ? ` → ${chosenBox.name}` : '';
     confirmAction({
-      message: `${t.cash.closeSession} (${t.cash.actualCash}: ${actualCash})?`,
+      message: `${t.cash.closeSession} (${t.cash.actualCash}: ${actualCash}${boxNote})?`,
       onConfirm: async () => {
         try {
           await apiRequest(`/cash-sessions/${activeCashSession.id}/close`, {
@@ -141,6 +167,7 @@ export const CashRegisterPage: React.FC = () => {
             body: JSON.stringify({
               actual_cash_cents: inputToCents(actualCash),
               notes: closeNotes,
+              destination_cash_box_id: chosenBox ? chosenBox.id : null,
             }),
           });
           setActualCash('');
@@ -159,6 +186,7 @@ export const CashRegisterPage: React.FC = () => {
     setClosingTarget(session);
     setModalActualCash('');
     setModalCloseNotes('');
+    setModalSelectedBoxId(activeCashBoxes[0] ? String(activeCashBoxes[0].id) : '');
   };
 
   const handleCloseTargetSession = (e: React.FormEvent) => {
@@ -172,10 +200,16 @@ export const CashRegisterPage: React.FC = () => {
       notify('error', actualErr);
       return;
     }
+    const chosenBox = activeCashBoxes.find((b) => String(b.id) === modalSelectedBoxId) || null;
+    if (activeCashBoxes.length > 0 && !chosenBox) {
+      notify('error', t.cash.selectDestinationCashBox);
+      return;
+    }
     const targetId = closingTarget.id;
     const targetLabel = closingTarget.terminal_name_snapshot || closingTarget.terminal_id;
+    const boxNote = chosenBox ? ` → ${chosenBox.name}` : '';
     confirmAction({
-      message: `${t.cash.closeSession} — ${targetLabel} (${t.cash.actualCash}: ${modalActualCash})?`,
+      message: `${t.cash.closeSession} — ${targetLabel} (${t.cash.actualCash}: ${modalActualCash}${boxNote})?`,
       onConfirm: async () => {
         try {
           await apiRequest(`/cash-sessions/${targetId}/close`, {
@@ -183,11 +217,13 @@ export const CashRegisterPage: React.FC = () => {
             body: JSON.stringify({
               actual_cash_cents: inputToCents(modalActualCash),
               notes: modalCloseNotes,
+              destination_cash_box_id: chosenBox ? chosenBox.id : null,
             }),
           });
           setClosingTarget(null);
           setModalActualCash('');
           setModalCloseNotes('');
+          setModalSelectedBoxId('');
           notify('success', t.cash.closeSession);
           await loadData();
         } catch (err) {
@@ -379,6 +415,35 @@ export const CashRegisterPage: React.FC = () => {
                   </span>
                 </div>
               )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t.cash.destinationCashBox}
+                </label>
+                {activeCashBoxes.length > 0 ? (
+                  <>
+                    <select
+                      value={selectedBoxId}
+                      onChange={(e) => setSelectedBoxId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                    >
+                      <option value="">{t.cash.selectDestinationCashBox}</option>
+                      {activeCashBoxes.map((box) => (
+                        <option key={box.id} value={String(box.id)}>
+                          {box.name} — {formatDZD(box.current_balance_cents, lang, currency)}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      {t.cash.transferToCashBoxHint}
+                    </p>
+                  </>
+                ) : (
+                  <p className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+                    {t.cash.noActiveCashBoxesHint}
+                  </p>
+                )}
+              </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">{t.notes}</label>
@@ -581,6 +646,10 @@ export const CashRegisterPage: React.FC = () => {
                             <Lock className="h-3 w-3" />
                             <span>{t.cash.closeSession}</span>
                           </button>
+                        ) : s.destination_cash_box_name_snapshot ? (
+                          <span className="inline-flex items-center rounded-md bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
+                            {s.destination_cash_box_name_snapshot}
+                          </span>
                         ) : (
                           <span className="text-slate-400">—</span>
                         )}
@@ -687,6 +756,35 @@ export const CashRegisterPage: React.FC = () => {
                   </span>
                 </div>
               )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {t.cash.destinationCashBox}
+                </label>
+                {activeCashBoxes.length > 0 ? (
+                  <>
+                    <select
+                      value={modalSelectedBoxId}
+                      onChange={(e) => setModalSelectedBoxId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                    >
+                      <option value="">{t.cash.selectDestinationCashBox}</option>
+                      {activeCashBoxes.map((box) => (
+                        <option key={box.id} value={String(box.id)}>
+                          {box.name} — {formatDZD(box.current_balance_cents, lang, currency)}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      {t.cash.transferToCashBoxHint}
+                    </p>
+                  </>
+                ) : (
+                  <p className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-500">
+                    {t.cash.noActiveCashBoxesHint}
+                  </p>
+                )}
+              </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">{t.notes}</label>

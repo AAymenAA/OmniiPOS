@@ -165,6 +165,8 @@ export function initializeSchema(db: DatabaseSync): void {
       actual_cash_cents INTEGER,
       difference_cents INTEGER,
       status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed')),
+      destination_cash_box_id INTEGER,
+      destination_cash_box_name_snapshot TEXT,
       notes TEXT
     );
 
@@ -387,6 +389,55 @@ export function initializeSchema(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id);
     CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires ON refresh_tokens(expires_at);
+
+    CREATE TABLE IF NOT EXISTS cash_boxes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      description TEXT,
+      opening_balance_cents INTEGER NOT NULL DEFAULT 0 CHECK(opening_balance_cents >= 0),
+      current_balance_cents INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS cash_box_transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      cash_box_id INTEGER NOT NULL REFERENCES cash_boxes(id),
+      tx_type TEXT NOT NULL CHECK(tx_type IN (
+        'opening_balance',
+        'deposit',
+        'withdrawal',
+        'transfer_in',
+        'transfer_out',
+        'cashier_closing_deposit',
+        'purchase_payment',
+        'expense_payment'
+      )),
+      direction TEXT NOT NULL CHECK(direction IN ('in', 'out')),
+      amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+      balance_before_cents INTEGER NOT NULL,
+      balance_after_cents INTEGER NOT NULL,
+      transfer_group_id TEXT,
+      related_cash_box_id INTEGER REFERENCES cash_boxes(id),
+      source_type TEXT,
+      source_id INTEGER,
+      source_label TEXT,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      user_name_snapshot TEXT NOT NULL,
+      notes TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_cash_boxes_active ON cash_boxes(is_active, name);
+    CREATE INDEX IF NOT EXISTS idx_cash_box_tx_box_id ON cash_box_transactions(cash_box_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_cash_box_tx_type ON cash_box_transactions(tx_type);
+    CREATE INDEX IF NOT EXISTS idx_cash_box_tx_created ON cash_box_transactions(created_at);
+    CREATE INDEX IF NOT EXISTS idx_cash_box_tx_transfer_group ON cash_box_transactions(transfer_group_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_box_tx_closing_unique
+      ON cash_box_transactions(source_type, source_id)
+      WHERE tx_type = 'cashier_closing_deposit' AND source_type = 'cash_session' AND source_id IS NOT NULL;
   `);
 
   const productColumns = db.prepare('PRAGMA table_info(products)').all() as Array<{ name: string }>;
@@ -400,6 +451,27 @@ export function initializeSchema(db: DatabaseSync): void {
   }
   if (!cashColumns.some((col) => col.name === 'terminal_name_snapshot')) {
     db.exec("ALTER TABLE cash_sessions ADD COLUMN terminal_name_snapshot TEXT NOT NULL DEFAULT 'Caisse Principale';");
+  }
+  if (!cashColumns.some((col) => col.name === 'destination_cash_box_id')) {
+    db.exec('ALTER TABLE cash_sessions ADD COLUMN destination_cash_box_id INTEGER REFERENCES cash_boxes(id);');
+  }
+  if (!cashColumns.some((col) => col.name === 'destination_cash_box_name_snapshot')) {
+    db.exec('ALTER TABLE cash_sessions ADD COLUMN destination_cash_box_name_snapshot TEXT;');
+  }
+
+  const purchaseColumns = db.prepare('PRAGMA table_info(purchase_invoices)').all() as Array<{ name: string }>;
+  if (!purchaseColumns.some((col) => col.name === 'cash_box_id')) {
+    db.exec('ALTER TABLE purchase_invoices ADD COLUMN cash_box_id INTEGER REFERENCES cash_boxes(id);');
+  }
+
+  const supplierPayColumns = db.prepare('PRAGMA table_info(supplier_payments)').all() as Array<{ name: string }>;
+  if (!supplierPayColumns.some((col) => col.name === 'cash_box_id')) {
+    db.exec('ALTER TABLE supplier_payments ADD COLUMN cash_box_id INTEGER REFERENCES cash_boxes(id);');
+  }
+
+  const expenseColumns = db.prepare('PRAGMA table_info(expenses)').all() as Array<{ name: string }>;
+  if (!expenseColumns.some((col) => col.name === 'cash_box_id')) {
+    db.exec('ALTER TABLE expenses ADD COLUMN cash_box_id INTEGER REFERENCES cash_boxes(id);');
   }
 
   const saleColumns = db.prepare('PRAGMA table_info(sales)').all() as Array<{ name: string }>;

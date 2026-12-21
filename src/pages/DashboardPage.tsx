@@ -489,7 +489,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
             {formatDZD(kpis?.net_sales_cents, lang, currency)}
           </div>
           <div className="mt-1 text-[11px] text-slate-500 leading-snug">
-            {t.dash.totalSales} - {t.dash.totalReturns} - {t.dash.totalExpenses} - {t.dash.paidPurchaseCost}
+            {t.dash.totalSales} - {t.dash.totalReturns}
           </div>
         </div>
 
@@ -712,13 +712,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                         {formatDZD(ts.today.net_sales_cents, lang, currency)}
                       </div>
                       <div className="text-[10px] text-red-600 tabular-nums">
-                        -{formatDZD(
-                          ts.today.total_returns_cents +
-                            ts.today.total_expenses_cents +
-                            ts.today.paid_purchase_cost_cents,
-                          lang,
-                          currency
-                        )}
+                        -{formatDZD(ts.today.total_returns_cents, lang, currency)}
                       </div>
                     </div>
                     <div>

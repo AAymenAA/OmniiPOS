@@ -3,7 +3,7 @@ import { Plus, X } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
-import type { Expense, ExpenseCategory, Supplier } from '../types/omnipos';
+import type { CashBox, Expense, ExpenseCategory, Supplier } from '../types/omnipos';
 import {
   formatDZD,
   inputToCents,
@@ -18,6 +18,7 @@ export const ExpensesPage: React.FC = () => {
 
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
+  const [activeCashBoxes, setActiveCashBoxes] = useState<CashBox[]>([]);
   const [catFilter, setCatFilter] = useState('all');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -28,7 +29,8 @@ export const ExpensesPage: React.FC = () => {
     amount: '',
     description: '',
     expense_date: todayDateInput(),
-    deduct_from_cash_register: true,
+    payment_source: 'register' as 'register' | 'cashBox' | 'none',
+    cash_box_id: '',
     supplier_id: '',
   });
 
@@ -39,12 +41,14 @@ export const ExpensesPage: React.FC = () => {
       if (endDate) qs.set('endDate', endDate);
       if (catFilter !== 'all') qs.set('category', catFilter);
 
-      const [expList, supList] = await Promise.all([
+      const [expList, supList, boxList] = await Promise.all([
         apiRequest<Expense[]>(`/expenses?${qs.toString()}`),
         apiRequest<Supplier[]>('/suppliers').catch(() => [] as Supplier[]),
+        apiRequest<CashBox[]>('/cash-boxes/active').catch(() => [] as CashBox[]),
       ]);
       setExpenses(expList);
       setSuppliers(supList);
+      setActiveCashBoxes(boxList);
       if (supList.length > 0 && !form.supplier_id) {
         setForm((prev) => ({ ...prev, supplier_id: String(supList[0].id) }));
       }
@@ -77,6 +81,10 @@ export const ExpensesPage: React.FC = () => {
       notify('error', `${t.validation.requiredField}: ${t.date}`);
       return;
     }
+    if (form.payment_source === 'cashBox' && !form.cash_box_id) {
+      notify('error', t.cash.selectCashBox);
+      return;
+    }
     const amountCents = inputToCents(form.amount);
     try {
       await apiRequest('/expenses', {
@@ -86,7 +94,11 @@ export const ExpensesPage: React.FC = () => {
           amount_cents: amountCents,
           description: form.description.trim(),
           expense_date: form.expense_date,
-          deduct_from_cash_register: form.deduct_from_cash_register,
+          deduct_from_cash_register: form.payment_source === 'register',
+          cash_box_id:
+            form.payment_source === 'cashBox' && form.cash_box_id
+              ? Number(form.cash_box_id)
+              : null,
           supplier_id: form.category === 'supplier_payment' && form.supplier_id ? Number(form.supplier_id) : undefined,
         }),
       });
@@ -96,7 +108,8 @@ export const ExpensesPage: React.FC = () => {
         amount: '',
         description: '',
         expense_date: todayDateInput(),
-        deduct_from_cash_register: true,
+        payment_source: 'register',
+        cash_box_id: activeCashBoxes[0] ? String(activeCashBoxes[0].id) : '',
         supplier_id: suppliers[0] ? String(suppliers[0].id) : '',
       });
       notify('success', t.saveBtn);
@@ -168,6 +181,7 @@ export const ExpensesPage: React.FC = () => {
                 <th className="px-4 py-3 text-start font-medium">{t.date}</th>
                 <th className="px-4 py-3 text-start font-medium">{t.exp.category}</th>
                 <th className="px-4 py-3 text-start font-medium">{t.exp.description}</th>
+                <th className="px-4 py-3 text-start font-medium">{t.cash.paymentSource}</th>
                 <th className="px-4 py-3 text-start font-medium">{t.inv.operator}</th>
                 <th className="px-4 py-3 text-end font-medium">{t.exp.amount}</th>
               </tr>
@@ -180,6 +194,17 @@ export const ExpensesPage: React.FC = () => {
                     {t.exp.categories[ex.category]}
                   </td>
                   <td className="px-4 py-3 text-slate-700">{ex.description}</td>
+                  <td className="px-4 py-3 text-xs text-slate-600">
+                    {ex.cash_box_name ? (
+                      <span className="inline-flex rounded-md bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
+                        {ex.cash_box_name}
+                      </span>
+                    ) : ex.cash_session_id ? (
+                      <span className="text-slate-600">{t.cash.sourceCashRegister}</span>
+                    ) : (
+                      <span className="text-slate-400">—</span>
+                    )}
+                  </td>
                   <td className="px-4 py-3 text-xs text-slate-600">{ex.user_name}</td>
                   <td className="px-4 py-3 text-end font-mono font-semibold text-red-600 tabular-nums">
                     {formatDZD(ex.amount_cents, lang, currency)}
@@ -188,7 +213,7 @@ export const ExpensesPage: React.FC = () => {
               ))}
               {expenses.length === 0 && (
                 <tr>
-                  <td colSpan={5} className="py-10 text-center text-xs text-slate-400">
+                  <td colSpan={6} className="py-10 text-center text-xs text-slate-400">
                     {t.noData}
                   </td>
                 </tr>
@@ -290,17 +315,46 @@ export const ExpensesPage: React.FC = () => {
                 />
               </div>
 
-              <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer pt-1">
-                <input
-                  type="checkbox"
-                  checked={form.deduct_from_cash_register}
-                  onChange={(e) =>
-                    setForm({ ...form, deduct_from_cash_register: e.target.checked })
-                  }
-                  className="rounded border-slate-300 text-emerald-600"
-                />
-                <span>{t.exp.deductCash}</span>
-              </label>
+              <div className="space-y-2 pt-1">
+                <label className="block text-xs font-medium text-slate-700">
+                  {t.cash.paymentSource}
+                </label>
+                <select
+                  value={form.payment_source}
+                  onChange={(e) => {
+                    const next = e.target.value as 'register' | 'cashBox' | 'none';
+                    setForm({
+                      ...form,
+                      payment_source: next,
+                      cash_box_id:
+                        next === 'cashBox' && !form.cash_box_id && activeCashBoxes[0]
+                          ? String(activeCashBoxes[0].id)
+                          : form.cash_box_id,
+                    });
+                  }}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                >
+                  <option value="register">{t.cash.sourceCashRegister}</option>
+                  {activeCashBoxes.length > 0 && (
+                    <option value="cashBox">{t.cash.sourceCashBox}</option>
+                  )}
+                  <option value="none">{t.cash.sourceExternal}</option>
+                </select>
+                {form.payment_source === 'cashBox' && (
+                  <select
+                    value={form.cash_box_id}
+                    onChange={(e) => setForm({ ...form, cash_box_id: e.target.value })}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                  >
+                    <option value="">{t.cash.selectCashBox}</option>
+                    {activeCashBoxes.map((b) => (
+                      <option key={b.id} value={String(b.id)}>
+                        {b.name} — {formatDZD(b.current_balance_cents, lang, currency)}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
             </div>
 
             <div className="border-t border-slate-200 px-5 py-3.5 flex justify-end gap-2">

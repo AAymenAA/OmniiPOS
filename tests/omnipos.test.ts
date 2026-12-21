@@ -242,8 +242,8 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   const dash = await svc.getDashboardMetrics(ctx.db);
   assert.equal(dash.kpis.total_sales_cents, 361000);
   assert.equal(dash.kpis.total_returns_cents, 16000);
-  // Net Sales: 3610 - 160 (returns) - 300 (expenses) - 500 (paid purchases) = 2650 DA = 265000 cents
-  assert.equal(dash.kpis.net_sales_cents, 265000);
+  // Net Sales: 3610 - 160 (returns) = 3450 DA = 345000 cents (expenses and purchases do NOT reduce net sales)
+  assert.equal(dash.kpis.net_sales_cents, 345000);
   assert.equal(dash.kpis.total_purchase_cost_cents, 100000);
   assert.equal(dash.kpis.paid_purchase_cost_cents, 50000);
   assert.equal(dash.kpis.total_expenses_cents, 30000);
@@ -283,7 +283,7 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   assert.equal(dashAfterSupPay.kpis.total_sales_cents, 361000); // full gross sales unaffected by expenses/purchases
   assert.equal(dashAfterSupPay.kpis.paid_purchase_cost_cents, 125000); // 500 + 500 + 250 = 1250 DA
   assert.equal(dashAfterSupPay.kpis.total_expenses_cents, 30000); // unchanged at 300 DA
-  assert.equal(dashAfterSupPay.kpis.net_sales_cents, 190000); // 3610 - 160 - 300 - 1250 = 1900 DA
+  assert.equal(dashAfterSupPay.kpis.net_sales_cents, 345000); // unchanged: 3610 - 160 = 3450 DA (expenses & supplier payments excluded)
   const repAfterSupPay = await svc.getReports(ctx.db, {});
   assert.equal(repAfterSupPay.summary.paid_purchase_cost_cents, 125000);
   assert.equal(repAfterSupPay.supplierPaymentsReport.length, 3);
@@ -2105,7 +2105,7 @@ test('OmniPOS Dashboard Today/Session modes reset on close & Reports include enr
   assert.equal(dashS1.activeCashSession?.id, session1.id);
   assert.equal(dashS1.kpis.total_sales_cents, 60000);
   assert.equal(dashS1.kpis.total_returns_cents, 15000);
-  assert.equal(dashS1.kpis.net_sales_cents, 40000); // 600 - 150 (returns) - 50 (expenses) = 400 DA
+  assert.equal(dashS1.kpis.net_sales_cents, 45000); // 600 - 150 (returns) = 450 DA (expenses excluded)
   assert.equal(dashS1.kpis.cogs_cents, 30000); // 4*100 - 1*100 = 300 DA
   assert.equal(dashS1.kpis.gross_profit_cents, 15000); // (600 - 150) - 300 = 150 DA
   assert.equal(dashS1.kpis.total_expenses_cents, 5000);
@@ -2143,7 +2143,7 @@ test('OmniPOS Dashboard Today/Session modes reset on close & Reports include enr
   }>('GET', '/dashboard?mode=today');
   assert.equal(dashTodayAfterClose.mode, 'today');
   assert.equal(dashTodayAfterClose.kpis.total_sales_cents, 60000);
-  assert.equal(dashTodayAfterClose.kpis.net_sales_cents, 40000);
+  assert.equal(dashTodayAfterClose.kpis.net_sales_cents, 45000);
 
   // 4) Open Session #2 -> isolated session stats (2 units = 300 DA) while Today sums Session 1 + Session 2 (900 DA)
   const session2 = await apiFetch<{ id: number }>('POST', '/cash-sessions/open', {
@@ -2169,7 +2169,7 @@ test('OmniPOS Dashboard Today/Session modes reset on close & Reports include enr
 
   const dashTodayCombined = await apiFetch<{ kpis: Record<string, number> }>('GET', '/dashboard?mode=today');
   assert.equal(dashTodayCombined.kpis.total_sales_cents, 90000);
-  assert.equal(dashTodayCombined.kpis.net_sales_cents, 70000);
+  assert.equal(dashTodayCombined.kpis.net_sales_cents, 75000);
   assert.equal(dashTodayCombined.kpis.sales_count, 2);
 
   // 5) Reports endpoint includes enriched cashSessions with opened_at, closed_at, counts, net sales, COGS, and profit
@@ -3800,7 +3800,7 @@ test('OmniPOS Admin-only Dashboard (full-day + per-register stats) and Admin-onl
   // POS-MAIN expected: 10000 + 36000 = 46000; POS-02 expected: 20000 + 24000 - 4000 = 40000 -> total 86000
   assert.equal(dashAllToday.data.expectedCashTotalCents, 86000);
   assert.equal(dashAllToday.data.kpis.total_sales_cents, 60000);
-  assert.equal(dashAllToday.data.kpis.net_sales_cents, 56000); // 600 - 40 (expense) = 560 DA
+  assert.equal(dashAllToday.data.kpis.net_sales_cents, 60000); // 600 - 0 (returns) = 600 DA (expense excluded)
   assert.equal(dashAllToday.data.kpis.cogs_cents, 40000); // 5 * 80 DA
   assert.equal(dashAllToday.data.kpis.gross_profit_cents, 20000); // 600 - 400 = 200 DA
   assert.equal(dashAllToday.data.kpis.total_expenses_cents, 4000);
@@ -3817,7 +3817,7 @@ test('OmniPOS Admin-only Dashboard (full-day + per-register stats) and Admin-onl
   assert.equal(statMain.activeSession?.expected_cash_cents, 46000);
 
   assert.equal(statPos02.today.total_sales_cents, 24000);
-  assert.equal(statPos02.today.net_sales_cents, 20000); // 240 - 40 (expense) = 200 DA
+  assert.equal(statPos02.today.net_sales_cents, 24000); // 240 - 0 (returns) = 240 DA (expense excluded)
   assert.equal(statPos02.today.gross_profit_cents, 8000);
   assert.equal(statPos02.today.total_expenses_cents, 4000);
   assert.equal(statPos02.today.sales_count, 1);
@@ -4978,7 +4978,7 @@ test('OmniPOS universal cross-engine backup & restore supports portable .db expo
   assert.ok(translations.fr.set.importBackupInvalidExt.includes('.json'));
 });
 
-test('OmniPOS License Service: 10-day trial, clock-rollback & file-tamper protection, 4-anchor persistence (incl. Registry), and verify-only Ed25519 keys', async (t) => {
+test('OmniPOS License Service: 3-day trial, clock-rollback & file-tamper protection, 4-anchor persistence (incl. Registry), and verify-only Ed25519 keys', async (t) => {
   const crypto = await import('node:crypto');
   const {
     TRIAL_DURATION_DAYS,
@@ -5041,24 +5041,24 @@ test('OmniPOS License Service: 10-day trial, clock-rollback & file-tamper protec
     registryAdapter,
   };
 
-  // 1) Initial boot starts 10-day free trial and mirrors sealed state into all anchors incl. Registry
+  // 1) Initial boot starts 3-day free trial and mirrors sealed state into all anchors incl. Registry
   const st0 = await getLicenseStatus(db1, dbPath1, 'POS-MAIN', opts);
   assert.equal(st0.mode, 'trial');
   assert.equal(st0.isTrial, true);
   assert.equal(st0.isLicensed, false);
   assert.equal(st0.isBlocked, false);
-  assert.equal(st0.trialMinutesTotal, 5);
-  assert.equal(st0.trialMinutesRemaining, 5);
+  assert.equal(st0.trialDaysTotal, TRIAL_DURATION_DAYS);
+  assert.equal(st0.trialDaysRemaining, 3);
   assert.ok(st0.serverFingerprint.startsWith('OMNI-SRV-'));
   assert.equal(st0.serverFingerprint, getServerFingerprint('TEST-MACHINE-SERVER-01'));
   assert.ok(registryValue && registryValue.length > 20, '4th Registry anchor must be populated');
 
-  // 2) Advance 2 minutes -> 3 minutes remaining
-  fakeNow += 2 * 60 * 1000;
-  fakeMono += 2 * 60 * 1000;
-  const stMin2 = await getLicenseStatus(db1, dbPath1, 'POS-MAIN', opts);
-  assert.equal(stMin2.isTrial, true);
-  assert.equal(stMin2.trialMinutesRemaining, 3);
+  // 2) Advance 1 day -> 2 days remaining
+  fakeNow += 24 * 60 * 60 * 1000;
+  fakeMono += 24 * 60 * 60 * 1000;
+  const stDay1 = await getLicenseStatus(db1, dbPath1, 'POS-MAIN', opts);
+  assert.equal(stDay1.isTrial, true);
+  assert.equal(stDay1.trialDaysRemaining, 2);
 
   // 3) Roll back system clock by 10 minutes -> must detect CLOCK_TAMPERED and block
   fakeNow -= 10 * 60 * 1000;
@@ -5216,14 +5216,16 @@ test('OmniPOS License HTTP/WS Integration: disabled client key issuer, offline a
   const trialStatus = (await trialRes.json()) as {
     mode: string;
     isTrial: boolean;
-    trialMinutesRemaining: number;
+    trialDaysTotal: number;
+    trialDaysRemaining: number;
     serverFingerprint: string;
     maxDevices: number;
     usedDevices: number;
   };
   assert.equal(trialStatus.mode, 'trial');
   assert.equal(trialStatus.isTrial, true);
-  assert.equal(trialStatus.trialMinutesRemaining, 5);
+  assert.equal(trialStatus.trialDaysTotal, 3);
+  assert.equal(trialStatus.trialDaysRemaining, 3);
   assert.equal(trialStatus.maxDevices, 4);
 
   // 3) Client build MUST block in-app license issuance (403 LICENSE_ISSUER_DISABLED)
@@ -5832,12 +5834,352 @@ test('OmniPOS Device Cryptographic Identity: TPM/CNG challenge-response, DPAPI s
   assert.equal(forgedStatus.blockReason, 'DEVICE_IDENTITY_MISMATCH');
 });
 
+test('OmniPOS Cash Boxes Management: Admin RBAC, immutable ledger, transfers, session closing idempotency, purchases/expenses integration, and PG schema parity', async (t) => {
+  const expressMod = await import('express');
+  const express = expressMod.default;
+  const http = await import('node:http');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createAuthToken } = await import('../server/security.ts');
+  const { getPostgresSchemaSql, OMNIPOS_TABLES_IN_ORDER, SERIAL_TABLES } = await import('../server/dbPostgres.ts');
 
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-cashboxes-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const db = createDatabase(dbPath);
+  let server: import('node:http').Server | null = null;
 
+  t.after(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    try {
+      await db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
 
+  // 1) PostgreSQL schema & FK table ordering parity
+  const pgSql = getPostgresSchemaSql();
+  assert.match(pgSql, /CREATE TABLE IF NOT EXISTS cash_boxes/);
+  assert.match(pgSql, /CREATE TABLE IF NOT EXISTS cash_box_transactions/);
+  assert.match(pgSql, /idx_cash_box_tx_closing_unique/);
+  const boxOrderIdx = OMNIPOS_TABLES_IN_ORDER.indexOf('cash_boxes');
+  const sessionOrderIdx = OMNIPOS_TABLES_IN_ORDER.indexOf('cash_sessions');
+  const txOrderIdx = OMNIPOS_TABLES_IN_ORDER.indexOf('cash_box_transactions');
+  assert.ok(boxOrderIdx >= 0 && boxOrderIdx < sessionOrderIdx, 'cash_boxes must precede cash_sessions for FK copy');
+  assert.ok(txOrderIdx > boxOrderIdx, 'cash_box_transactions must follow cash_boxes');
+  assert.ok(SERIAL_TABLES.includes('cash_boxes'));
+  assert.ok(SERIAL_TABLES.includes('cash_box_transactions'));
 
+  // 2) Users: admin, manager, cashier
+  const admin = await svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin CashBox',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  const manager = await svc.createUser(db, admin, {
+    username: 'manager1',
+    full_name: 'Manager User',
+    password: 'ManagerPassword123',
+    role: 'manager',
+  });
+  const cashier = await svc.createUser(db, admin, {
+    username: 'cashier1',
+    full_name: 'Cashier User',
+    password: 'CashierPassword123',
+    role: 'cashier',
+  });
 
+  // 3) Create boxes with opening balance -> opening_balance ledger entry created atomically
+  const mainBox = await svc.createCashBox(db, admin, {
+    name: 'Main Safe',
+    description: 'Primary store safe',
+    opening_balance_cents: 100_000,
+  });
+  assert.equal(mainBox.current_balance_cents, 100_000);
+  assert.equal(mainBox.opening_balance_cents, 100_000);
 
+  const bankBox = await svc.createCashBox(db, admin, {
+    name: 'Bank Reserve',
+    description: 'External reserve account',
+    opening_balance_cents: 0,
+  });
+  assert.equal(bankBox.current_balance_cents, 0);
 
+  // Duplicate name rejected
+  await assert.rejects(
+    () => svc.createCashBox(db, admin, { name: 'main safe', opening_balance_cents: 0 }),
+    /already exists/
+  );
 
+  // Non-admin RBAC rejected at service layer
+  await assert.rejects(
+    () => svc.createCashBox(db, manager, { name: 'Unauthorized', opening_balance_cents: 0 }),
+    /administrator/
+  );
+  await assert.rejects(
+    () => svc.depositToCashBox(db, cashier, mainBox.id, { amount_cents: 1000 }),
+    /administrator/
+  );
+  await assert.rejects(
+    () =>
+      svc.transferBetweenCashBoxes(db, manager, {
+        source_cash_box_id: mainBox.id,
+        destination_cash_box_id: bankBox.id,
+        amount_cents: 1000,
+      }),
+    /administrator/
+  );
+
+  // 4) Edit metadata & verify balance cannot be modified directly
+  const editedMain = await svc.updateCashBox(db, admin, mainBox.id, {
+    name: 'Main Vault',
+    description: 'Updated description',
+  });
+  assert.equal(editedMain.name, 'Main Vault');
+  assert.equal(editedMain.current_balance_cents, 100_000);
+
+  // 5) Deposit & Withdrawal + insufficient balance rejection
+  const dep = await svc.depositToCashBox(db, admin, mainBox.id, {
+    amount_cents: 25_000,
+    notes: 'Owner capital',
+  });
+  assert.equal(dep.box.current_balance_cents, 125_000);
+  assert.equal(dep.transaction.balance_before_cents, 100_000);
+  assert.equal(dep.transaction.balance_after_cents, 125_000);
+
+  await assert.rejects(
+    () => svc.withdrawFromCashBox(db, admin, mainBox.id, { amount_cents: 200_000 }),
+    /Insufficient balance/
+  );
+  const wdr = await svc.withdrawFromCashBox(db, admin, mainBox.id, {
+    amount_cents: 5_000,
+    notes: 'Petty cash',
+  });
+  assert.equal(wdr.box.current_balance_cents, 120_000);
+
+  // 6) Atomic Transfer between boxes
+  await assert.rejects(
+    () =>
+      svc.transferBetweenCashBoxes(db, admin, {
+        source_cash_box_id: mainBox.id,
+        destination_cash_box_id: mainBox.id,
+        amount_cents: 1_000,
+      }),
+    /different/
+  );
+  await assert.rejects(
+    () =>
+      svc.transferBetweenCashBoxes(db, admin, {
+        source_cash_box_id: mainBox.id,
+        destination_cash_box_id: bankBox.id,
+        amount_cents: 999_999,
+      }),
+    /Insufficient balance/
+  );
+  const xfer = await svc.transferBetweenCashBoxes(db, admin, {
+    source_cash_box_id: mainBox.id,
+    destination_cash_box_id: bankBox.id,
+    amount_cents: 40_000,
+    notes: 'Weekly bank deposit',
+  });
+  assert.equal(xfer.source_box.current_balance_cents, 80_000);
+  assert.equal(xfer.destination_box.current_balance_cents, 40_000);
+  assert.equal(xfer.out_transaction.transfer_group_id, xfer.in_transaction.transfer_group_id);
+  assert.equal(xfer.out_transaction.related_cash_box_id, bankBox.id);
+  assert.equal(xfer.in_transaction.related_cash_box_id, mainBox.id);
+
+  // 7) Cashier Session Closing deposit + double-close idempotency
+  const session = await svc.openCashSession(db, cashier, {
+    opening_cash_cents: 10_000,
+    opening_float_cents: 0,
+    notes: 'Morning shift',
+  });
+  const closedSession = await svc.closeCashSession(db, admin, session.id, {
+    actual_cash_cents: 35_000,
+    notes: 'End of shift',
+    destination_cash_box_id: mainBox.id,
+  });
+  assert.equal(closedSession.status, 'closed');
+  assert.equal(closedSession.destination_cash_box_id, mainBox.id);
+  assert.equal(closedSession.destination_cash_box_name_snapshot, 'Main Vault');
+
+  // Retry closing MUST fail and NOT double-credit the box!
+  await assert.rejects(
+    () =>
+      svc.closeCashSession(db, admin, session.id, {
+        actual_cash_cents: 35_000,
+        destination_cash_box_id: mainBox.id,
+      }),
+    /already closed/
+  );
+
+  // Even a direct duplicate insert into cash_box_transactions is blocked by unique partial index
+  await assert.rejects(
+    () =>
+      db.run(
+        `INSERT INTO cash_box_transactions (
+          cash_box_id, tx_type, direction, amount_cents,
+          balance_before_cents, balance_after_cents,
+          source_type, source_id, user_id, user_name_snapshot
+        ) VALUES (?, 'cashier_closing_deposit', 'in', 100, 0, 100, 'cash_session', ?, ?, 'dup')`,
+        mainBox.id,
+        session.id,
+        admin.id
+      )
+  );
+
+  // Main box should now be 80_000 + 35_000 = 115_000
+  const afterCloseBoxes = await svc.listCashBoxes(db);
+  assert.equal(afterCloseBoxes.find((b) => b.id === mainBox.id)?.current_balance_cents, 115_000);
+
+  // 8) Purchases, Supplier Payments & Expenses paid from Cash Box (no drawer double-deduction)
+  const session2 = await svc.openCashSession(db, cashier, {
+    opening_cash_cents: 50_000,
+    opening_float_cents: 0,
+  });
+  const prod = await svc.createProduct(db, admin, {
+    name_fr: 'Huile Test',
+    name_ar: 'زيت تجريبي',
+    purchase_price_cents: 1_000,
+    unit_selling_price_cents: 1_500,
+    initial_stock_qty: 0,
+  });
+  const sup = (await svc.createSupplier(db, admin, {
+    name: 'Supplier CashBox',
+    opening_balance_cents: 0,
+  })) as { id: number };
+
+  // Purchase invoice paid partially from bankBox (15_000 out of 25_000)
+  const pur = (await svc.createPurchaseInvoice(db, admin, {
+    supplier_id: sup.id,
+    paid_cents: 15_000,
+    pay_from_cash_register: true, // Should be ignored when cash_box_id is set!
+    cash_box_id: bankBox.id,
+    items: [{ product_id: prod.id, qty: 25, unit_cost_cents: 1_000 }],
+  })) as unknown as { cash_box_id: number | null; cash_box_name: string | null };
+  assert.equal(pur.cash_box_id, bankBox.id);
+  assert.equal(pur.cash_box_name, 'Bank Reserve');
+
+  // Expense (supplier_payment category) paid from mainBox (10_000) -> delegates once, no double deduction!
+  const supExp = (await svc.createExpense(db, admin, {
+    category: 'supplier_payment',
+    supplier_id: sup.id,
+    amount_cents: 10_000,
+    description: 'Remaining supplier balance',
+    deduct_from_cash_register: true,
+    cash_box_id: mainBox.id,
+  })) as { cash_box_id: number | null };
+  assert.equal(supExp.cash_box_id, mainBox.id);
+
+  // Regular expense paid from mainBox (3_000)
+  await svc.createExpense(db, admin, {
+    category: 'electricity',
+    amount_cents: 3_000,
+    description: 'Monthly electricity bill',
+    deduct_from_cash_register: true,
+    cash_box_id: mainBox.id,
+  });
+
+  // Active cash session drawer MUST remain untouched (50_000)!
+  const activeAfter = await svc.getActiveCashSession(db, session2.terminal_id);
+  assert.equal(activeAfter?.expected_cash_cents, 50_000);
+  assert.equal(activeAfter?.cash_expenses_cents, 0);
+  assert.equal(activeAfter?.supplier_payments_cents, 0);
+
+  // Verify exact final balances:
+  // bankBox: 40_000 - 15_000 = 25_000
+  // mainBox: 115_000 - 10_000 - 3_000 = 102_000
+  const finalBoxes = await svc.listCashBoxes(db);
+  assert.equal(finalBoxes.find((b) => b.id === bankBox.id)?.current_balance_cents, 25_000);
+  assert.equal(finalBoxes.find((b) => b.id === mainBox.id)?.current_balance_cents, 102_000);
+
+  // 9) Deactivating a box prevents new operations
+  await svc.updateCashBox(db, admin, bankBox.id, { is_active: false });
+  await assert.rejects(
+    () => svc.depositToCashBox(db, admin, bankBox.id, { amount_cents: 500 }),
+    /inactive/
+  );
+  const activeList = await svc.listActiveCashBoxes(db);
+  assert.equal(activeList.length, 1);
+  assert.equal(activeList[0].id, mainBox.id);
+
+  // 10) Statistics & Ledger filtering accuracy
+  const statsAll = await svc.getCashBoxesStats(db);
+  assert.equal(statsAll.summary.total_current_balance_cents, 127_000);
+  assert.equal(statsAll.summary.total_boxes_count, 2);
+  assert.equal(statsAll.summary.active_boxes_count, 1);
+  assert.equal(statsAll.summary.deposits_count, 1);
+  assert.equal(statsAll.summary.withdrawals_count, 1);
+  assert.equal(statsAll.summary.transfers_count, 1);
+  assert.equal(statsAll.summary.closing_deposits_count, 1);
+  assert.equal(statsAll.summary.purchases_count, 2);
+  assert.equal(statsAll.summary.expenses_count, 1);
+  assert.equal(statsAll.summary.total_inflows_cents, 200_000); // 100k open + 25k dep + 40k xfer_in + 35k closing
+  assert.equal(statsAll.summary.total_outflows_cents, 73_000); // 5k wdr + 40k xfer_out + 15k pur + 10k sup + 3k exp
+
+  const xferLedger = await svc.listCashBoxTransactions(db, { txType: 'transfers' });
+  assert.equal(xferLedger.total, 2);
+  const mainStats = await svc.getCashBoxesStats(db, { cashBoxId: mainBox.id });
+  assert.equal(mainStats.boxes.length, 1);
+  assert.equal(mainStats.summary.total_current_balance_cents, 102_000);
+
+  // 11) HTTP API RBAC & Immutability verification
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({ db, dbPath, backupDir }));
+  server = http.createServer(app);
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as import('node:net').AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+
+  const adminToken = createAuthToken(admin);
+  const managerToken = createAuthToken(manager);
+  const cashierToken = createAuthToken(cashier);
+
+  // Authenticated non-admin CAN fetch active boxes for dropdowns
+  const activeRes = await fetch(`${baseUrl}/cash-boxes/active`, {
+    headers: { Authorization: `Bearer ${cashierToken}` },
+  });
+  assert.equal(activeRes.status, 200);
+  const activeJson = (await activeRes.json()) as Array<{ id: number }>;
+  assert.equal(activeJson.length, 1);
+
+  // Non-admin CANNOT access management, stats, transactions, or mutations
+  for (const [method, url, body] of [
+    ['GET', '/cash-boxes', undefined],
+    ['GET', '/cash-boxes/stats', undefined],
+    ['GET', '/cash-boxes/transactions', undefined],
+    ['POST', '/cash-boxes', { name: 'Hack Box', opening_balance_cents: 0 }],
+    ['POST', `/cash-boxes/${mainBox.id}/deposit`, { amount_cents: 100 }],
+    ['POST', `/cash-boxes/${mainBox.id}/withdraw`, { amount_cents: 100 }],
+    ['POST', '/cash-boxes/transfer', { source_cash_box_id: mainBox.id, destination_cash_box_id: bankBox.id, amount_cents: 100 }],
+  ] as const) {
+    const res = await fetch(`${baseUrl}${url}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${managerToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    assert.equal(res.status, 403, `Expected 403 for manager on ${method} ${url}`);
+  }
+
+  // Immutable ledger: NO DELETE endpoint exists
+  const delRes = await fetch(`${baseUrl}/cash-boxes/transactions/1`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(delRes.status, 404, 'Ledger transactions must not be deletable via API');
+
+  // Admin can read stats over HTTP
+  const statsRes = await fetch(`${baseUrl}/cash-boxes/stats`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(statsRes.status, 200);
+});
 

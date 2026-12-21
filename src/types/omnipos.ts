@@ -180,6 +180,8 @@ export interface PurchaseInvoice {
   costing_policy: string;
   status: 'paid' | 'partial' | 'unpaid';
   invoice_date: string;
+  cash_box_id?: number | null;
+  cash_box_name?: string | null;
   notes: string | null;
   created_at: string;
   items?: PurchaseItem[];
@@ -193,6 +195,8 @@ export interface SupplierPayment {
   user_id: number;
   user_name?: string;
   cash_session_id: number | null;
+  cash_box_id?: number | null;
+  cash_box_name?: string | null;
   amount_cents: number;
   payment_date: string;
   notes: string | null;
@@ -274,6 +278,8 @@ export interface Expense {
   user_id: number;
   user_name?: string;
   cash_session_id: number | null;
+  cash_box_id?: number | null;
+  cash_box_name?: string | null;
   supplier_payment_id: number | null;
   created_at: string;
 }
@@ -296,7 +302,98 @@ export interface CashSession {
   actual_cash_cents: number | null;
   difference_cents: number | null;
   status: 'open' | 'closed';
+  destination_cash_box_id?: number | null;
+  destination_cash_box_name_snapshot?: string | null;
   notes: string | null;
+}
+
+export type CashBoxTxType =
+  | 'opening_balance'
+  | 'deposit'
+  | 'withdrawal'
+  | 'transfer_in'
+  | 'transfer_out'
+  | 'cashier_closing_deposit'
+  | 'purchase_payment'
+  | 'expense_payment';
+
+export interface CashBox {
+  id: number;
+  name: string;
+  description: string | null;
+  opening_balance_cents: number;
+  current_balance_cents: number;
+  is_active: number;
+  created_by_user_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CashBoxTransaction {
+  id: number;
+  cash_box_id: number;
+  cash_box_name?: string;
+  tx_type: CashBoxTxType;
+  direction: 'in' | 'out';
+  amount_cents: number;
+  balance_before_cents: number;
+  balance_after_cents: number;
+  transfer_group_id: string | null;
+  related_cash_box_id: number | null;
+  related_cash_box_name?: string | null;
+  source_type: string | null;
+  source_id: number | null;
+  source_label: string | null;
+  user_id: number | null;
+  user_name_snapshot: string;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface CashBoxPeriodStats {
+  cash_box_id: number;
+  name: string;
+  description: string | null;
+  is_active: number;
+  current_balance_cents: number;
+  opening_balance_cents: number;
+  total_inflows_cents: number;
+  total_outflows_cents: number;
+  deposits_count: number;
+  withdrawals_count: number;
+  transfers_in_count: number;
+  transfers_out_count: number;
+  transfers_count: number;
+  closing_deposits_count: number;
+  purchases_count: number;
+  expenses_count: number;
+  tx_count: number;
+}
+
+export interface CashBoxesStatsResponse {
+  summary: {
+    total_current_balance_cents: number;
+    active_boxes_count: number;
+    total_boxes_count: number;
+    total_inflows_cents: number;
+    total_outflows_cents: number;
+    deposits_count: number;
+    withdrawals_count: number;
+    transfers_count: number;
+    closing_deposits_count: number;
+    purchases_count: number;
+    expenses_count: number;
+    tx_count: number;
+  };
+  boxes: CashBoxPeriodStats[];
+}
+
+export interface CashBoxTransactionsResponse {
+  items: CashBoxTransaction[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
 }
 
 export interface CashSessionReport extends CashSession {
@@ -599,6 +696,7 @@ export type RealtimeEventType =
   | 'connected'
   | 'terminals:updated'
   | 'cash:changed'
+  | 'cash_box:changed'
   | 'sale:created'
   | 'return:created'
   | 'product:changed'

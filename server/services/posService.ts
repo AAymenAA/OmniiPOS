@@ -1,9 +1,16 @@
 import { DatabaseSync } from 'node:sqlite';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
   ApplicationSettings,
+  CashBox,
+  CashBoxPeriodStats,
+  CashBoxesStatsResponse,
+  CashBoxTransaction,
+  CashBoxTransactionsResponse,
+  CashBoxTxType,
   CashSession,
   CsvImportError,
   CsvImportResult,
@@ -2278,7 +2285,7 @@ export async function closeCashSession(
   db: DbClient,
   actor: User,
   sessionId: number,
-  input: { actual_cash_cents: number; notes?: string }
+  input: { actual_cash_cents: number; notes?: string; destination_cash_box_id?: number | null }
 ): Promise<CashSession> {
   if (!hasPermission(actor.role, 'cash.close')) {
     throw new AppError(403, 'Only an administrator can close cash register sessions', 'FORBIDDEN');
@@ -2287,11 +2294,48 @@ export async function closeCashSession(
   if (Number.isNaN(actualCash) || actualCash < 0) {
     throw new AppError(400, 'Actual counted cash must be zero or positive');
   }
+  const destinationCashBoxId = parseOptionalCashBoxId(input.destination_cash_box_id);
 
   return db.transaction(async (tx) => {
-    const session = await tx.get<CashSession>('SELECT * FROM cash_sessions WHERE id = ?', sessionId);
+    const sessionLock = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
+    const session = await tx.get<CashSession>(
+      `SELECT * FROM cash_sessions WHERE id = ?${sessionLock}`,
+      sessionId
+    );
     if (!session) throw new AppError(404, 'Cash session not found');
-    if (session.status !== 'open') throw new AppError(400, 'Cash session is already closed');
+    if (session.status !== 'open') {
+      throw new AppError(400, 'Cash session is already closed', 'SESSION_ALREADY_CLOSED');
+    }
+
+    let destinationBox: CashBox | null = null;
+    if (destinationCashBoxId !== null) {
+      const boxLock = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
+      const box = await tx.get<CashBox>(
+        `SELECT * FROM cash_boxes WHERE id = ?${boxLock}`,
+        destinationCashBoxId
+      );
+      if (!box) {
+        throw new AppError(404, 'Selected cash box not found', 'CASH_BOX_NOT_FOUND');
+      }
+      if (box.is_active !== 1) {
+        throw new AppError(400, 'Selected cash box is inactive', 'CASH_BOX_INACTIVE');
+      }
+      const existingClosingTx = await tx.get<{ id: number }>(
+        `SELECT id FROM cash_box_transactions
+         WHERE tx_type = 'cashier_closing_deposit'
+           AND source_type = 'cash_session'
+           AND source_id = ?`,
+        sessionId
+      );
+      if (existingClosingTx) {
+        throw new AppError(
+          409,
+          'Closing funds for this session have already been transferred',
+          'CLOSING_ALREADY_TRANSFERRED'
+        );
+      }
+      destinationBox = box;
+    }
 
     const expected = computeExpectedCash(session);
     const difference = actualCash - expected;
@@ -2303,11 +2347,15 @@ export async function closeCashSession(
         difference_cents = ?,
         status = 'closed',
         closed_at = ${tx.nowExpr()},
+        destination_cash_box_id = ?,
+        destination_cash_box_name_snapshot = ?,
         notes = COALESCE(?, notes)
        WHERE id = ?`,
       expected,
       actualCash,
       difference,
+      destinationBox?.id ?? null,
+      destinationBox?.name ?? null,
       input.notes?.trim() || null,
       sessionId
     );
@@ -2322,11 +2370,29 @@ export async function closeCashSession(
       `Expected ${expected}, Actual ${actualCash}, Diff ${difference}`
     );
 
+    if (destinationBox && actualCash > 0) {
+      const sourceLabel = `#${sessionId} · ${session.terminal_name_snapshot || session.terminal_id}`;
+      await recordCashBoxTransaction(tx, actor, {
+        cashBoxId: destinationBox.id,
+        txType: 'cashier_closing_deposit',
+        direction: 'in',
+        amountCents: actualCash,
+        sourceType: 'cash_session',
+        sourceId: sessionId,
+        sourceLabel,
+        notes:
+          input.notes?.trim() ||
+          `Cashier session #${sessionId} closing (${session.user_name_snapshot})`,
+      });
+    }
+
     await logAudit(tx, actor, 'CLOSE_CASH_SESSION', 'cash_session', sessionId, {
       expected,
       actualCash,
       difference,
       terminalId: session.terminal_id,
+      destinationCashBoxId: destinationBox?.id ?? null,
+      destinationCashBoxName: destinationBox?.name ?? null,
     });
 
     return (await tx.get<CashSession>('SELECT * FROM cash_sessions WHERE id = ?', sessionId))!;
@@ -2885,7 +2951,11 @@ export async function getSupplierStatement(db: DbClient, supplierId: number) {
     supplierId
   );
   const payments = await db.all(
-    'SELECT * FROM supplier_payments WHERE supplier_id = ? ORDER BY payment_date DESC, id DESC',
+    `SELECT sp.*, cb.name as cash_box_name
+     FROM supplier_payments sp
+     LEFT JOIN cash_boxes cb ON cb.id = sp.cash_box_id
+     WHERE sp.supplier_id = ?
+     ORDER BY sp.payment_date DESC, sp.id DESC`,
     supplierId
   );
   return { supplier, invoices, payments };
@@ -2900,6 +2970,7 @@ export async function createPurchaseInvoice(
     invoice_date?: string;
     paid_cents: number;
     pay_from_cash_register?: boolean;
+    cash_box_id?: number | null;
     notes?: string;
     items: Array<{ product_id: number; qty: number; unit_cost_cents: number }>;
   },
@@ -2965,16 +3036,17 @@ export async function createPurchaseInvoice(
     const remainingCents = totalCents - paidCents;
     const status = remainingCents === 0 ? 'paid' : paidCents > 0 ? 'partial' : 'unpaid';
 
+    const cashBoxId = paidCents > 0 ? parseOptionalCashBoxId(input.cash_box_id) : null;
     const activeSession =
-      paidCents > 0 && input.pay_from_cash_register !== false
+      paidCents > 0 && cashBoxId === null && input.pay_from_cash_register !== false
         ? await getActiveCashSession(tx, terminal.terminalId)
         : null;
 
     const purchaseId = await tx.insertReturningId(
       `INSERT INTO purchase_invoices (
         invoice_number, supplier_id, supplier_ref, user_id, total_cents,
-        paid_cents, remaining_cents, costing_policy, status, invoice_date, notes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        paid_cents, remaining_cents, costing_policy, status, invoice_date, cash_box_id, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       invoiceNumber,
       supplier.id,
       supplierRef,
@@ -2985,6 +3057,7 @@ export async function createPurchaseInvoice(
       costingPolicy,
       status,
       invoiceDate,
+      cashBoxId,
       input.notes?.trim() || null
     );
 
@@ -3059,18 +3132,30 @@ export async function createPurchaseInvoice(
     if (paidCents > 0) {
       const payId = await tx.insertReturningId(
         `INSERT INTO supplier_payments (
-          supplier_id, purchase_invoice_id, user_id, cash_session_id, amount_cents, payment_date, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          supplier_id, purchase_invoice_id, user_id, cash_session_id, cash_box_id, amount_cents, payment_date, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         supplier.id,
         purchaseId,
         actor.id,
         activeSession?.id ?? null,
+        cashBoxId,
         paidCents,
         invoiceDate,
         `Initial payment for ${invoiceNumber}`
       );
 
-      if (activeSession) {
+      if (cashBoxId !== null) {
+        await recordCashBoxTransaction(tx, actor, {
+          cashBoxId,
+          txType: 'purchase_payment',
+          direction: 'out',
+          amountCents: paidCents,
+          sourceType: 'purchase_invoice',
+          sourceId: purchaseId,
+          sourceLabel: `${invoiceNumber} · ${supplier.name}`,
+          notes: input.notes?.trim() || `Purchase invoice ${invoiceNumber} (${supplier.name})`,
+        });
+      } else if (activeSession) {
         const nextSupPay = activeSession.supplier_payments_cents + paidCents;
         const nextExpected = computeExpectedCash({
           ...activeSession,
@@ -3101,6 +3186,7 @@ export async function createPurchaseInvoice(
       totalCents,
       paidCents,
       remainingCents,
+      cashBoxId,
     });
 
     return getPurchaseById(tx, purchaseId);
@@ -3109,10 +3195,11 @@ export async function createPurchaseInvoice(
 
 export async function listPurchases(db: DbClient, limit = 150) {
   return db.all(
-    `SELECT pi.*, s.name as supplier_name, u.full_name as user_name
+    `SELECT pi.*, s.name as supplier_name, u.full_name as user_name, cb.name as cash_box_name
      FROM purchase_invoices pi
      JOIN suppliers s ON s.id = pi.supplier_id
      JOIN users u ON u.id = pi.user_id
+     LEFT JOIN cash_boxes cb ON cb.id = pi.cash_box_id
      ORDER BY pi.id DESC LIMIT ?`,
     limit
   );
@@ -3120,10 +3207,11 @@ export async function listPurchases(db: DbClient, limit = 150) {
 
 export async function getPurchaseById(db: DbClient, id: number) {
   const inv = await db.get<Record<string, unknown>>(
-    `SELECT pi.*, s.name as supplier_name, u.full_name as user_name
+    `SELECT pi.*, s.name as supplier_name, u.full_name as user_name, cb.name as cash_box_name
      FROM purchase_invoices pi
      JOIN suppliers s ON s.id = pi.supplier_id
      JOIN users u ON u.id = pi.user_id
+     LEFT JOIN cash_boxes cb ON cb.id = pi.cash_box_id
      WHERE pi.id = ?`,
     id
   );
@@ -3141,6 +3229,7 @@ export async function recordSupplierPayment(
     amount_cents: number;
     payment_date?: string;
     pay_from_cash_register?: boolean;
+    cash_box_id?: number | null;
     notes?: string;
   },
   terminalCtx?: Partial<TerminalContext>
@@ -3151,6 +3240,7 @@ export async function recordSupplierPayment(
   }
 
   const terminal = normalizeTerminalContext(terminalCtx);
+  const cashBoxId = parseOptionalCashBoxId(input.cash_box_id);
 
   return db.transaction(async (tx) => {
     const supplier = await tx.get<{ id: number; name: string; current_balance_cents: number }>(
@@ -3182,17 +3272,20 @@ export async function recordSupplierPayment(
     }
 
     const activeSession =
-      input.pay_from_cash_register !== false ? await getActiveCashSession(tx, terminal.terminalId) : null;
+      cashBoxId === null && input.pay_from_cash_register !== false
+        ? await getActiveCashSession(tx, terminal.terminalId)
+        : null;
     const payDate = input.payment_date?.slice(0, 10) || todayISO();
 
     const paymentId = await tx.insertReturningId(
       `INSERT INTO supplier_payments (
-        supplier_id, purchase_invoice_id, user_id, cash_session_id, amount_cents, payment_date, notes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        supplier_id, purchase_invoice_id, user_id, cash_session_id, cash_box_id, amount_cents, payment_date, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       supplier.id,
       input.purchase_invoice_id ?? null,
       actor.id,
       activeSession?.id ?? null,
+      cashBoxId,
       amount,
       payDate,
       input.notes?.trim() || null
@@ -3204,7 +3297,18 @@ export async function recordSupplierPayment(
       supplier.id
     );
 
-    if (activeSession) {
+    if (cashBoxId !== null) {
+      await recordCashBoxTransaction(tx, actor, {
+        cashBoxId,
+        txType: 'purchase_payment',
+        direction: 'out',
+        amountCents: amount,
+        sourceType: 'supplier_payment',
+        sourceId: paymentId,
+        sourceLabel: supplier.name,
+        notes: input.notes?.trim() || `Supplier payment: ${supplier.name}`,
+      });
+    } else if (activeSession) {
       const nextSupPay = activeSession.supplier_payments_cents + amount;
       const nextExpected = computeExpectedCash({
         ...activeSession,
@@ -3231,9 +3335,16 @@ export async function recordSupplierPayment(
     await logAudit(tx, actor, 'SUPPLIER_PAYMENT', 'supplier_payment', paymentId, {
       supplierId: supplier.id,
       amount,
+      cashBoxId,
     });
 
-    return tx.get('SELECT * FROM supplier_payments WHERE id = ?', paymentId);
+    return tx.get(
+      `SELECT sp.*, cb.name as cash_box_name
+       FROM supplier_payments sp
+       LEFT JOIN cash_boxes cb ON cb.id = sp.cash_box_id
+       WHERE sp.id = ?`,
+      paymentId
+    );
   });
 }
 
@@ -3263,9 +3374,10 @@ export async function listExpenses(
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   return db.all(
-    `SELECT e.*, u.full_name as user_name
+    `SELECT e.*, u.full_name as user_name, cb.name as cash_box_name
      FROM expenses e
      JOIN users u ON u.id = e.user_id
+     LEFT JOIN cash_boxes cb ON cb.id = e.cash_box_id
      ${where}
      ORDER BY e.expense_date DESC, e.id DESC`,
     ...params
@@ -3281,6 +3393,7 @@ export async function createExpense(
     description: string;
     expense_date?: string;
     deduct_from_cash_register?: boolean;
+    cash_box_id?: number | null;
     supplier_id?: number;
   },
   terminalCtx?: Partial<TerminalContext>
@@ -3305,6 +3418,7 @@ export async function createExpense(
   }
 
   const terminal = normalizeTerminalContext(terminalCtx);
+  const cashBoxId = parseOptionalCashBoxId(input.cash_box_id);
 
   if (input.category === 'supplier_payment' && input.supplier_id) {
     const payment = (await recordSupplierPayment(
@@ -3314,42 +3428,65 @@ export async function createExpense(
         supplier_id: input.supplier_id,
         amount_cents: amount,
         payment_date: input.expense_date,
-        pay_from_cash_register: input.deduct_from_cash_register,
+        pay_from_cash_register: cashBoxId === null ? input.deduct_from_cash_register : false,
+        cash_box_id: cashBoxId,
         notes: desc,
       },
       terminal
-    )) as { id: number; cash_session_id: number | null };
+    )) as { id: number; cash_session_id: number | null; cash_box_id?: number | null };
 
     const expenseId = await db.insertReturningId(
-      `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, supplier_payment_id)
-       VALUES ('supplier_payment', ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, cash_box_id, supplier_payment_id)
+       VALUES ('supplier_payment', ?, ?, ?, ?, ?, ?, ?)`,
       amount,
       desc,
       input.expense_date?.slice(0, 10) || todayISO(),
       actor.id,
       payment.cash_session_id,
+      payment.cash_box_id ?? null,
       payment.id
     );
-    return db.get('SELECT * FROM expenses WHERE id = ?', expenseId);
+    return db.get(
+      `SELECT e.*, u.full_name as user_name, cb.name as cash_box_name
+       FROM expenses e
+       JOIN users u ON u.id = e.user_id
+       LEFT JOIN cash_boxes cb ON cb.id = e.cash_box_id
+       WHERE e.id = ?`,
+      expenseId
+    );
   }
 
   return db.transaction(async (tx) => {
     const activeSession =
-      input.deduct_from_cash_register !== false ? await getActiveCashSession(tx, terminal.terminalId) : null;
+      cashBoxId === null && input.deduct_from_cash_register !== false
+        ? await getActiveCashSession(tx, terminal.terminalId)
+        : null;
     const expDate = input.expense_date?.slice(0, 10) || todayISO();
 
     const expenseId = await tx.insertReturningId(
-      `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, supplier_payment_id)
-       VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+      `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, cash_box_id, supplier_payment_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
       input.category,
       amount,
       desc,
       expDate,
       actor.id,
-      activeSession?.id ?? null
+      activeSession?.id ?? null,
+      cashBoxId
     );
 
-    if (activeSession) {
+    if (cashBoxId !== null) {
+      await recordCashBoxTransaction(tx, actor, {
+        cashBoxId,
+        txType: 'expense_payment',
+        direction: 'out',
+        amountCents: amount,
+        sourceType: 'expense',
+        sourceId: expenseId,
+        sourceLabel: `${input.category}: ${desc}`,
+        notes: desc,
+      });
+    } else if (activeSession) {
       const nextExp = activeSession.cash_expenses_cents + amount;
       const nextExpected = computeExpectedCash({
         ...activeSession,
@@ -3373,8 +3510,19 @@ export async function createExpense(
       );
     }
 
-    await logAudit(tx, actor, 'CREATE_EXPENSE', 'expense', expenseId, { category: input.category, amount });
-    return tx.get('SELECT * FROM expenses WHERE id = ?', expenseId);
+    await logAudit(tx, actor, 'CREATE_EXPENSE', 'expense', expenseId, {
+      category: input.category,
+      amount,
+      cashBoxId,
+    });
+    return tx.get(
+      `SELECT e.*, u.full_name as user_name, cb.name as cash_box_name
+       FROM expenses e
+       JOIN users u ON u.id = e.user_id
+       LEFT JOIN cash_boxes cb ON cb.id = e.cash_box_id
+       WHERE e.id = ?`,
+      expenseId
+    );
   });
 }
 
@@ -3669,9 +3817,7 @@ export async function getDashboardMetrics(
   }
 
   const salesAfterReturns = Number(salesAgg.total_sales_cents) - Number(returnsAgg.total_returns_cents);
-  const totalExpenses = Number(expensesAgg.total_expenses_cents || 0);
-  const paidPurchases = Number(supplierPaymentsAgg.paid_purchases_cents || 0);
-  const netSales = salesAfterReturns - totalExpenses - paidPurchases;
+  const netSales = salesAfterReturns;
   const netCogs = Math.max(0, Number(cogsSales.cogs_cents) - Number(cogsReturns.returned_cost_cents));
   const grossProfit = salesAfterReturns - netCogs;
 
@@ -3895,7 +4041,7 @@ export async function getDashboardMetrics(
       const tSalesAfterReturns = tSales - tReturns;
       const tExpenses = expTermMap.get(code) ?? 0;
       const tPaidPurchases = supPayTermMap.get(code) ?? 0;
-      const tNet = tSalesAfterReturns - tExpenses - tPaidPurchases;
+      const tNet = tSalesAfterReturns;
       const tCogs = Math.max(0, (cogsSalesTermMap.get(code) ?? 0) - (cogsRetTermMap.get(code) ?? 0));
       return {
         terminal_id: code,
@@ -4894,3 +5040,633 @@ export async function markProductRequestPurchased(
 
   return { purchased: true, id };
 }
+
+// ============================================================================
+// CASH BOXES MANAGEMENT (IMMUTABLE LEDGER)
+// ============================================================================
+
+const VALID_CASH_BOX_TX_TYPES = new Set<CashBoxTxType>([
+  'opening_balance',
+  'deposit',
+  'withdrawal',
+  'transfer_in',
+  'transfer_out',
+  'cashier_closing_deposit',
+  'purchase_payment',
+  'expense_payment',
+]);
+
+function assertCashBoxAdmin(actor: User): void {
+  if (actor.role !== 'admin') {
+    throw new AppError(403, 'Only an administrator can manage cash boxes', 'FORBIDDEN');
+  }
+}
+
+export function parseOptionalCashBoxId(raw: unknown): number | null {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new AppError(400, 'Invalid cash box ID', 'INVALID_CASH_BOX_ID');
+  }
+  return parsed;
+}
+
+function normalizeCashBoxRow(row: CashBox): CashBox {
+  return {
+    ...row,
+    opening_balance_cents: Number(row.opening_balance_cents || 0),
+    current_balance_cents: Number(row.current_balance_cents || 0),
+    is_active: Number(row.is_active ? 1 : 0),
+  };
+}
+
+function normalizeCashBoxTxRow(row: CashBoxTransaction): CashBoxTransaction {
+  return {
+    ...row,
+    amount_cents: Number(row.amount_cents || 0),
+    balance_before_cents: Number(row.balance_before_cents || 0),
+    balance_after_cents: Number(row.balance_after_cents || 0),
+  };
+}
+
+/**
+ * Single atomic entry point for modifying a cash box balance.
+ * Every balance update ALWAYS writes a matching immutable ledger row in the same transaction.
+ */
+async function recordCashBoxTransaction(
+  tx: DbClient,
+  actor: User,
+  params: {
+    cashBoxId: number;
+    txType: CashBoxTxType;
+    direction: 'in' | 'out';
+    amountCents: number;
+    sourceType?: string | null;
+    sourceId?: number | null;
+    sourceLabel?: string | null;
+    transferGroupId?: string | null;
+    relatedCashBoxId?: number | null;
+    notes?: string | null;
+    requireActive?: boolean;
+  }
+): Promise<{ box: CashBox; transaction: CashBoxTransaction }> {
+  const amount = Math.round(Number(params.amountCents));
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new AppError(400, 'Transaction amount must be positive', 'INVALID_AMOUNT');
+  }
+  if (!VALID_CASH_BOX_TX_TYPES.has(params.txType)) {
+    throw new AppError(400, 'Invalid cash box transaction type');
+  }
+
+  const lockSql = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
+  const box = await tx.get<CashBox>(
+    `SELECT * FROM cash_boxes WHERE id = ?${lockSql}`,
+    params.cashBoxId
+  );
+  if (!box) {
+    throw new AppError(404, 'Cash box not found', 'CASH_BOX_NOT_FOUND');
+  }
+  if (params.requireActive !== false && Number(box.is_active) !== 1) {
+    throw new AppError(400, `Cash box "${box.name}" is inactive`, 'CASH_BOX_INACTIVE');
+  }
+
+  const balanceBefore = Number(box.current_balance_cents || 0);
+  if (params.direction === 'out' && balanceBefore < amount) {
+    throw new AppError(
+      400,
+      `Insufficient balance in cash box "${box.name}"`,
+      'INSUFFICIENT_CASH_BOX_BALANCE'
+    );
+  }
+  const balanceAfter =
+    params.direction === 'in' ? balanceBefore + amount : balanceBefore - amount;
+
+  const txId = await tx.insertReturningId(
+    `INSERT INTO cash_box_transactions (
+      cash_box_id, tx_type, direction, amount_cents,
+      balance_before_cents, balance_after_cents,
+      transfer_group_id, related_cash_box_id,
+      source_type, source_id, source_label,
+      user_id, user_name_snapshot, notes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    box.id,
+    params.txType,
+    params.direction,
+    amount,
+    balanceBefore,
+    balanceAfter,
+    params.transferGroupId ?? null,
+    params.relatedCashBoxId ?? null,
+    params.sourceType ?? null,
+    params.sourceId ?? null,
+    params.sourceLabel?.trim() || null,
+    actor.id,
+    actor.full_name || actor.username,
+    params.notes?.trim() || null
+  );
+
+  await tx.run(
+    `UPDATE cash_boxes SET current_balance_cents = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
+    balanceAfter,
+    box.id
+  );
+
+  const updatedBox = (await tx.get<CashBox>('SELECT * FROM cash_boxes WHERE id = ?', box.id))!;
+  const insertedTx = (await tx.get<CashBoxTransaction>(
+    `SELECT t.*, cb.name as cash_box_name, rcb.name as related_cash_box_name
+     FROM cash_box_transactions t
+     JOIN cash_boxes cb ON cb.id = t.cash_box_id
+     LEFT JOIN cash_boxes rcb ON rcb.id = t.related_cash_box_id
+     WHERE t.id = ?`,
+    txId
+  ))!;
+
+  return {
+    box: normalizeCashBoxRow(updatedBox),
+    transaction: normalizeCashBoxTxRow(insertedTx),
+  };
+}
+
+export async function listCashBoxes(db: DbClient): Promise<CashBox[]> {
+  const rows = await db.all<CashBox>('SELECT * FROM cash_boxes ORDER BY is_active DESC, name ASC, id ASC');
+  return rows.map(normalizeCashBoxRow);
+}
+
+export async function listActiveCashBoxes(db: DbClient): Promise<CashBox[]> {
+  const rows = await db.all<CashBox>(
+    'SELECT * FROM cash_boxes WHERE is_active = 1 ORDER BY name ASC, id ASC'
+  );
+  return rows.map(normalizeCashBoxRow);
+}
+
+export async function createCashBox(
+  db: DbClient,
+  actor: User,
+  input: { name: string; description?: string | null; opening_balance_cents?: number }
+): Promise<CashBox> {
+  assertCashBoxAdmin(actor);
+  const name = String(input.name || '').trim();
+  if (!name) throw new AppError(400, 'Cash box name is required');
+  if (name.length > 100) throw new AppError(400, 'Cash box name is too long (max 100 characters)');
+  const description = input.description ? String(input.description).trim().slice(0, 400) : null;
+  const openingBalance =
+    input.opening_balance_cents === undefined || input.opening_balance_cents === null
+      ? 0
+      : Math.round(Number(input.opening_balance_cents));
+  if (Number.isNaN(openingBalance) || openingBalance < 0) {
+    throw new AppError(400, 'Opening balance must be zero or positive');
+  }
+
+  return db.transaction(async (tx) => {
+    const dup = await tx.get<{ id: number }>(
+      'SELECT id FROM cash_boxes WHERE LOWER(name) = LOWER(?)',
+      name
+    );
+    if (dup) {
+      throw new AppError(409, 'A cash box with this name already exists', 'DUPLICATE_CASH_BOX');
+    }
+
+    const boxId = await tx.insertReturningId(
+      `INSERT INTO cash_boxes (
+        name, description, opening_balance_cents, current_balance_cents, is_active, created_by_user_id
+      ) VALUES (?, ?, ?, 0, 1, ?)`,
+      name,
+      description,
+      openingBalance,
+      actor.id
+    );
+
+    if (openingBalance > 0) {
+      await recordCashBoxTransaction(tx, actor, {
+        cashBoxId: boxId,
+        txType: 'opening_balance',
+        direction: 'in',
+        amountCents: openingBalance,
+        sourceType: 'opening_balance',
+        sourceId: boxId,
+        sourceLabel: name,
+        notes: 'Opening balance',
+        requireActive: false,
+      });
+    }
+
+    await logAudit(tx, actor, 'CREATE_CASH_BOX', 'cash_box', boxId, {
+      name,
+      openingBalance,
+    });
+
+    const created = (await tx.get<CashBox>('SELECT * FROM cash_boxes WHERE id = ?', boxId))!;
+    return normalizeCashBoxRow(created);
+  });
+}
+
+export async function updateCashBox(
+  db: DbClient,
+  actor: User,
+  cashBoxId: number,
+  input: { name?: string; description?: string | null; is_active?: boolean | number }
+): Promise<CashBox> {
+  assertCashBoxAdmin(actor);
+  if (!Number.isInteger(cashBoxId) || cashBoxId <= 0) {
+    throw new AppError(400, 'Invalid cash box ID');
+  }
+
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<CashBox>('SELECT * FROM cash_boxes WHERE id = ?', cashBoxId);
+    if (!existing) {
+      throw new AppError(404, 'Cash box not found', 'CASH_BOX_NOT_FOUND');
+    }
+
+    const nextName = input.name !== undefined ? String(input.name).trim() : existing.name;
+    if (!nextName) throw new AppError(400, 'Cash box name is required');
+    if (nextName.length > 100) {
+      throw new AppError(400, 'Cash box name is too long (max 100 characters)');
+    }
+
+    if (nextName.toLowerCase() !== existing.name.toLowerCase()) {
+      const dup = await tx.get<{ id: number }>(
+        'SELECT id FROM cash_boxes WHERE LOWER(name) = LOWER(?) AND id != ?',
+        nextName,
+        cashBoxId
+      );
+      if (dup) {
+        throw new AppError(409, 'A cash box with this name already exists', 'DUPLICATE_CASH_BOX');
+      }
+    }
+
+    const nextDesc =
+      input.description !== undefined
+        ? input.description
+          ? String(input.description).trim().slice(0, 400)
+          : null
+        : existing.description;
+    const nextActive =
+      input.is_active !== undefined ? (input.is_active ? 1 : 0) : Number(existing.is_active ? 1 : 0);
+
+    await tx.run(
+      `UPDATE cash_boxes
+       SET name = ?, description = ?, is_active = ?, updated_at = ${tx.nowExpr()}
+       WHERE id = ?`,
+      nextName,
+      nextDesc,
+      nextActive,
+      cashBoxId
+    );
+
+    await logAudit(tx, actor, 'UPDATE_CASH_BOX', 'cash_box', cashBoxId, {
+      name: nextName,
+      description: nextDesc,
+      is_active: nextActive,
+    });
+
+    const updated = (await tx.get<CashBox>('SELECT * FROM cash_boxes WHERE id = ?', cashBoxId))!;
+    return normalizeCashBoxRow(updated);
+  });
+}
+
+export async function depositToCashBox(
+  db: DbClient,
+  actor: User,
+  cashBoxId: number,
+  input: { amount_cents: number; notes?: string | null }
+): Promise<{ box: CashBox; transaction: CashBoxTransaction }> {
+  assertCashBoxAdmin(actor);
+  if (!Number.isInteger(cashBoxId) || cashBoxId <= 0) {
+    throw new AppError(400, 'Invalid cash box ID');
+  }
+  const amount = Math.round(Number(input.amount_cents));
+  if (Number.isNaN(amount) || amount <= 0) {
+    throw new AppError(400, 'Deposit amount must be positive');
+  }
+
+  return db.transaction(async (tx) => {
+    const result = await recordCashBoxTransaction(tx, actor, {
+      cashBoxId,
+      txType: 'deposit',
+      direction: 'in',
+      amountCents: amount,
+      sourceType: 'manual',
+      sourceLabel: 'Manual deposit',
+      notes: input.notes?.trim() || null,
+    });
+    await logAudit(tx, actor, 'CASH_BOX_DEPOSIT', 'cash_box', cashBoxId, {
+      amount,
+      txId: result.transaction.id,
+      balanceAfter: result.box.current_balance_cents,
+    });
+    return result;
+  });
+}
+
+export async function withdrawFromCashBox(
+  db: DbClient,
+  actor: User,
+  cashBoxId: number,
+  input: { amount_cents: number; notes?: string | null }
+): Promise<{ box: CashBox; transaction: CashBoxTransaction }> {
+  assertCashBoxAdmin(actor);
+  if (!Number.isInteger(cashBoxId) || cashBoxId <= 0) {
+    throw new AppError(400, 'Invalid cash box ID');
+  }
+  const amount = Math.round(Number(input.amount_cents));
+  if (Number.isNaN(amount) || amount <= 0) {
+    throw new AppError(400, 'Withdrawal amount must be positive');
+  }
+
+  return db.transaction(async (tx) => {
+    const result = await recordCashBoxTransaction(tx, actor, {
+      cashBoxId,
+      txType: 'withdrawal',
+      direction: 'out',
+      amountCents: amount,
+      sourceType: 'manual',
+      sourceLabel: 'Manual withdrawal',
+      notes: input.notes?.trim() || null,
+    });
+    await logAudit(tx, actor, 'CASH_BOX_WITHDRAWAL', 'cash_box', cashBoxId, {
+      amount,
+      txId: result.transaction.id,
+      balanceAfter: result.box.current_balance_cents,
+    });
+    return result;
+  });
+}
+
+export async function transferBetweenCashBoxes(
+  db: DbClient,
+  actor: User,
+  input: {
+    source_cash_box_id: number;
+    destination_cash_box_id: number;
+    amount_cents: number;
+    notes?: string | null;
+  }
+): Promise<{
+  transfer_group_id: string;
+  source_box: CashBox;
+  destination_box: CashBox;
+  out_transaction: CashBoxTransaction;
+  in_transaction: CashBoxTransaction;
+}> {
+  assertCashBoxAdmin(actor);
+  const sourceId = Number(input.source_cash_box_id);
+  const destinationId = Number(input.destination_cash_box_id);
+  const amount = Math.round(Number(input.amount_cents));
+
+  if (!Number.isInteger(sourceId) || sourceId <= 0) {
+    throw new AppError(400, 'Invalid source cash box ID');
+  }
+  if (!Number.isInteger(destinationId) || destinationId <= 0) {
+    throw new AppError(400, 'Invalid destination cash box ID');
+  }
+  if (sourceId === destinationId) {
+    throw new AppError(400, 'Source and destination cash boxes must be different');
+  }
+  if (Number.isNaN(amount) || amount <= 0) {
+    throw new AppError(400, 'Transfer amount must be positive');
+  }
+
+  const notes = input.notes?.trim() || null;
+
+  return db.transaction(async (tx) => {
+    // Lock in deterministic ID order on PostgreSQL to prevent deadlocks
+    if (tx.dialect === 'postgres') {
+      const [firstId, secondId] = sourceId < destinationId ? [sourceId, destinationId] : [destinationId, sourceId];
+      await tx.get('SELECT id FROM cash_boxes WHERE id = ? FOR UPDATE', firstId);
+      await tx.get('SELECT id FROM cash_boxes WHERE id = ? FOR UPDATE', secondId);
+    }
+
+    const sourceBox = await tx.get<CashBox>('SELECT * FROM cash_boxes WHERE id = ?', sourceId);
+    if (!sourceBox) throw new AppError(404, 'Source cash box not found', 'CASH_BOX_NOT_FOUND');
+    if (Number(sourceBox.is_active) !== 1) {
+      throw new AppError(400, `Cash box "${sourceBox.name}" is inactive`, 'CASH_BOX_INACTIVE');
+    }
+
+    const destBox = await tx.get<CashBox>('SELECT * FROM cash_boxes WHERE id = ?', destinationId);
+    if (!destBox) throw new AppError(404, 'Destination cash box not found', 'CASH_BOX_NOT_FOUND');
+    if (Number(destBox.is_active) !== 1) {
+      throw new AppError(400, `Cash box "${destBox.name}" is inactive`, 'CASH_BOX_INACTIVE');
+    }
+
+    const transferGroupId = crypto.randomUUID();
+
+    const outRes = await recordCashBoxTransaction(tx, actor, {
+      cashBoxId: sourceBox.id,
+      txType: 'transfer_out',
+      direction: 'out',
+      amountCents: amount,
+      transferGroupId,
+      relatedCashBoxId: destBox.id,
+      sourceType: 'transfer',
+      sourceId: destBox.id,
+      sourceLabel: destBox.name,
+      notes,
+    });
+
+    const inRes = await recordCashBoxTransaction(tx, actor, {
+      cashBoxId: destBox.id,
+      txType: 'transfer_in',
+      direction: 'in',
+      amountCents: amount,
+      transferGroupId,
+      relatedCashBoxId: sourceBox.id,
+      sourceType: 'transfer',
+      sourceId: sourceBox.id,
+      sourceLabel: sourceBox.name,
+      notes,
+    });
+
+    await logAudit(tx, actor, 'CASH_BOX_TRANSFER', 'cash_box', transferGroupId, {
+      sourceBoxId: sourceBox.id,
+      sourceBoxName: sourceBox.name,
+      destinationBoxId: destBox.id,
+      destinationBoxName: destBox.name,
+      amount,
+      notes,
+    });
+
+    return {
+      transfer_group_id: transferGroupId,
+      source_box: outRes.box,
+      destination_box: inRes.box,
+      out_transaction: outRes.transaction,
+      in_transaction: inRes.transaction,
+    };
+  });
+}
+
+export interface CashBoxFilterOptions {
+  cashBoxId?: number | null;
+  txType?: string | null;
+  startDate?: string | null;
+  endDate?: string | null;
+}
+
+function buildCashBoxTxWhere(
+  db: DbClient,
+  filters?: CashBoxFilterOptions,
+  alias = 't'
+): { whereSql: string; params: Array<string | number> } {
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (filters?.cashBoxId && Number.isInteger(filters.cashBoxId) && filters.cashBoxId > 0) {
+    clauses.push(`${alias}.cash_box_id = ?`);
+    params.push(filters.cashBoxId);
+  }
+  if (filters?.txType && filters.txType !== 'all') {
+    if (filters.txType === 'transfers') {
+      clauses.push(`${alias}.tx_type IN ('transfer_in', 'transfer_out')`);
+    } else if (VALID_CASH_BOX_TX_TYPES.has(filters.txType as CashBoxTxType)) {
+      clauses.push(`${alias}.tx_type = ?`);
+      params.push(filters.txType);
+    }
+  }
+  if (filters?.startDate && /^\d{4}-\d{2}-\d{2}$/.test(filters.startDate)) {
+    clauses.push(`${db.tsExpr(`${alias}.created_at`)} >= ${db.tsParam()}`);
+    params.push(`${filters.startDate} 00:00:00`);
+  }
+  if (filters?.endDate && /^\d{4}-\d{2}-\d{2}$/.test(filters.endDate)) {
+    clauses.push(`${db.tsExpr(`${alias}.created_at`)} <= ${db.tsParam()}`);
+    params.push(`${filters.endDate} 23:59:59`);
+  }
+
+  return {
+    whereSql: clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '',
+    params,
+  };
+}
+
+export async function getCashBoxesStats(
+  db: DbClient,
+  filters?: CashBoxFilterOptions
+): Promise<CashBoxesStatsResponse> {
+  const allBoxes = await listCashBoxes(db);
+  const filteredBoxes =
+    filters?.cashBoxId && Number.isInteger(filters.cashBoxId) && filters.cashBoxId > 0
+      ? allBoxes.filter((b) => b.id === filters.cashBoxId)
+      : allBoxes;
+
+  const { whereSql, params } = buildCashBoxTxWhere(db, filters, 't');
+  const aggRows = await db.all<{
+    cash_box_id: number;
+    total_inflows_cents: number;
+    total_outflows_cents: number;
+    deposits_count: number;
+    withdrawals_count: number;
+    transfers_in_count: number;
+    transfers_out_count: number;
+    closing_deposits_count: number;
+    purchases_count: number;
+    expenses_count: number;
+    tx_count: number;
+  }>(
+    `SELECT
+      t.cash_box_id,
+      COALESCE(SUM(CASE WHEN t.direction = 'in' THEN t.amount_cents ELSE 0 END), 0) as total_inflows_cents,
+      COALESCE(SUM(CASE WHEN t.direction = 'out' THEN t.amount_cents ELSE 0 END), 0) as total_outflows_cents,
+      COALESCE(SUM(CASE WHEN t.tx_type = 'deposit' THEN 1 ELSE 0 END), 0) as deposits_count,
+      COALESCE(SUM(CASE WHEN t.tx_type = 'withdrawal' THEN 1 ELSE 0 END), 0) as withdrawals_count,
+      COALESCE(SUM(CASE WHEN t.tx_type = 'transfer_in' THEN 1 ELSE 0 END), 0) as transfers_in_count,
+      COALESCE(SUM(CASE WHEN t.tx_type = 'transfer_out' THEN 1 ELSE 0 END), 0) as transfers_out_count,
+      COALESCE(SUM(CASE WHEN t.tx_type = 'cashier_closing_deposit' THEN 1 ELSE 0 END), 0) as closing_deposits_count,
+      COALESCE(SUM(CASE WHEN t.tx_type = 'purchase_payment' THEN 1 ELSE 0 END), 0) as purchases_count,
+      COALESCE(SUM(CASE WHEN t.tx_type = 'expense_payment' THEN 1 ELSE 0 END), 0) as expenses_count,
+      COUNT(*) as tx_count
+     FROM cash_box_transactions t
+     ${whereSql}
+     GROUP BY t.cash_box_id`,
+    ...params
+  );
+
+  const aggMap = new Map(aggRows.map((r) => [Number(r.cash_box_id), r]));
+
+  const boxes: CashBoxPeriodStats[] = filteredBoxes.map((b) => {
+    const a = aggMap.get(b.id);
+    const transfersInCount = Number(a?.transfers_in_count || 0);
+    const transfersOutCount = Number(a?.transfers_out_count || 0);
+    return {
+      cash_box_id: b.id,
+      name: b.name,
+      description: b.description,
+      is_active: b.is_active,
+      current_balance_cents: b.current_balance_cents,
+      opening_balance_cents: b.opening_balance_cents,
+      total_inflows_cents: Number(a?.total_inflows_cents || 0),
+      total_outflows_cents: Number(a?.total_outflows_cents || 0),
+      deposits_count: Number(a?.deposits_count || 0),
+      withdrawals_count: Number(a?.withdrawals_count || 0),
+      transfers_in_count: transfersInCount,
+      transfers_out_count: transfersOutCount,
+      transfers_count: transfersInCount + transfersOutCount,
+      closing_deposits_count: Number(a?.closing_deposits_count || 0),
+      purchases_count: Number(a?.purchases_count || 0),
+      expenses_count: Number(a?.expenses_count || 0),
+      tx_count: Number(a?.tx_count || 0),
+    };
+  });
+
+  // Count distinct transfer operations in period for summary (each transfer writes 2 rows when unfiltered)
+  const transferGroupsRow = await db.get<{ cnt: number }>(
+    `SELECT COUNT(DISTINCT t.transfer_group_id) as cnt
+     FROM cash_box_transactions t
+     ${whereSql ? `${whereSql} AND` : 'WHERE'} t.transfer_group_id IS NOT NULL`,
+    ...params
+  );
+
+  const summary = {
+    total_current_balance_cents: boxes.reduce((s, b) => s + b.current_balance_cents, 0),
+    active_boxes_count: allBoxes.filter((b) => b.is_active === 1).length,
+    total_boxes_count: allBoxes.length,
+    total_inflows_cents: boxes.reduce((s, b) => s + b.total_inflows_cents, 0),
+    total_outflows_cents: boxes.reduce((s, b) => s + b.total_outflows_cents, 0),
+    deposits_count: boxes.reduce((s, b) => s + b.deposits_count, 0),
+    withdrawals_count: boxes.reduce((s, b) => s + b.withdrawals_count, 0),
+    transfers_count: Number(transferGroupsRow?.cnt || 0),
+    closing_deposits_count: boxes.reduce((s, b) => s + b.closing_deposits_count, 0),
+    purchases_count: boxes.reduce((s, b) => s + b.purchases_count, 0),
+    expenses_count: boxes.reduce((s, b) => s + b.expenses_count, 0),
+    tx_count: boxes.reduce((s, b) => s + b.tx_count, 0),
+  };
+
+  return { summary, boxes };
+}
+
+export async function listCashBoxTransactions(
+  db: DbClient,
+  filters?: CashBoxFilterOptions & { page?: number; pageSize?: number }
+): Promise<CashBoxTransactionsResponse> {
+  const page = Math.max(1, Number.parseInt(String(filters?.page || 1), 10) || 1);
+  const pageSize = Math.min(200, Math.max(1, Number.parseInt(String(filters?.pageSize || 50), 10) || 50));
+  const offset = (page - 1) * pageSize;
+
+  const { whereSql, params } = buildCashBoxTxWhere(db, filters, 't');
+
+  const countRow = await db.get<{ cnt: number }>(
+    `SELECT COUNT(*) as cnt FROM cash_box_transactions t ${whereSql}`,
+    ...params
+  );
+  const total = Number(countRow?.cnt || 0);
+
+  const rows = await db.all<CashBoxTransaction>(
+    `SELECT t.*, cb.name as cash_box_name, rcb.name as related_cash_box_name
+     FROM cash_box_transactions t
+     JOIN cash_boxes cb ON cb.id = t.cash_box_id
+     LEFT JOIN cash_boxes rcb ON rcb.id = t.related_cash_box_id
+     ${whereSql}
+     ORDER BY t.id DESC
+     LIMIT ? OFFSET ?`,
+    ...params,
+    pageSize,
+    offset
+  );
+
+  return {
+    items: rows.map(normalizeCashBoxTxRow),
+    total,
+    page,
+    pageSize,
+    totalPages: Math.max(1, Math.ceil(total / pageSize)),
+  };
+}
+

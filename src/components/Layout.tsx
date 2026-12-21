@@ -11,6 +11,7 @@ import {
   EyeOff,
   Globe,
   Info,
+  Landmark,
   LayoutDashboard,
   LogOut,
   Maximize2,
@@ -49,6 +50,7 @@ export type NavPage =
   | 'purchases'
   | 'expenses'
   | 'cashRegister'
+  | 'cashBoxes'
   | 'reports'
   | 'users'
   | 'settings'
@@ -116,6 +118,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     perm?: PermissionKey;
+    adminOnly?: boolean;
   }> = [
     { key: 'dashboard', label: t.nav.dashboard, icon: LayoutDashboard, perm: 'dashboard.view' },
     { key: 'pos', label: t.nav.pos, icon: ShoppingCart, perm: 'pos.sell' },
@@ -127,13 +130,16 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
     { key: 'purchases', label: t.nav.purchases, icon: ClipboardList, perm: 'purchases.view' },
     { key: 'expenses', label: t.nav.expenses, icon: Wallet, perm: 'expenses.view' },
     { key: 'cashRegister', label: t.nav.cashRegister, icon: Calculator, perm: 'cash.manage' },
+    { key: 'cashBoxes', label: t.nav.cashBoxes, icon: Landmark, adminOnly: true },
     { key: 'reports', label: t.nav.reports, icon: BarChart3, perm: 'reports.view' },
     { key: 'users', label: t.nav.users, icon: Users, perm: 'users.manage' },
     { key: 'settings', label: t.nav.settings, icon: Settings, perm: 'settings.manage' },
     { key: 'about', label: t.nav.about, icon: Info },
   ];
 
-  const visibleNav = navItems.filter((item) => !item.perm || hasPerm(item.perm));
+  const visibleNav = navItems.filter(
+    (item) => (!item.adminOnly || user?.role === 'admin') && (!item.perm || hasPerm(item.perm))
+  );
   const currentTitle = navItems.find((i) => i.key === currentPage)?.label || t.appName;
   const currency = settings?.currency || 'DZD';
   const isPosPage = currentPage === 'pos';
