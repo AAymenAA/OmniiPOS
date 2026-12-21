@@ -5515,73 +5515,82 @@ test('OmniPOS Security Hardening: V8 bytecode compilation (server.jsc), loader t
   assert.notEqual(runTampered.status, 0, 'Tampered server.jsc must be rejected');
 
   // 4) Standalone vendor CLI check: issue & verify v2 OMNI-ID license binding both Hardware Fingerprint and Device Public Key
-  const vendorPrivPath = path.join(projectRoot, 'vendor-secrets', 'omnipos-vendor-private.pem');
-  if (fs.existsSync(vendorPrivPath)) {
-    const cliDbPath = path.join(tmpDir, 'cli.db');
-    const cliDb = createDatabase(cliDbPath);
-    t.after(async () => {
-      try {
-        await cliDb.close();
-      } catch {
-        // ignore
-      }
-    });
-    const cliOpts = {
-      machineIdOverride: 'CLI-TEST-MACHINE',
-      osAnchorPath: path.join(tmpDir, 'os.lic'),
-      osKeyDir: path.join(tmpDir, 'keys'),
-      registryAdapter: null,
-    };
-    const preStatus = await getLicenseStatus(cliDb, cliDbPath, 'POS-MAIN', cliOpts);
-    assert.ok(preStatus.serverRegistrationCode.startsWith('OMNI-ID-'));
-    assert.ok(preStatus.deviceKeyId.startsWith('DK-'));
+  // Use an ephemeral keypair in tmpDir so tests NEVER overwrite server/licensePublicKey.ts or vendor-secrets/.
+  const crypto = await import('node:crypto');
+  const { publicKey: testCliPub, privateKey: testCliPriv } = crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const tmpPrivPath = path.join(tmpDir, 'test-vendor-private.pem');
+  const tmpPubPath = path.join(tmpDir, 'test-vendor-public.pem');
+  fs.writeFileSync(tmpPrivPath, testCliPriv, 'utf8');
+  fs.writeFileSync(tmpPubPath, testCliPub, 'utf8');
 
-    const issueOut = execFileSync(
-      process.execPath,
-      [
-        path.join(projectRoot, 'scripts', 'license-tool.mjs'),
-        'issue',
-        '--device-id',
-        preStatus.serverRegistrationCode,
-        '--max-devices',
-        '6',
-        '--customer',
-        'CLI Test Store',
-      ],
-      { cwd: projectRoot, encoding: 'utf8' }
-    );
-    assert.ok(issueOut.includes('License Version: v2'));
-    assert.ok(issueOut.includes(preStatus.deviceKeyId));
-    const keyMatch = issueOut.match(/(OMNI1-[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/);
-    assert.ok(keyMatch?.[1], 'Standalone CLI must emit OMNI1 activation key');
+  const cliDbPath = path.join(tmpDir, 'cli.db');
+  const cliDb = createDatabase(cliDbPath);
+  t.after(async () => {
+    try {
+      await cliDb.close();
+    } catch {
+      // ignore
+    }
+  });
+  const cliOpts = {
+    machineIdOverride: 'CLI-TEST-MACHINE',
+    osAnchorPath: path.join(tmpDir, 'os.lic'),
+    osKeyDir: path.join(tmpDir, 'keys'),
+    registryAdapter: null,
+    publicKeyPemOverride: testCliPub,
+  };
+  const preStatus = await getLicenseStatus(cliDb, cliDbPath, 'POS-MAIN', cliOpts);
+  assert.ok(preStatus.serverRegistrationCode.startsWith('OMNI-ID-'));
+  assert.ok(preStatus.deviceKeyId.startsWith('DK-'));
 
-    const verifyOut = execFileSync(
-      process.execPath,
-      [
-        path.join(projectRoot, 'scripts', 'license-tool.mjs'),
-        'verify',
-        '--license',
-        keyMatch[1],
-        '--device-id',
-        preStatus.serverRegistrationCode,
-      ],
-      { cwd: projectRoot, encoding: 'utf8' }
-    );
-    assert.ok(verifyOut.includes('Valid permanent OmniPOS license'));
+  const issueOut = execFileSync(
+    process.execPath,
+    [
+      path.join(projectRoot, 'scripts', 'license-tool.mjs'),
+      'issue',
+      '--device-id',
+      preStatus.serverRegistrationCode,
+      '--max-devices',
+      '6',
+      '--customer',
+      'CLI Test Store',
+      '--key',
+      tmpPrivPath,
+      '--public-key',
+      tmpPubPath,
+    ],
+    { cwd: projectRoot, encoding: 'utf8' }
+  );
+  assert.ok(issueOut.includes('License Version: v2'));
+  assert.ok(issueOut.includes(preStatus.deviceKeyId));
+  const keyMatch = issueOut.match(/(OMNI1-[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/);
+  assert.ok(keyMatch?.[1], 'Standalone CLI must emit OMNI1 activation key');
 
-    const activated = await activateLicenseKey(cliDb, cliDbPath, keyMatch[1], 'POS-MAIN', cliOpts);
-    assert.equal(activated.isLicensed, true);
-    assert.equal(activated.maxDevices, 6);
-    assert.equal(activated.license?.customerName, 'CLI Test Store');
-    assert.equal(activated.license?.deviceKeyId, preStatus.deviceKeyId);
-    assert.ok(activated.license?.devicePublicKeyHash);
-  } else {
-    const helpOut = execFileSync(process.execPath, [path.join(projectRoot, 'scripts', 'license-tool.mjs'), 'help'], {
-      cwd: projectRoot,
-      encoding: 'utf8',
-    });
-    assert.ok(helpOut.includes('OmniPOS Standalone License Generator'));
-  }
+  const verifyOut = execFileSync(
+    process.execPath,
+    [
+      path.join(projectRoot, 'scripts', 'license-tool.mjs'),
+      'verify',
+      '--license',
+      keyMatch[1],
+      '--device-id',
+      preStatus.serverRegistrationCode,
+      '--public-key',
+      tmpPubPath,
+    ],
+    { cwd: projectRoot, encoding: 'utf8' }
+  );
+  assert.ok(verifyOut.includes('Valid permanent OmniPOS license'));
+
+  const activated = await activateLicenseKey(cliDb, cliDbPath, keyMatch[1], 'POS-MAIN', cliOpts);
+  assert.equal(activated.isLicensed, true);
+  assert.equal(activated.maxDevices, 6);
+  assert.equal(activated.license?.customerName, 'CLI Test Store');
+  assert.equal(activated.license?.deviceKeyId, preStatus.deviceKeyId);
+  assert.ok(activated.license?.devicePublicKeyHash);
 });
 
 test('OmniPOS Device Cryptographic Identity: TPM/CNG challenge-response, DPAPI sealing, and clone rejection even with spoofed hardware fingerprint', async (t) => {

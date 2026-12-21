@@ -8,7 +8,7 @@ const REG_CODE_PREFIX = 'OMNI-ID';
 // Public verification key ONLY (matches OmniPOS client server/licensePublicKey.ts).
 // Private signing keys are NEVER embedded or committed in this tool.
 const DEFAULT_OMNIPOS_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEARVFlDT+TbAP2SJwE2HxbGmQ4DfCl1GMg2DKs0zbXPIw=
+MCowBQYDK2VwAyEAiCcKCSgJcC5VbGP3jv1zGA+hSvGAth/slm6648lQhWg=
 -----END PUBLIC KEY-----`;
 
 function computeDeviceKeyHash(devicePublicKeySpkiB64) {

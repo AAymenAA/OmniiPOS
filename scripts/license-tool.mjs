@@ -210,8 +210,10 @@ function issueKey(flags) {
     .toString('base64url');
   const activationKey = `${LICENSE_KEY_PREFIX}-${encodedPayload}.${signature}`;
 
-  // Cross-verify against embedded public key before returning to vendor
-  const pubPem = readEmbeddedPublicKeyPem();
+  // Cross-verify against target public key (or embedded server/licensePublicKey.ts) before returning to vendor
+  const pubPem = flags['public-key']
+    ? fs.readFileSync(path.resolve(flags['public-key']), 'utf8')
+    : readEmbeddedPublicKeyPem();
   const ok = crypto.verify(
     null,
     Buffer.from(encodedPayload, 'utf8'),
@@ -220,7 +222,7 @@ function issueKey(flags) {
   );
   if (!ok) {
     throw new Error(
-      'WARNING: Generated key signature did not match server/licensePublicKey.ts! Ensure your private key matches the embedded public key.'
+      'Generated key signature did not match server/licensePublicKey.ts! Ensure your private key matches the embedded public key.'
     );
   }
 
@@ -247,12 +249,14 @@ function verifyKeyCmd(flags) {
   }
   const body = raw.slice(LICENSE_KEY_PREFIX.length + 1);
   const dotIdx = body.indexOf('.');
-  if (dotIdx <= 0 || dotIdx >= body.length - 1) {
+  if (dotIdx <= 0 || dotIdx >= body.length - 1 || body.indexOf('.', dotIdx + 1) !== -1) {
     throw new Error('Malformed activation key');
   }
   const encodedPayload = body.slice(0, dotIdx);
   const signatureB64 = body.slice(dotIdx + 1);
-  const pubPem = readEmbeddedPublicKeyPem();
+  const pubPem = flags['public-key']
+    ? fs.readFileSync(path.resolve(flags['public-key']), 'utf8')
+    : readEmbeddedPublicKeyPem();
   const verified = crypto.verify(
     null,
     Buffer.from(encodedPayload, 'utf8'),
