@@ -94,14 +94,52 @@ export interface LicenseRuntimeOptions {
   osKeyDir?: string | null;
 }
 
+const LICENSED_ANCHOR_CACHE_TTL_MS = 60 * 1000; // 60s full disk/registry re-audit for licensed installs
+const TRIAL_ANCHOR_CACHE_TTL_MS = 10 * 1000; // 10s full disk/registry re-audit during trial
+const TRIAL_CHECKPOINT_PERSIST_MS = 60 * 1000; // Checkpoint trial progress at most once per minute
+const UNPROTECT_CACHE_MAX_ENTRIES = 64;
+
+interface ReconciledAnchorState {
+  anchor: StoredLicenseAnchor;
+  identity: VerifiedDeviceIdentity;
+  registrationCode: string;
+  publicKeyPem: string;
+  corrupted: boolean;
+  syncedAtMs: number;
+  syncedMonoMs: number;
+}
+
 const bootWallMs = Date.now();
 const bootHrNs = process.hrtime.bigint();
 const lastMonotonicSyncByDir = new Map<string, number>();
 const lastWrittenRegistryHashByKey = new Map<string, string>();
+const reconciledStateByDbPath = new Map<string, ReconciledAnchorState>();
+const inflightReconcileByDbPath = new Map<string, Promise<ReconciledAnchorState>>();
+const lastPersistMetaByDbPath = new Map<string, { wallMs: number; monoMs: number }>();
+const dpapiUnprotectCache = new Map<string, string>();
 let cachedHardwareFingerprint: string | null = null;
 
 function isTestRuntime(): boolean {
   return Boolean(process.env.NODE_TEST_CONTEXT);
+}
+
+function canUseFastAnchorCache(options?: LicenseRuntimeOptions): boolean {
+  return (
+    !isTestRuntime() &&
+    !options?.nowFn &&
+    !options?.monotonicNowFn &&
+    options?.osAnchorPath === undefined &&
+    options?.osKeyDir === undefined &&
+    !options?.machineIdOverride &&
+    !options?.publicKeyPemOverride &&
+    options?.registryAdapter === undefined &&
+    !options?.deviceCryptoAdapter &&
+    !options?.dpapiAdapter
+  );
+}
+
+function getDbCacheKey(dbPath: string): string {
+  return dbPath && dbPath !== ':memory:' ? path.resolve(dbPath) : ':memory:';
 }
 
 function defaultMonotonicMs(): number {
@@ -318,17 +356,46 @@ function readAnchorFile(
   publicKeyPem: string,
   fingerprint: string,
   deviceKeyId: string,
-  dpapi: DpapiSealAdapter
-): { anchor: StoredLicenseAnchor | null; corrupted: boolean } {
+  dpapi: DpapiSealAdapter,
+  allowUnprotectCache = true
+): { anchor: StoredLicenseAnchor | null; corrupted: boolean; present: boolean } {
   try {
     if (!fs.existsSync(filePath)) {
-      return { anchor: null, corrupted: false };
+      return { anchor: null, corrupted: false, present: false };
     }
     const raw = fs.readFileSync(filePath, 'utf8');
-    return parseAnchorJson(raw, publicKeyPem, fingerprint, deviceKeyId, dpapi);
+    const parsed = parseAnchorJson(raw, publicKeyPem, fingerprint, deviceKeyId, dpapi, allowUnprotectCache);
+    return { ...parsed, present: Boolean(raw && raw.trim()) };
   } catch {
-    return { anchor: null, corrupted: true };
+    return { anchor: null, corrupted: true, present: true };
   }
+}
+
+function unprotectWithMemo(
+  dpapi: DpapiSealAdapter,
+  jsonText: string,
+  entropy: string,
+  allowUnprotectCache: boolean
+): string | null {
+  if (!allowUnprotectCache) {
+    return dpapi.unprotect(jsonText, entropy);
+  }
+  const key = crypto.createHash('sha256').update(jsonText).update('|').update(entropy).digest('hex');
+  const cached = dpapiUnprotectCache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const unwrapped = dpapi.unprotect(jsonText, entropy);
+  if (unwrapped !== null) {
+    if (dpapiUnprotectCache.size >= UNPROTECT_CACHE_MAX_ENTRIES) {
+      const oldestKey = dpapiUnprotectCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        dpapiUnprotectCache.delete(oldestKey);
+      }
+    }
+    dpapiUnprotectCache.set(key, unwrapped);
+  }
+  return unwrapped;
 }
 
 function parseAnchorJson(
@@ -336,7 +403,8 @@ function parseAnchorJson(
   publicKeyPem: string,
   fingerprint: string,
   deviceKeyId: string,
-  dpapi: DpapiSealAdapter
+  dpapi: DpapiSealAdapter,
+  allowUnprotectCache = true
 ): { anchor: StoredLicenseAnchor | null; corrupted: boolean } {
   if (!rawJson || !rawJson.trim()) {
     return { anchor: null, corrupted: false };
@@ -365,7 +433,7 @@ function parseAnchorJson(
       (firstPass.mech === 'windows-dpapi' || firstPass.mech === 'aes-gcm' || !isPlainEnvelope)
     ) {
       const entropy = buildDpapiEntropy(fingerprint, deviceKeyId);
-      const unwrapped = dpapi.unprotect(jsonText, entropy);
+      const unwrapped = unprotectWithMemo(dpapi, jsonText, entropy, allowUnprotectCache);
       if (!unwrapped) {
         return { anchor: null, corrupted: true };
       }
@@ -636,150 +704,275 @@ export function verifyPermanentLicenseKey(
 async function loadAndReconcileAnchor(
   db: DbClient,
   dbPath: string,
-  options?: LicenseRuntimeOptions
-): Promise<{
-  anchor: StoredLicenseAnchor;
-  identity: VerifiedDeviceIdentity;
-  registrationCode: string;
-  publicKeyPem: string;
-  corrupted: boolean;
-}> {
-  const publicKeyPem = getVerificationPublicKeyPem(options);
-  const fingerprint = getServerFingerprint(options?.machineIdOverride);
-  const identity = getDeviceIdentityForRuntime(fingerprint, options);
-  const { adapter: dpapi } = getEffectiveDpapiAdapter(fingerprint, options);
-  const registrationCode = identity.devicePublicKeySpkiB64
-    ? buildServerRegistrationCode(fingerprint, identity.devicePublicKeySpkiB64)
-    : fingerprint;
+  options?: LicenseRuntimeOptions,
+  forceRefresh = false
+): Promise<ReconciledAnchorState> {
+  const dbCacheKey = getDbCacheKey(dbPath);
+  const useFastCache = canUseFastAnchorCache(options);
   const nowMs = (options?.nowFn ?? Date.now)();
   const monoMs = (options?.monotonicNowFn ?? defaultMonotonicMs)();
 
-  const appPath = getAppLicenseAnchorPath(dbPath);
-  const osPath = getOsPersistentLicensePath(options);
-  const dbRaw = await readDbAnchorSetting(db);
-  const regAdapter = getWindowsRegistryAdapter(options);
-  const regRaw = regAdapter ? regAdapter.read() : undefined;
+  if (useFastCache && !forceRefresh) {
+    const cached = reconciledStateByDbPath.get(dbCacheKey);
+    if (cached) {
+      const isValidLicensed =
+        Boolean(cached.anchor.activatedLicense) &&
+        !cached.anchor.clockTampered &&
+        cached.identity.identityVerified;
+      const ttlMs = isValidLicensed ? LICENSED_ANCHOR_CACHE_TTL_MS : TRIAL_ANCHOR_CACHE_TTL_MS;
+      const monoAgeMs = Math.max(0, monoMs - cached.syncedMonoMs);
+      const wallRollbackDetected =
+        !cached.anchor.activatedLicense &&
+        (nowMs + CLOCK_ROLLBACK_TOLERANCE_MS < cached.anchor.lastSeenWallClockMs ||
+          nowMs + CLOCK_ROLLBACK_TOLERANCE_MS < cached.anchor.trialStartedAtMs);
+      const effectiveNowMs = Math.max(
+        nowMs,
+        cached.anchor.lastSeenWallClockMs,
+        cached.anchor.trialStartedAtMs + cached.anchor.accumulatedActiveMs + monoAgeMs
+      );
+      const trialJustExpired =
+        !cached.anchor.activatedLicense &&
+        !cached.anchor.clockTampered &&
+        effectiveNowMs >= cached.anchor.trialExpiresAtMs;
 
-  const candidates: Array<{ anchor: StoredLicenseAnchor | null; corrupted: boolean }> = [
-    readAnchorFile(appPath, publicKeyPem, fingerprint, identity.deviceKeyId, dpapi),
-    parseAnchorJson(dbRaw, publicKeyPem, fingerprint, identity.deviceKeyId, dpapi),
-  ];
-  if (osPath) {
-    candidates.push(readAnchorFile(osPath, publicKeyPem, fingerprint, identity.deviceKeyId, dpapi));
-  }
-  if (regRaw) {
-    candidates.push(parseAnchorJson(regRaw, publicKeyPem, fingerprint, identity.deviceKeyId, dpapi));
-  }
-
-  const validAnchors = candidates
-    .map((c) => c.anchor)
-    .filter((a): a is StoredLicenseAnchor => Boolean(a));
-  const anyCorrupted = candidates.some((c) => c.corrupted);
-
-  const dirKey = getLicenseDir(dbPath);
-  const prevMono = lastMonotonicSyncByDir.get(dirKey);
-  const monoStepMs = prevMono !== undefined ? Math.max(0, monoMs - prevMono) : 0;
-  lastMonotonicSyncByDir.set(dirKey, monoMs);
-
-  let anchor: StoredLicenseAnchor;
-
-  if (validAnchors.length === 0) {
-    anchor = {
-      version: 1,
-      installationId: crypto.randomUUID(),
-      serverFingerprint: fingerprint,
-      deviceKeyId: identity.deviceKeyId,
-      trialStartedAtMs: nowMs,
-      trialExpiresAtMs: nowMs + TRIAL_DURATION_MS,
-      lastSeenWallClockMs: nowMs,
-      accumulatedActiveMs: 0,
-      clockTampered: anyCorrupted || !identity.identityVerified,
-      tamperReason: !identity.identityVerified
-        ? 'DEVICE_IDENTITY_MISMATCH'
-        : anyCorrupted
-          ? 'LICENSE_FILE_TAMPERED'
-          : null,
-      tamperDetectedAtMs: anyCorrupted || !identity.identityVerified ? nowMs : null,
-      activatedKey: null,
-      activatedLicense: null,
-      updatedAt: new Date(nowMs).toISOString(),
-    };
-  } else {
-    const earliestTrialStart = Math.min(...validAnchors.map((a) => a.trialStartedAtMs));
-    const highestLastSeen = Math.max(...validAnchors.map((a) => a.lastSeenWallClockMs));
-    const highestAccumulated = Math.max(...validAnchors.map((a) => a.accumulatedActiveMs)) + monoStepMs;
-    const tamperedAnchor = validAnchors.find((a) => a.clockTampered);
-    const licensedAnchor = validAnchors.find((a) => a.activatedKey && a.activatedLicense);
-
-    anchor = {
-      version: 1,
-      installationId: validAnchors[0].installationId,
-      serverFingerprint: fingerprint,
-      deviceKeyId: identity.deviceKeyId,
-      trialStartedAtMs: earliestTrialStart,
-      trialExpiresAtMs: earliestTrialStart + TRIAL_DURATION_MS,
-      lastSeenWallClockMs: highestLastSeen,
-      accumulatedActiveMs: highestAccumulated,
-      clockTampered: Boolean(tamperedAnchor || anyCorrupted || !identity.identityVerified),
-      tamperReason: !identity.identityVerified
-        ? 'DEVICE_IDENTITY_MISMATCH'
-        : tamperedAnchor?.tamperReason || (anyCorrupted ? 'LICENSE_FILE_TAMPERED' : null),
-      tamperDetectedAtMs:
-        !identity.identityVerified
-          ? nowMs
-          : tamperedAnchor?.tamperDetectedAtMs || (anyCorrupted ? nowMs : null),
-      activatedKey: licensedAnchor?.activatedKey ?? null,
-      activatedLicense: licensedAnchor?.activatedLicense ?? null,
-      updatedAt: new Date(nowMs).toISOString(),
-    };
-
-    // Re-verify stored activatedKey signature, hardware fingerprint, AND live TPM/CNG Device Public Key proof
-    if (anchor.activatedKey) {
-      const check = verifyPermanentLicenseKey(anchor.activatedKey, options, identity);
-      if (!check.valid) {
-        anchor.activatedKey = null;
-        anchor.activatedLicense = null;
-        if (check.reason === 'DEVICE_IDENTITY_MISMATCH') {
-          anchor.clockTampered = true;
-          anchor.tamperReason = 'DEVICE_IDENTITY_MISMATCH';
-          anchor.tamperDetectedAtMs = anchor.tamperDetectedAtMs || nowMs;
-        }
-      } else {
-        anchor.activatedLicense = {
-          licenseId: check.payload.id,
-          customerName: check.payload.cust,
-          serverFingerprint: check.payload.fp,
-          ...(check.payload.dkid ? { deviceKeyId: check.payload.dkid } : { deviceKeyId: identity.deviceKeyId }),
-          ...(check.payload.dpk ? { devicePublicKeyHash: check.payload.dpk } : {}),
-          maxDevices: check.payload.maxDev,
-          issuedAt: check.payload.iat,
-          activatedAt: anchor.activatedLicense?.activatedAt || new Date(nowMs).toISOString(),
-          ...(check.payload.notes ? { notes: check.payload.notes } : {}),
+      if (monoAgeMs < ttlMs && !wallRollbackDetected && !trialJustExpired) {
+        return {
+          ...cached,
+          anchor: {
+            ...cached.anchor,
+            lastSeenWallClockMs: Math.max(cached.anchor.lastSeenWallClockMs, nowMs),
+            accumulatedActiveMs: cached.anchor.accumulatedActiveMs + monoAgeMs,
+          },
         };
       }
     }
 
-    // Anti-clock-rollback check for unlicensed/trial installations
-    if (!anchor.activatedLicense) {
-      const rollbackDetected =
-        nowMs + CLOCK_ROLLBACK_TOLERANCE_MS < anchor.lastSeenWallClockMs ||
-        nowMs + CLOCK_ROLLBACK_TOLERANCE_MS < anchor.trialStartedAtMs;
-      if (rollbackDetected) {
-        anchor.clockTampered = true;
-        anchor.tamperReason = anchor.tamperReason || 'CLOCK_ROLLBACK';
-        anchor.tamperDetectedAtMs = anchor.tamperDetectedAtMs || nowMs;
+    const existingInflight = inflightReconcileByDbPath.get(dbCacheKey);
+    if (existingInflight) {
+      return existingInflight;
+    }
+  }
+
+  const runReconcile = async (): Promise<ReconciledAnchorState> => {
+    const publicKeyPem = getVerificationPublicKeyPem(options);
+    const fingerprint = getServerFingerprint(options?.machineIdOverride);
+    const identity = getDeviceIdentityForRuntime(fingerprint, options);
+    const { adapter: dpapi } = getEffectiveDpapiAdapter(fingerprint, options);
+    const allowUnprotectCache = !options?.dpapiAdapter;
+    const registrationCode = identity.devicePublicKeySpkiB64
+      ? buildServerRegistrationCode(fingerprint, identity.devicePublicKeySpkiB64)
+      : fingerprint;
+    const reconcileNowMs = (options?.nowFn ?? Date.now)();
+    const reconcileMonoMs = (options?.monotonicNowFn ?? defaultMonotonicMs)();
+
+    const appPath = getAppLicenseAnchorPath(dbPath);
+    const osPath = getOsPersistentLicensePath(options);
+    const dbRaw = await readDbAnchorSetting(db);
+    const regAdapter = getWindowsRegistryAdapter(options);
+    const regRaw = regAdapter ? regAdapter.read() : undefined;
+
+    const appCandidate = readAnchorFile(
+      appPath,
+      publicKeyPem,
+      fingerprint,
+      identity.deviceKeyId,
+      dpapi,
+      allowUnprotectCache
+    );
+    const dbCandidate = parseAnchorJson(
+      dbRaw,
+      publicKeyPem,
+      fingerprint,
+      identity.deviceKeyId,
+      dpapi,
+      allowUnprotectCache
+    );
+    const osCandidate = osPath
+      ? readAnchorFile(osPath, publicKeyPem, fingerprint, identity.deviceKeyId, dpapi, allowUnprotectCache)
+      : null;
+    const regCandidate = regAdapter
+      ? parseAnchorJson(regRaw, publicKeyPem, fingerprint, identity.deviceKeyId, dpapi, allowUnprotectCache)
+      : null;
+
+    const candidates: Array<{ anchor: StoredLicenseAnchor | null; corrupted: boolean }> = [
+      appCandidate,
+      dbCandidate,
+    ];
+    if (osCandidate) candidates.push(osCandidate);
+    if (regCandidate) candidates.push(regCandidate);
+
+    const anyAnchorMissing =
+      !appCandidate.present ||
+      !(dbRaw && dbRaw.trim()) ||
+      Boolean(osPath && osCandidate && !osCandidate.present) ||
+      Boolean(regAdapter && !(regRaw && regRaw.trim()));
+
+    const validAnchors = candidates
+      .map((c) => c.anchor)
+      .filter((a): a is StoredLicenseAnchor => Boolean(a));
+    const anyCorrupted = candidates.some((c) => c.corrupted);
+
+    const dirKey = getLicenseDir(dbPath);
+    const prevMono = lastMonotonicSyncByDir.get(dirKey);
+    const monoStepMs = prevMono !== undefined ? Math.max(0, reconcileMonoMs - prevMono) : 0;
+    lastMonotonicSyncByDir.set(dirKey, reconcileMonoMs);
+
+    let anchor: StoredLicenseAnchor;
+    let stateChanged = false;
+
+    if (validAnchors.length === 0) {
+      stateChanged = true;
+      anchor = {
+        version: 1,
+        installationId: crypto.randomUUID(),
+        serverFingerprint: fingerprint,
+        deviceKeyId: identity.deviceKeyId,
+        trialStartedAtMs: reconcileNowMs,
+        trialExpiresAtMs: reconcileNowMs + TRIAL_DURATION_MS,
+        lastSeenWallClockMs: reconcileNowMs,
+        accumulatedActiveMs: 0,
+        clockTampered: anyCorrupted || !identity.identityVerified,
+        tamperReason: !identity.identityVerified
+          ? 'DEVICE_IDENTITY_MISMATCH'
+          : anyCorrupted
+            ? 'LICENSE_FILE_TAMPERED'
+            : null,
+        tamperDetectedAtMs: anyCorrupted || !identity.identityVerified ? reconcileNowMs : null,
+        activatedKey: null,
+        activatedLicense: null,
+        updatedAt: new Date(reconcileNowMs).toISOString(),
+      };
+    } else {
+      const refAnchor = validAnchors[0];
+      const earliestTrialStart = Math.min(...validAnchors.map((a) => a.trialStartedAtMs));
+      const highestLastSeen = Math.max(...validAnchors.map((a) => a.lastSeenWallClockMs));
+      const highestAccumulated = Math.max(...validAnchors.map((a) => a.accumulatedActiveMs)) + monoStepMs;
+      const tamperedAnchor = validAnchors.find((a) => a.clockTampered);
+      const licensedAnchor = validAnchors.find((a) => a.activatedKey && a.activatedLicense);
+
+      anchor = {
+        version: 1,
+        installationId: refAnchor.installationId,
+        serverFingerprint: fingerprint,
+        deviceKeyId: identity.deviceKeyId,
+        trialStartedAtMs: earliestTrialStart,
+        trialExpiresAtMs: earliestTrialStart + TRIAL_DURATION_MS,
+        lastSeenWallClockMs: highestLastSeen,
+        accumulatedActiveMs: highestAccumulated,
+        clockTampered: Boolean(tamperedAnchor || anyCorrupted || !identity.identityVerified),
+        tamperReason: !identity.identityVerified
+          ? 'DEVICE_IDENTITY_MISMATCH'
+          : tamperedAnchor?.tamperReason || (anyCorrupted ? 'LICENSE_FILE_TAMPERED' : null),
+        tamperDetectedAtMs:
+          !identity.identityVerified
+            ? reconcileNowMs
+            : tamperedAnchor?.tamperDetectedAtMs || (anyCorrupted ? reconcileNowMs : null),
+        activatedKey: licensedAnchor?.activatedKey ?? null,
+        activatedLicense: licensedAnchor?.activatedLicense ?? null,
+        updatedAt: refAnchor.updatedAt,
+      };
+
+      // Re-verify stored activatedKey signature, hardware fingerprint, AND live TPM/CNG Device Public Key proof
+      if (anchor.activatedKey) {
+        const check = verifyPermanentLicenseKey(anchor.activatedKey, options, identity);
+        if (!check.valid) {
+          anchor.activatedKey = null;
+          anchor.activatedLicense = null;
+          stateChanged = true;
+          if (check.reason === 'DEVICE_IDENTITY_MISMATCH') {
+            anchor.clockTampered = true;
+            anchor.tamperReason = 'DEVICE_IDENTITY_MISMATCH';
+            anchor.tamperDetectedAtMs = anchor.tamperDetectedAtMs || reconcileNowMs;
+          }
+        } else {
+          const nextActivatedLicense: ActiveLicenseDetails = {
+            licenseId: check.payload.id,
+            customerName: check.payload.cust,
+            serverFingerprint: check.payload.fp,
+            ...(check.payload.dkid ? { deviceKeyId: check.payload.dkid } : { deviceKeyId: identity.deviceKeyId }),
+            ...(check.payload.dpk ? { devicePublicKeyHash: check.payload.dpk } : {}),
+            maxDevices: check.payload.maxDev,
+            issuedAt: check.payload.iat,
+            activatedAt: anchor.activatedLicense?.activatedAt || new Date(reconcileNowMs).toISOString(),
+            ...(check.payload.notes ? { notes: check.payload.notes } : {}),
+          };
+          if (
+            !refAnchor.activatedLicense ||
+            refAnchor.activatedLicense.licenseId !== nextActivatedLicense.licenseId ||
+            refAnchor.activatedLicense.maxDevices !== nextActivatedLicense.maxDevices ||
+            refAnchor.activatedLicense.deviceKeyId !== nextActivatedLicense.deviceKeyId
+          ) {
+            stateChanged = true;
+          }
+          anchor.activatedLicense = nextActivatedLicense;
+        }
+      }
+
+      // Anti-clock-rollback check for unlicensed/trial installations
+      if (!anchor.activatedLicense) {
+        const rollbackDetected =
+          reconcileNowMs + CLOCK_ROLLBACK_TOLERANCE_MS < anchor.lastSeenWallClockMs ||
+          reconcileNowMs + CLOCK_ROLLBACK_TOLERANCE_MS < anchor.trialStartedAtMs;
+        if (rollbackDetected) {
+          anchor.clockTampered = true;
+          anchor.tamperReason = anchor.tamperReason || 'CLOCK_ROLLBACK';
+          anchor.tamperDetectedAtMs = anchor.tamperDetectedAtMs || reconcileNowMs;
+        }
+      }
+
+      if (
+        refAnchor.clockTampered !== anchor.clockTampered ||
+        refAnchor.tamperReason !== anchor.tamperReason ||
+        refAnchor.activatedKey !== anchor.activatedKey ||
+        refAnchor.trialStartedAtMs !== anchor.trialStartedAtMs ||
+        refAnchor.deviceKeyId !== anchor.deviceKeyId
+      ) {
+        stateChanged = true;
+      }
+
+      if (reconcileNowMs > anchor.lastSeenWallClockMs) {
+        anchor.lastSeenWallClockMs = reconcileNowMs;
       }
     }
 
-    if (nowMs > anchor.lastSeenWallClockMs) {
-      anchor.lastSeenWallClockMs = nowMs;
+    const lastPersist = lastPersistMetaByDbPath.get(dbCacheKey);
+    const needTrialCheckpoint =
+      !anchor.activatedLicense &&
+      !anchor.clockTampered &&
+      (!lastPersist ||
+        reconcileMonoMs - lastPersist.monoMs >= TRIAL_CHECKPOINT_PERSIST_MS ||
+        reconcileNowMs - lastPersist.wallMs >= TRIAL_CHECKPOINT_PERSIST_MS);
+
+    if (forceRefresh || stateChanged || anyAnchorMissing || anyCorrupted || needTrialCheckpoint) {
+      anchor.updatedAt = new Date(reconcileNowMs).toISOString();
+      await persistAnchor(db, dbPath, anchor, publicKeyPem, identity.deviceKeyId, dpapi, options);
+      lastPersistMetaByDbPath.set(dbCacheKey, { wallMs: reconcileNowMs, monoMs: reconcileMonoMs });
     }
-    anchor.updatedAt = new Date(nowMs).toISOString();
+
+    const nextState: ReconciledAnchorState = {
+      anchor,
+      identity,
+      registrationCode,
+      publicKeyPem,
+      corrupted: anyCorrupted,
+      syncedAtMs: reconcileNowMs,
+      syncedMonoMs: reconcileMonoMs,
+    };
+    if (useFastCache) {
+      reconciledStateByDbPath.set(dbCacheKey, nextState);
+    }
+    return nextState;
+  };
+
+  if (useFastCache && !forceRefresh) {
+    const promise = runReconcile().finally(() => {
+      inflightReconcileByDbPath.delete(dbCacheKey);
+    });
+    inflightReconcileByDbPath.set(dbCacheKey, promise);
+    return promise;
   }
 
-  await persistAnchor(db, dbPath, anchor, publicKeyPem, identity.deviceKeyId, dpapi, options);
-
-  return { anchor, identity, registrationCode, publicKeyPem, corrupted: anyCorrupted };
+  return runReconcile();
 }
 
 async function persistAnchor(
@@ -941,7 +1134,7 @@ export async function activateLicenseKey(
   terminalId = 'POS-MAIN',
   options?: LicenseRuntimeOptions
 ): Promise<LicenseStatusResponse> {
-  const { anchor, identity, publicKeyPem } = await loadAndReconcileAnchor(db, dbPath, options);
+  const { anchor, identity, publicKeyPem } = await loadAndReconcileAnchor(db, dbPath, options, true);
   const { adapter: dpapi } = getEffectiveDpapiAdapter(anchor.serverFingerprint, options);
 
   const check = verifyPermanentLicenseKey(rawKey, options, identity);
@@ -963,7 +1156,9 @@ export async function activateLicenseKey(
     throw new AppError(400, 'Invalid activation key', 'INVALID_LICENSE_KEY');
   }
 
-  const nowIso = new Date((options?.nowFn ?? Date.now)()).toISOString();
+  const nowMs = (options?.nowFn ?? Date.now)();
+  const monoMs = (options?.monotonicNowFn ?? defaultMonotonicMs)();
+  const nowIso = new Date(nowMs).toISOString();
 
   anchor.activatedKey = check.normalizedKey;
   anchor.activatedLicense = {
@@ -983,6 +1178,9 @@ export async function activateLicenseKey(
   anchor.updatedAt = nowIso;
 
   await persistAnchor(db, dbPath, anchor, publicKeyPem, identity.deviceKeyId, dpapi, options);
+  const dbCacheKey = getDbCacheKey(dbPath);
+  lastPersistMetaByDbPath.set(dbCacheKey, { wallMs: nowMs, monoMs });
+  reconciledStateByDbPath.delete(dbCacheKey);
 
   return getLicenseStatus(db, dbPath, terminalId, options);
 }
@@ -1038,6 +1236,10 @@ export async function assertCanActivateNewDevice(
 export function clearLicenseMemoryCache(): void {
   lastMonotonicSyncByDir.clear();
   lastWrittenRegistryHashByKey.clear();
+  reconciledStateByDbPath.clear();
+  inflightReconcileByDbPath.clear();
+  lastPersistMetaByDbPath.clear();
+  dpapiUnprotectCache.clear();
   cachedHardwareFingerprint = null;
   clearDeviceIdentityCache();
 }

@@ -5745,6 +5745,12 @@ test('OmniPOS Device Cryptographic Identity: TPM/CNG challenge-response, DPAPI s
   assert.equal(activatedA.tpmHardwareBacked, true);
   assert.equal(activatedA.license?.deviceKeyId, statusA0.deviceKeyId);
 
+  // Repeated licensed checks must NOT re-seal/rewrite DPAPI anchors (prevents per-request PowerShell stalls)
+  const protectCallsAfterActivation = dpapiA.protectCalls;
+  await getLicenseStatus(dbA, dbPathA, 'POS-MAIN', optsA);
+  await getLicenseStatus(dbA, dbPathA, 'POS-MAIN', optsA);
+  assert.equal(dpapiA.protectCalls, protectCallsAfterActivation);
+
   // Verify raw anchor files & registry blob are DPAPI-encrypted (do NOT contain plaintext JSON keys)
   const rawAppLic = fs.readFileSync(getAppLicenseAnchorPath(dbPathA), 'utf8');
   assert.ok(rawAppLic.includes('"windows-dpapi"'));
