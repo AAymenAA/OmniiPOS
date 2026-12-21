@@ -5498,8 +5498,14 @@ test('OmniPOS Security Hardening: V8 bytecode compilation (server.jsc), loader t
 
   // 3) Tampering 1 byte of server.jsc MUST fail integrity check and refuse execution
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-jsc-tamper-'));
-  t.after(() => {
+  let cliDb: ReturnType<typeof createDatabase> | null = null;
+  t.after(async () => {
     clearLicenseMemoryCache();
+    try {
+      await cliDb?.close();
+    } catch {
+      // ignore
+    }
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   fs.copyFileSync(cjsPath, path.join(tmpDir, 'server.cjs'));
@@ -5527,14 +5533,7 @@ test('OmniPOS Security Hardening: V8 bytecode compilation (server.jsc), loader t
   fs.writeFileSync(tmpPubPath, testCliPub, 'utf8');
 
   const cliDbPath = path.join(tmpDir, 'cli.db');
-  const cliDb = createDatabase(cliDbPath);
-  t.after(async () => {
-    try {
-      await cliDb.close();
-    } catch {
-      // ignore
-    }
-  });
+  cliDb = createDatabase(cliDbPath);
   const cliOpts = {
     machineIdOverride: 'CLI-TEST-MACHINE',
     osAnchorPath: path.join(tmpDir, 'os.lic'),
