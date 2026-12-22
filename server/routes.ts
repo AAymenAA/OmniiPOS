@@ -2232,6 +2232,320 @@ export function createApiRouter(ctx: DbContext) {
     })
   );
 
+  // Employee Payroll (Gestion de la paie des employés)
+  router.get(
+    '/payroll/my-status',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const openShift = await svc.getMyOpenAttendance(ctx.db, req.currentUser!.id);
+      res.json({ openShift });
+    })
+  );
+
+  router.post(
+    '/payroll/clock-in',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const created = await svc.clockInEmployee(ctx.db, req.currentUser!, {
+        user_id: req.body?.user_id !== undefined ? Number(req.body.user_id) : undefined,
+        clock_in_at: typeof req.body?.clock_in_at === 'string' ? req.body.clock_in_at : undefined,
+        work_date: typeof req.body?.work_date === 'string' ? req.body.work_date : undefined,
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+      });
+      ctx.realtime?.broadcast('payroll:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: created.id,
+      });
+      res.status(201).json(created);
+    })
+  );
+
+  router.post(
+    '/payroll/attendance/:id/clock-out',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid attendance ID');
+      const updated = await svc.clockOutEmployee(ctx.db, req.currentUser!, id, {
+        clock_out_at: typeof req.body?.clock_out_at === 'string' ? req.body.clock_out_at : undefined,
+        break_minutes: req.body?.break_minutes !== undefined ? Number(req.body.break_minutes) : undefined,
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : undefined,
+      });
+      ctx.realtime?.broadcast('payroll:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: updated.id,
+      });
+      res.json(updated);
+    })
+  );
+
+  router.get(
+    '/payroll/settings',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (_req, res) => {
+      res.json(await svc.getPayrollSettings(ctx.db));
+    })
+  );
+
+  router.put(
+    '/payroll/settings',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const updated = await svc.updatePayrollSettings(ctx.db, req.currentUser!, req.body || {});
+      await cache.onSettingsUpdated(await svc.getSettings(ctx.db));
+      ctx.realtime?.broadcast('payroll:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
+      ctx.realtime?.broadcast('settings:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
+      res.json(updated);
+    })
+  );
+
+  router.get(
+    '/payroll/overview',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const period = typeof req.query.period === 'string' ? req.query.period : undefined;
+      res.json(await svc.getPayrollOverview(ctx.db, period));
+    })
+  );
+
+  router.put(
+    '/payroll/profiles/:userId',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const userId = Number.parseInt(req.params.userId, 10);
+      if (Number.isNaN(userId)) throw new AppError(400, 'Invalid employee ID');
+      const profile = await svc.upsertEmployeePayrollProfile(ctx.db, req.currentUser!, userId, req.body || {});
+      ctx.realtime?.broadcast('payroll:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: userId,
+      });
+      res.json(profile);
+    })
+  );
+
+  router.get(
+    '/payroll/attendance',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const periodMonth = typeof req.query.period === 'string' ? req.query.period : undefined;
+      const userId = req.query.userId ? Number(req.query.userId) : undefined;
+      res.json(
+        await svc.listAttendance(ctx.db, {
+          periodMonth,
+          userId: userId && Number.isInteger(userId) ? userId : undefined,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/payroll/attendance',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const created = await svc.createManualAttendance(ctx.db, req.currentUser!, req.body || {});
+      ctx.realtime?.broadcast('payroll:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: created.id,
+      });
+      res.status(201).json(created);
+    })
+  );
+
+  router.put(
+    '/payroll/attendance/:id',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid attendance ID');
+      const updated = await svc.updateAttendance(ctx.db, req.currentUser!, id, req.body || {});
+      ctx.realtime?.broadcast('payroll:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.json(updated);
+    })
+  );
+
+  router.delete(
+    '/payroll/attendance/:id',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid attendance ID');
+      const deleted = await svc.deleteAttendance(ctx.db, req.currentUser!, id);
+      ctx.realtime?.broadcast('payroll:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.json(deleted);
+    })
+  );
+
+  router.get(
+    '/payroll/adjustments',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const periodMonth = typeof req.query.period === 'string' ? req.query.period : undefined;
+      const userId = req.query.userId ? Number(req.query.userId) : undefined;
+      const entryType =
+        req.query.entryType === 'absence' ||
+        req.query.entryType === 'advance' ||
+        req.query.entryType === 'deduction'
+          ? req.query.entryType
+          : undefined;
+      res.json(
+        await svc.listPayrollAdjustments(ctx.db, {
+          periodMonth,
+          userId: userId && Number.isInteger(userId) ? userId : undefined,
+          entryType,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/payroll/adjustments',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const result = await svc.createPayrollAdjustment(
+        ctx.db,
+        req.currentUser!,
+        req.body || {},
+        req.terminalContext
+      );
+      if (result.expenseCreated) {
+        await cache.onExpenseChanged();
+        ctx.realtime?.broadcast('expense:changed', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+        });
+      }
+      if (result.cashBoxUpdated) {
+        ctx.realtime?.broadcast('cash_box:changed', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+        });
+      }
+      if (result.cashSessionUpdated) {
+        ctx.realtime?.broadcast('cash:changed', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+        });
+      }
+      ctx.realtime?.broadcast('payroll:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: result.adjustment.id,
+      });
+      res.status(201).json(result.adjustment);
+    })
+  );
+
+  router.delete(
+    '/payroll/adjustments/:id',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid adjustment ID');
+      const deleted = await svc.deletePayrollAdjustment(ctx.db, req.currentUser!, id);
+      ctx.realtime?.broadcast('payroll:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.json(deleted);
+    })
+  );
+
+  router.get(
+    '/payroll/payments',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const periodMonth = typeof req.query.period === 'string' ? req.query.period : undefined;
+      const userId = req.query.userId ? Number(req.query.userId) : undefined;
+      res.json(
+        await svc.listSalaryPayments(ctx.db, {
+          periodMonth,
+          userId: userId && Number.isInteger(userId) ? userId : undefined,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/payroll/payments',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const result = await svc.recordSalaryPayment(
+        ctx.db,
+        req.currentUser!,
+        req.body || {},
+        req.terminalContext
+      );
+      await cache.onExpenseChanged();
+      ctx.realtime?.broadcast('expense:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: result.expenseId,
+      });
+      if (result.cashBoxUpdated) {
+        ctx.realtime?.broadcast('cash_box:changed', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+        });
+      }
+      if (result.cashSessionUpdated) {
+        ctx.realtime?.broadcast('cash:changed', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+        });
+      }
+      ctx.realtime?.broadcast('payroll:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: result.payment.id,
+      });
+      res.status(201).json(result.payment);
+    })
+  );
+
+  router.get(
+    '/payroll/reports/:userId',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const userId = Number.parseInt(req.params.userId, 10);
+      if (Number.isNaN(userId)) throw new AppError(400, 'Invalid employee ID');
+      const period = typeof req.query.period === 'string' ? req.query.period : undefined;
+      res.json(await svc.getEmployeeMonthlyReport(ctx.db, userId, period));
+    })
+  );
+
   // GitHub Updates
   router.post(
     '/updates/check',

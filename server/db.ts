@@ -28,6 +28,8 @@ export const DEFAULT_SETTINGS: ApplicationSettings = {
   loyalty_point_value_cents: '0',
   loyalty_allow_earn: 'true',
   loyalty_allow_redeem: 'true',
+  payroll_default_minute_rate_cents: '0',
+  payroll_default_work_hours_per_day: '8',
   github_repo: 'AAymenAA/OmniiPOS',
   github_branch: 'main',
   github_installed_sha: '',
@@ -520,6 +522,82 @@ export function initializeSchema(db: DatabaseSync): void {
       ON loyalty_transactions(sale_id) WHERE tx_type = 'sale_void_redeem_restore' AND sale_id IS NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS idx_loyalty_tx_return_unique
       ON loyalty_transactions(return_invoice_id) WHERE tx_type = 'return_reversal' AND return_invoice_id IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS employee_payroll_profiles (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      pay_mode TEXT NOT NULL DEFAULT 'monthly_fixed' CHECK(pay_mode IN ('per_minute', 'monthly_fixed')),
+      monthly_salary_cents INTEGER NOT NULL DEFAULT 0 CHECK(monthly_salary_cents >= 0),
+      minute_rate_cents INTEGER CHECK(minute_rate_cents IS NULL OR minute_rate_cents >= 0),
+      job_title TEXT,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      notes TEXT,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS employee_attendance (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      work_date TEXT NOT NULL,
+      clock_in_at TEXT NOT NULL,
+      clock_out_at TEXT,
+      break_minutes INTEGER NOT NULL DEFAULT 0 CHECK(break_minutes >= 0),
+      worked_minutes INTEGER NOT NULL DEFAULT 0 CHECK(worked_minutes >= 0),
+      minute_rate_cents_snapshot INTEGER NOT NULL DEFAULT 0 CHECK(minute_rate_cents_snapshot >= 0),
+      earned_cents INTEGER NOT NULL DEFAULT 0 CHECK(earned_cents >= 0),
+      status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'closed')),
+      notes TEXT,
+      recorded_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      recorded_by_name_snapshot TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_attendance_user_date ON employee_attendance(user_id, work_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_attendance_date ON employee_attendance(work_date DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_attendance_open_unique
+      ON employee_attendance(user_id) WHERE status = 'open';
+
+    CREATE TABLE IF NOT EXISTS employee_payroll_adjustments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      period_month TEXT NOT NULL,
+      entry_type TEXT NOT NULL CHECK(entry_type IN ('absence', 'advance', 'deduction')),
+      entry_date TEXT NOT NULL,
+      amount_cents INTEGER NOT NULL DEFAULT 0 CHECK(amount_cents >= 0),
+      absence_days REAL NOT NULL DEFAULT 0 CHECK(absence_days >= 0),
+      cash_box_id INTEGER REFERENCES cash_boxes(id) ON DELETE SET NULL,
+      cash_session_id INTEGER REFERENCES cash_sessions(id) ON DELETE SET NULL,
+      expense_id INTEGER REFERENCES expenses(id) ON DELETE SET NULL,
+      notes TEXT,
+      recorded_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      recorded_by_name_snapshot TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_payroll_adj_user_period ON employee_payroll_adjustments(user_id, period_month);
+    CREATE INDEX IF NOT EXISTS idx_payroll_adj_period ON employee_payroll_adjustments(period_month, entry_date DESC);
+
+    CREATE TABLE IF NOT EXISTS employee_salary_payments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      user_name_snapshot TEXT NOT NULL,
+      period_month TEXT NOT NULL,
+      payment_date TEXT NOT NULL,
+      amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+      payment_kind TEXT NOT NULL CHECK(payment_kind IN ('full', 'partial')),
+      payment_source TEXT NOT NULL CHECK(payment_source IN ('cash_box', 'cash_register')),
+      cash_box_id INTEGER REFERENCES cash_boxes(id) ON DELETE SET NULL,
+      cash_box_name_snapshot TEXT,
+      cash_session_id INTEGER REFERENCES cash_sessions(id) ON DELETE SET NULL,
+      expense_id INTEGER REFERENCES expenses(id) ON DELETE SET NULL,
+      notes TEXT,
+      paid_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      paid_by_name_snapshot TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_salary_pay_user_period ON employee_salary_payments(user_id, period_month);
+    CREATE INDEX IF NOT EXISTS idx_salary_pay_period ON employee_salary_payments(period_month, payment_date DESC);
   `);
 
   const productColumns = db.prepare('PRAGMA table_info(products)').all() as Array<{ name: string }>;

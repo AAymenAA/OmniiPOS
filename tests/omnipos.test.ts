@@ -6626,3 +6626,436 @@ test('OmniPOS Loyalty Card & Points System: CRUD, barcode/phone lookup, rounding
   );
 });
 
+test('OmniPOS Employee Payroll Management: PG parity, settings, profiles, clock-in/out snapshots, adjustments, atomic cash box & register payments, monthly reports, and RBAC', async (t) => {
+  const expressMod = await import('express');
+  const express = expressMod.default;
+  const http = await import('node:http');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createAuthToken } = await import('../server/security.ts');
+  const { getPostgresSchemaSql, OMNIPOS_TABLES_IN_ORDER, SERIAL_TABLES } = await import('../server/dbPostgres.ts');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-payroll-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const db = createDatabase(dbPath);
+  let server: import('node:http').Server | null = null;
+
+  t.after(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    try {
+      await db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1) PostgreSQL schema & ordering parity
+  const pgSql = getPostgresSchemaSql();
+  assert.match(pgSql, /CREATE TABLE IF NOT EXISTS employee_payroll_profiles/);
+  assert.match(pgSql, /CREATE TABLE IF NOT EXISTS employee_attendance/);
+  assert.match(pgSql, /CREATE TABLE IF NOT EXISTS employee_payroll_adjustments/);
+  assert.match(pgSql, /CREATE TABLE IF NOT EXISTS employee_salary_payments/);
+  assert.match(pgSql, /idx_attendance_open_unique/);
+
+  const cbTxIdx = OMNIPOS_TABLES_IN_ORDER.indexOf('cash_box_transactions');
+  for (const tbl of [
+    'employee_payroll_profiles',
+    'employee_attendance',
+    'employee_payroll_adjustments',
+    'employee_salary_payments',
+  ] as const) {
+    const idx = OMNIPOS_TABLES_IN_ORDER.indexOf(tbl);
+    assert.ok(idx > cbTxIdx, `${tbl} must follow cash_box_transactions`);
+  }
+  assert.ok(SERIAL_TABLES.includes('employee_attendance'));
+  assert.ok(SERIAL_TABLES.includes('employee_payroll_adjustments'));
+  assert.ok(SERIAL_TABLES.includes('employee_salary_payments'));
+
+  // 2) Users & default payroll settings (NO hardcoded wage/minute rate)
+  const admin = await svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin Paie',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  const manager = await svc.createUser(db, admin, {
+    username: 'manager1',
+    full_name: 'Manager Paie',
+    password: 'ManagerPassword123',
+    role: 'manager',
+  });
+  const cashier = await svc.createUser(db, admin, {
+    username: 'cashier1',
+    full_name: 'Caissier Paie',
+    password: 'CashierPassword123',
+    role: 'cashier',
+  });
+
+  const defaults = await svc.getPayrollSettings(db);
+  assert.equal(defaults.payroll_default_minute_rate_cents, 0);
+  assert.equal(defaults.payroll_default_work_hours_per_day, 8);
+
+  const month = '2026-12';
+  const initialOverview = await svc.getPayrollOverview(db, month);
+  assert.equal(initialOverview.employees.length, 3);
+  assert.ok(initialOverview.employees.some((e) => e.user_id === admin.id));
+  assert.ok(initialOverview.employees.some((e) => e.user_id === manager.id));
+  assert.ok(initialOverview.employees.some((e) => e.user_id === cashier.id));
+
+  // 3) Settings update & validation
+  await assert.rejects(() =>
+    svc.updatePayrollSettings(db, admin, { payroll_default_minute_rate_cents: -10 })
+  );
+  const updatedSettings = await svc.updatePayrollSettings(db, admin, {
+    payroll_default_minute_rate_cents: 250, // 2.50 DZD/min
+    payroll_default_work_hours_per_day: 8,
+  });
+  assert.equal(updatedSettings.payroll_default_minute_rate_cents, 250);
+
+  // 4) Configure employee profiles: monthly_fixed (admin), per_minute global (cashier), per_minute override (manager)
+  await svc.upsertEmployeePayrollProfile(db, admin, admin.id, {
+    pay_mode: 'monthly_fixed',
+    monthly_salary_cents: 6000000, // 60,000 DZD
+    job_title: 'Gérant',
+  });
+  await svc.upsertEmployeePayrollProfile(db, admin, cashier.id, {
+    pay_mode: 'per_minute',
+    minute_rate_cents: null, // uses global 250 cents/min
+    job_title: 'Caissier',
+  });
+  await svc.upsertEmployeePayrollProfile(db, admin, manager.id, {
+    pay_mode: 'per_minute',
+    minute_rate_cents: 400, // custom override: 4.00 DZD/min
+    job_title: 'Responsable',
+  });
+
+  // 5) Clock-in, duplicate clock-in guard, clock-out with break deduction & rate snapshot
+  const shift1 = await svc.clockInEmployee(db, cashier, {
+    clock_in_at: '2026-12-05T08:00:00',
+    work_date: '2026-12-05',
+    notes: 'Shift matin',
+  });
+  assert.equal(shift1.status, 'open');
+  assert.equal(shift1.minute_rate_cents_snapshot, 250);
+  assert.equal((await svc.getMyOpenAttendance(db, cashier.id))?.id, shift1.id);
+
+  await assert.rejects(
+    () =>
+      svc.clockInEmployee(db, cashier, {
+        clock_in_at: '2026-12-05T09:00:00',
+        work_date: '2026-12-05',
+      }),
+    (err: { code?: string }) => err.code === 'ALREADY_CLOCKED_IN'
+  );
+
+  // 4h (240 min) - 30 min break = 210 min * 250 cents = 52,500 cents (525 DZD)
+  const closedShift1 = await svc.clockOutEmployee(db, cashier, shift1.id, {
+    clock_out_at: '2026-12-05T12:00:00',
+    break_minutes: 30,
+  });
+  assert.equal(closedShift1.status, 'closed');
+  assert.equal(closedShift1.worked_minutes, 210);
+  assert.equal(closedShift1.earned_cents, 52500);
+  assert.equal(await svc.getMyOpenAttendance(db, cashier.id), null);
+
+  // Changing global rate later MUST NOT retroactively alter closedShift1's snapshot or earnings
+  await svc.updatePayrollSettings(db, admin, { payroll_default_minute_rate_cents: 500 });
+  const shift1Reloaded = (await svc.listAttendance(db, { periodMonth: month, userId: cashier.id }))[0];
+  assert.equal(shift1Reloaded.minute_rate_cents_snapshot, 250);
+  assert.equal(shift1Reloaded.earned_cents, 52500);
+  // Restore global rate to 250
+  await svc.updatePayrollSettings(db, admin, { payroll_default_minute_rate_cents: 250 });
+
+  // 6) Manual shift CRUD + invalid time range rejection
+  await assert.rejects(() =>
+    svc.createManualAttendance(db, admin, {
+      user_id: cashier.id,
+      work_date: '2026-12-06',
+      clock_in_at: '2026-12-06T14:00:00',
+      clock_out_at: '2026-12-06T10:00:00',
+    })
+  );
+  const manualShift = await svc.createManualAttendance(db, admin, {
+    user_id: cashier.id,
+    work_date: '2026-12-06',
+    clock_in_at: '2026-12-06T08:00:00',
+    clock_out_at: '2026-12-06T16:00:00', // 480 min * 250 = 120,000 cents
+    break_minutes: 0,
+    notes: 'Journée complète',
+  });
+  assert.equal(manualShift.worked_minutes, 480);
+  assert.equal(manualShift.earned_cents, 120000);
+
+  const editedManual = await svc.updateAttendance(db, admin, manualShift.id, {
+    break_minutes: 60, // 420 min * 250 = 105,000 cents
+  });
+  assert.equal(editedManual.worked_minutes, 420);
+  assert.equal(editedManual.earned_cents, 105000);
+
+  const tempShift = await svc.createManualAttendance(db, admin, {
+    user_id: manager.id,
+    work_date: '2026-12-07',
+    clock_in_at: '2026-12-07T09:00:00',
+    clock_out_at: '2026-12-07T10:00:00',
+  });
+  assert.equal(tempShift.minute_rate_cents_snapshot, 400);
+  assert.equal(tempShift.earned_cents, 24000);
+  await svc.deleteAttendance(db, admin, tempShift.id);
+
+  // Cashier total base earned = 52,500 + 105,000 = 157,500 cents (630 min)
+
+  // 7) Cash box & cash session setup
+  const mainBox = await svc.createCashBox(db, admin, {
+    name: 'Caisse Paie Principale',
+    opening_balance_cents: 5000000, // 50,000 DZD
+  });
+  const smallBox = await svc.createCashBox(db, admin, {
+    name: 'Petite Caisse',
+    opening_balance_cents: 10000, // 100 DZD
+  });
+  const session = await svc.openCashSession(db, cashier, {
+    opening_cash_cents: 500000, // 5,000 DZD
+    opening_float_cents: 0,
+    notes: 'Session test paie',
+  });
+
+  // 8) Absences, manual deductions, and disbursed advance from cash box
+  const absence = await svc.createPayrollAdjustment(db, admin, {
+    user_id: cashier.id,
+    entry_type: 'absence',
+    entry_date: '2026-12-08',
+    period_month: month,
+    absence_days: 1,
+    amount_cents: 10000, // 100 DZD
+    notes: 'Absence non justifiée',
+  });
+  assert.equal(absence.expenseCreated, false);
+
+  const deduction = await svc.createPayrollAdjustment(db, admin, {
+    user_id: cashier.id,
+    entry_type: 'deduction',
+    entry_date: '2026-12-09',
+    period_month: month,
+    amount_cents: 7500, // 75 DZD
+    notes: 'Retenue retard',
+  });
+  assert.equal(deduction.expenseCreated, false);
+
+  const advance = await svc.createPayrollAdjustment(db, admin, {
+    user_id: cashier.id,
+    entry_type: 'advance',
+    entry_date: '2026-12-10',
+    period_month: month,
+    amount_cents: 40000, // 400 DZD
+    cash_box_id: mainBox.id,
+    notes: 'Avance mi-mois',
+  });
+  assert.equal(advance.expenseCreated, true);
+  assert.equal(advance.cashBoxUpdated, true);
+
+  // Verify expense & cash box balance updated atomically
+  const advExp = await db.get<{ category: string; amount_cents: number; cash_box_id: number }>(
+    'SELECT category, amount_cents, cash_box_id FROM expenses WHERE id = ?',
+    advance.adjustment.expense_id
+  );
+  assert.equal(advExp?.category, 'salaries');
+  assert.equal(advExp?.amount_cents, 40000);
+  assert.equal(advExp?.cash_box_id, mainBox.id);
+
+  const boxAfterAdv = await db.get<{ current_balance_cents: number }>(
+    'SELECT current_balance_cents FROM cash_boxes WHERE id = ?',
+    mainBox.id
+  );
+  assert.equal(boxAfterAdv?.current_balance_cents, 4960000);
+
+  // Deleting a disbursed advance MUST fail with LINKED_TO_EXPENSE
+  await assert.rejects(
+    () => svc.deletePayrollAdjustment(db, admin, advance.adjustment.id),
+    (err: { code?: string }) => err.code === 'LINKED_TO_EXPENSE'
+  );
+
+  // 9) Salary payments: insufficient balance rollback, partial from cash box, partial from cash register
+  const expCountBefore = (await db.get<{ c: number }>('SELECT COUNT(*) as c FROM expenses'))!.c;
+  const payCountBefore = (await db.get<{ c: number }>('SELECT COUNT(*) as c FROM employee_salary_payments'))!.c;
+  await assert.rejects(
+    () =>
+      svc.recordSalaryPayment(db, admin, {
+        user_id: cashier.id,
+        period_month: month,
+        payment_date: '2026-12-15',
+        amount_cents: 50000, // > 100 DZD in smallBox
+        payment_kind: 'partial',
+        payment_source: 'cash_box',
+        cash_box_id: smallBox.id,
+      }),
+    (err: { code?: string }) => err.code === 'INSUFFICIENT_CASH_BOX_BALANCE'
+  );
+  assert.equal((await db.get<{ c: number }>('SELECT COUNT(*) as c FROM expenses'))!.c, expCountBefore);
+  assert.equal((await db.get<{ c: number }>('SELECT COUNT(*) as c FROM employee_salary_payments'))!.c, payCountBefore);
+  assert.equal(
+    (await db.get<{ current_balance_cents: number }>('SELECT current_balance_cents FROM cash_boxes WHERE id = ?', smallBox.id))!
+      .current_balance_cents,
+    10000
+  );
+
+  // Partial payment 50,000 cents from mainBox
+  const pay1 = await svc.recordSalaryPayment(db, admin, {
+    user_id: cashier.id,
+    period_month: month,
+    payment_date: '2026-12-15',
+    amount_cents: 50000,
+    payment_kind: 'partial',
+    payment_source: 'cash_box',
+    cash_box_id: mainBox.id,
+    notes: 'Acompte 1',
+  });
+  assert.equal(pay1.cashBoxUpdated, true);
+  assert.equal(
+    (await db.get<{ current_balance_cents: number }>('SELECT current_balance_cents FROM cash_boxes WHERE id = ?', mainBox.id))!
+      .current_balance_cents,
+    4910000
+  );
+
+  // Partial payment 20,000 cents from open cash register session
+  const pay2 = await svc.recordSalaryPayment(
+    db,
+    admin,
+    {
+      user_id: cashier.id,
+      period_month: month,
+      payment_date: '2026-12-20',
+      amount_cents: 20000,
+      payment_kind: 'partial',
+      payment_source: 'cash_register',
+      notes: 'Paiement caisse POS',
+    },
+    { terminalId: session.terminal_id }
+  );
+  assert.equal(pay2.cashSessionUpdated, true);
+  const activeSessionAfter = await svc.getActiveCashSession(db, session.terminal_id);
+  assert.equal(activeSessionAfter!.cash_expenses_cents, 20000);
+  assert.equal(activeSessionAfter!.expected_cash_cents, 480000);
+  const mov = await db.get<{ movement_type: string; amount_cents: number }>(
+    'SELECT movement_type, amount_cents FROM cash_movements WHERE reference_type = ? AND reference_id = ?',
+    'expense',
+    pay2.expenseId
+  );
+  assert.equal(mov?.movement_type, 'expense');
+  assert.equal(mov?.amount_cents, -20000);
+
+  // 10) Verify exact monthly math for cashier report
+  // base = 157,500 | absence = 10,000 | deduction = 7,500 => net_salary = 140,000
+  // advances = 40,000 => net_payable = 100,000
+  // paid = 50,000 + 20,000 = 70,000 => remaining_due = 30,000
+  const report = await svc.getEmployeeMonthlyReport(db, cashier.id, month);
+  assert.equal(report.summary.worked_minutes, 630);
+  assert.equal(report.summary.base_earned_cents, 157500);
+  assert.equal(report.summary.absence_days, 1);
+  assert.equal(report.summary.absence_deductions_cents, 10000);
+  assert.equal(report.summary.deductions_cents, 7500);
+  assert.equal(report.summary.advances_cents, 40000);
+  assert.equal(report.summary.net_salary_cents, 140000);
+  assert.equal(report.summary.net_payable_cents, 100000);
+  assert.equal(report.summary.paid_cents, 70000);
+  assert.equal(report.summary.remaining_due_cents, 30000);
+  assert.equal(report.attendance.length, 2);
+  assert.equal(report.adjustments.length, 3);
+  assert.equal(report.payments.length, 2);
+
+  // Verify monthly_fixed admin report (60,000 DZD = 6,000,000 cents)
+  const adminReport = await svc.getEmployeeMonthlyReport(db, admin.id, month);
+  assert.equal(adminReport.summary.base_earned_cents, 6000000);
+  assert.equal(adminReport.summary.remaining_due_cents, 6000000);
+
+  // 11) HTTP API RBAC verification
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({ db, dbPath, backupDir }));
+  server = http.createServer(app);
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as import('node:net').AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+  const cashierToken = createAuthToken(cashier);
+  const adminToken = createAuthToken(admin);
+
+  // Cashier CAN read own status & clock-in/out self
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/payroll/my-status`, {
+        headers: { Authorization: `Bearer ${cashierToken}` },
+      })
+    ).status,
+    200
+  );
+  const ciRes = await fetch(`${baseUrl}/payroll/clock-in`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${cashierToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      clock_in_at: '2026-12-21T08:00:00',
+      work_date: '2026-12-21',
+      notes: 'Self clock-in',
+    }),
+  });
+  assert.equal(ciRes.status, 201);
+  const ciJson = (await ciRes.json()) as { id: number };
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/payroll/attendance/${ciJson.id}/clock-out`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${cashierToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clock_out_at: '2026-12-21T09:00:00',
+          break_minutes: 0,
+        }),
+      })
+    ).status,
+    200
+  );
+
+  // Cashier CANNOT clock in another employee or access admin payroll endpoints
+  for (const [method, url, body] of [
+    ['POST', '/payroll/clock-in', { user_id: manager.id }],
+    ['GET', `/payroll/overview?month=${month}`, undefined],
+    ['GET', '/payroll/settings', undefined],
+    ['PUT', '/payroll/settings', { payroll_default_minute_rate_cents: 999 }],
+    ['PUT', `/payroll/profiles/${cashier.id}`, { monthly_salary_cents: 999999 }],
+    ['POST', '/payroll/payments', { user_id: cashier.id, amount_cents: 1000, cash_box_id: mainBox.id }],
+    ['POST', '/payroll/adjustments', { user_id: cashier.id, entry_type: 'advance', amount_cents: 1000 }],
+    ['GET', `/payroll/reports/${cashier.id}?month=${month}`, undefined],
+  ] as const) {
+    const res = await fetch(`${baseUrl}${url}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${cashierToken}`,
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    assert.equal(res.status, 403, `Expected 403 for cashier on ${method} ${url}`);
+  }
+
+  // Admin CAN access overview & update settings
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/payroll/overview?month=${month}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).status,
+    200
+  );
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/payroll/settings`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ payroll_default_minute_rate_cents: 300 }),
+      })
+    ).status,
+    200
+  );
+});
+
+

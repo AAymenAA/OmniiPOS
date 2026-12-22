@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Banknote,
   BarChart3,
   Boxes,
   Calculator,
@@ -53,6 +54,7 @@ export type NavPage =
   | 'cashRegister'
   | 'cashBoxes'
   | 'loyalty'
+  | 'payroll'
   | 'reports'
   | 'users'
   | 'settings'
@@ -134,6 +136,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
     { key: 'cashRegister', label: t.nav.cashRegister, icon: Calculator, perm: 'cash.manage' },
     { key: 'cashBoxes', label: t.nav.cashBoxes, icon: Landmark, adminOnly: true },
     { key: 'loyalty', label: t.nav.loyalty, icon: CreditCard, perm: 'pos.sell' },
+    { key: 'payroll', label: t.nav.payroll, icon: Banknote, adminOnly: true },
     { key: 'reports', label: t.nav.reports, icon: BarChart3, perm: 'reports.view' },
     { key: 'users', label: t.nav.users, icon: Users, perm: 'users.manage' },
     { key: 'settings', label: t.nav.settings, icon: Settings, perm: 'settings.manage' },

@@ -15,6 +15,12 @@ import type {
   CsvImportError,
   CsvImportResult,
   DashboardTerminalStat,
+  EmployeeAttendanceRecord,
+  EmployeeMonthlyReportResponse,
+  EmployeePayrollAdjustment,
+  EmployeePayrollProfile,
+  EmployeePayrollSummaryRow,
+  EmployeeSalaryPayment,
   ExpenseCategory,
   InventoryStockItem,
   InventoryStockSummary,
@@ -26,6 +32,12 @@ import type {
   NetworkAddressEntry,
   PaginatedInventoryStock,
   PaginatedStockMovements,
+  PayrollAdjustmentType,
+  PayrollOverviewResponse,
+  PayrollPayMode,
+  PayrollPaymentKind,
+  PayrollPaymentSource,
+  PayrollSettingsPayload,
   Product,
   ProductRequest,
   StockMovement,
@@ -181,6 +193,8 @@ export async function updateSettings(
     'loyalty_point_value_cents',
     'loyalty_allow_earn',
     'loyalty_allow_redeem',
+    'payroll_default_minute_rate_cents',
+    'payroll_default_work_hours_per_day',
     'github_repo',
     'github_branch',
     'github_installed_sha',
@@ -6809,5 +6823,1273 @@ export async function deleteLoyaltyReward(
     return { deleted: true, id: rewardId };
   });
 }
+
+// ============================================================================
+// EMPLOYEE PAYROLL (GESTION DE LA PAIE DES EMPLOYÉS)
+// ============================================================================
+
+function parsePayrollSettings(settings: ApplicationSettings): PayrollSettingsPayload {
+  const minuteRateRaw = Math.floor(Number(settings.payroll_default_minute_rate_cents ?? 0));
+  const workHoursRaw = Number(settings.payroll_default_work_hours_per_day ?? 8);
+  return {
+    payroll_default_minute_rate_cents:
+      Number.isFinite(minuteRateRaw) && minuteRateRaw >= 0 ? minuteRateRaw : 0,
+    payroll_default_work_hours_per_day:
+      Number.isFinite(workHoursRaw) && workHoursRaw > 0 && workHoursRaw <= 24 ? workHoursRaw : 8,
+  };
+}
+
+function normalizePeriodMonth(raw?: string | null): string {
+  const trimmed = String(raw || '').trim();
+  if (/^\d{4}-\d{2}$/.test(trimmed)) return trimmed;
+  return todayISO().slice(0, 7);
+}
+
+function normalizeIsoDate(raw?: string | null): string {
+  const trimmed = String(raw || '').trim().slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  return todayISO();
+}
+
+function normalizeLocalTimestamp(raw?: string | null): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+  }
+  const normalized = trimmed.replace('T', ' ').replace(/Z$/i, '');
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(normalized)) {
+    return `${normalized}:00`;
+  }
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(normalized)) {
+    return normalized.slice(0, 19);
+  }
+  const d = new Date(trimmed);
+  if (Number.isNaN(d.getTime())) {
+    throw new AppError(400, 'Invalid timestamp format', 'INVALID_TIMESTAMP');
+  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function parseTimestampMs(ts: string): number {
+  const match = ts.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (match) {
+    return new Date(
+      Number(match[1]),
+      Number(match[2]) - 1,
+      Number(match[3]),
+      Number(match[4]),
+      Number(match[5]),
+      Number(match[6] || 0)
+    ).getTime();
+  }
+  const parsed = new Date(ts).getTime();
+  if (Number.isNaN(parsed)) {
+    throw new AppError(400, 'Invalid timestamp value', 'INVALID_TIMESTAMP');
+  }
+  return parsed;
+}
+
+function computeWorkedMinutes(
+  clockInAt: string,
+  clockOutAt: string,
+  breakMinutes = 0
+): number {
+  const startMs = parseTimestampMs(clockInAt);
+  const endMs = parseTimestampMs(clockOutAt);
+  if (endMs <= startMs) {
+    throw new AppError(400, 'Clock-out time must be after clock-in time', 'INVALID_TIME_RANGE');
+  }
+  const rawMinutes = Math.floor((endMs - startMs) / 60000);
+  const cleanBreak = Math.max(0, Math.floor(Number(breakMinutes || 0)));
+  if (cleanBreak > rawMinutes) {
+    throw new AppError(400, 'Break minutes cannot exceed shift duration', 'INVALID_BREAK_MINUTES');
+  }
+  return Math.max(0, rawMinutes - cleanBreak);
+}
+
+function normalizeAttendanceRow(row: EmployeeAttendanceRecord): EmployeeAttendanceRecord {
+  return {
+    ...row,
+    break_minutes: Number(row.break_minutes || 0),
+    worked_minutes: Number(row.worked_minutes || 0),
+    minute_rate_cents_snapshot: Number(row.minute_rate_cents_snapshot || 0),
+    earned_cents: Number(row.earned_cents || 0),
+  };
+}
+
+function normalizeAdjustmentRow(row: EmployeePayrollAdjustment): EmployeePayrollAdjustment {
+  return {
+    ...row,
+    amount_cents: Number(row.amount_cents || 0),
+    absence_days: Number(row.absence_days || 0),
+  };
+}
+
+function normalizePaymentRow(row: EmployeeSalaryPayment): EmployeeSalaryPayment {
+  return {
+    ...row,
+    amount_cents: Number(row.amount_cents || 0),
+  };
+}
+
+export async function getPayrollSettings(db: DbClient): Promise<PayrollSettingsPayload> {
+  const settings = await getSettings(db);
+  return parsePayrollSettings(settings);
+}
+
+export async function updatePayrollSettings(
+  db: DbClient,
+  actor: User,
+  input: Partial<PayrollSettingsPayload>
+): Promise<PayrollSettingsPayload> {
+  const updates: Partial<ApplicationSettings> = {};
+  if (input.payroll_default_minute_rate_cents !== undefined) {
+    const val = Math.floor(Number(input.payroll_default_minute_rate_cents));
+    if (!Number.isFinite(val) || val < 0) {
+      throw new AppError(400, 'Default minute rate cannot be negative');
+    }
+    updates.payroll_default_minute_rate_cents = String(val);
+  }
+  if (input.payroll_default_work_hours_per_day !== undefined) {
+    const val = Number(input.payroll_default_work_hours_per_day);
+    if (!Number.isFinite(val) || val <= 0 || val > 24) {
+      throw new AppError(400, 'Default work hours per day must be between 1 and 24');
+    }
+    updates.payroll_default_work_hours_per_day = String(val);
+  }
+  const saved = await updateSettings(db, actor, updates);
+  return parsePayrollSettings(saved);
+}
+
+export async function getEmployeePayrollProfile(
+  db: DbClient,
+  userId: number
+): Promise<EmployeePayrollProfile | null> {
+  const row = await db.get<EmployeePayrollProfile>(
+    'SELECT * FROM employee_payroll_profiles WHERE user_id = ?',
+    userId
+  );
+  if (!row) return null;
+  return {
+    ...row,
+    monthly_salary_cents: Number(row.monthly_salary_cents || 0),
+    minute_rate_cents: row.minute_rate_cents === null || row.minute_rate_cents === undefined ? null : Number(row.minute_rate_cents),
+    is_active: Number(row.is_active ? 1 : 0),
+  };
+}
+
+export async function upsertEmployeePayrollProfile(
+  db: DbClient,
+  actor: User,
+  userId: number,
+  input: {
+    pay_mode?: PayrollPayMode;
+    monthly_salary_cents?: number;
+    minute_rate_cents?: number | null;
+    job_title?: string | null;
+    is_active?: boolean | number;
+    notes?: string | null;
+  }
+): Promise<EmployeePayrollProfile> {
+  return db.transaction(async (tx) => {
+    const targetUser = await tx.get<User>('SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?', userId);
+    if (!targetUser) throw new AppError(404, 'Employee user account not found');
+
+    const existing = await tx.get<EmployeePayrollProfile>(
+      'SELECT * FROM employee_payroll_profiles WHERE user_id = ?',
+      userId
+    );
+    const payMode: PayrollPayMode =
+      input.pay_mode === 'per_minute' || input.pay_mode === 'monthly_fixed'
+        ? input.pay_mode
+        : existing?.pay_mode || 'monthly_fixed';
+
+    const monthlySalary =
+      input.monthly_salary_cents !== undefined
+        ? Math.round(Number(input.monthly_salary_cents))
+        : Number(existing?.monthly_salary_cents || 0);
+    if (!Number.isFinite(monthlySalary) || monthlySalary < 0) {
+      throw new AppError(400, 'Monthly salary cannot be negative');
+    }
+
+    let minuteRate: number | null =
+      existing && existing.minute_rate_cents !== null && existing.minute_rate_cents !== undefined
+        ? Number(existing.minute_rate_cents)
+        : null;
+    if (input.minute_rate_cents !== undefined) {
+      if (input.minute_rate_cents === null || (input.minute_rate_cents as unknown) === '') {
+        minuteRate = null;
+      } else {
+        const parsed = Math.round(Number(input.minute_rate_cents));
+        if (!Number.isFinite(parsed) || parsed < 0) {
+          throw new AppError(400, 'Minute rate cannot be negative');
+        }
+        minuteRate = parsed;
+      }
+    }
+
+    const jobTitle =
+      input.job_title !== undefined
+        ? String(input.job_title || '').trim().slice(0, 120) || null
+        : existing?.job_title ?? null;
+    const notes =
+      input.notes !== undefined
+        ? String(input.notes || '').trim().slice(0, 500) || null
+        : existing?.notes ?? null;
+    const isActive =
+      input.is_active !== undefined
+        ? input.is_active === false || input.is_active === 0
+          ? 0
+          : 1
+        : existing
+        ? Number(existing.is_active ? 1 : 0)
+        : 1;
+
+    await tx.run(
+      `INSERT INTO employee_payroll_profiles (
+         user_id, pay_mode, monthly_salary_cents, minute_rate_cents, job_title, is_active, notes, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ${tx.nowExpr()})
+       ON CONFLICT(user_id) DO UPDATE SET
+         pay_mode = excluded.pay_mode,
+         monthly_salary_cents = excluded.monthly_salary_cents,
+         minute_rate_cents = excluded.minute_rate_cents,
+         job_title = excluded.job_title,
+         is_active = excluded.is_active,
+         notes = excluded.notes,
+         updated_at = ${tx.nowExpr()}`,
+      userId,
+      payMode,
+      monthlySalary,
+      minuteRate,
+      jobTitle,
+      isActive,
+      notes
+    );
+
+    await logAudit(tx, actor, 'UPSERT_PAYROLL_PROFILE', 'employee_payroll_profile', userId, {
+      username: targetUser.username,
+      payMode,
+      monthlySalary,
+      minuteRate,
+    });
+
+    const saved = (await tx.get<EmployeePayrollProfile>(
+      'SELECT * FROM employee_payroll_profiles WHERE user_id = ?',
+      userId
+    ))!;
+    return {
+      ...saved,
+      monthly_salary_cents: Number(saved.monthly_salary_cents || 0),
+      minute_rate_cents:
+        saved.minute_rate_cents === null || saved.minute_rate_cents === undefined
+          ? null
+          : Number(saved.minute_rate_cents),
+      is_active: Number(saved.is_active ? 1 : 0),
+    };
+  });
+}
+
+async function getEffectiveMinuteRateCents(
+  tx: DbClient,
+  userId: number
+): Promise<number> {
+  const [settings, profile] = await Promise.all([
+    getPayrollSettings(tx),
+    getEmployeePayrollProfile(tx, userId),
+  ]);
+  if (profile && profile.minute_rate_cents !== null && profile.minute_rate_cents !== undefined) {
+    return Number(profile.minute_rate_cents);
+  }
+  return settings.payroll_default_minute_rate_cents;
+}
+
+export async function getMyOpenAttendance(
+  db: DbClient,
+  userId: number
+): Promise<EmployeeAttendanceRecord | null> {
+  const row = await db.get<EmployeeAttendanceRecord>(
+    `SELECT a.*, u.full_name as user_name, u.username, u.role as user_role
+     FROM employee_attendance a
+     JOIN users u ON u.id = a.user_id
+     WHERE a.user_id = ? AND a.status = 'open'`,
+    userId
+  );
+  return row ? normalizeAttendanceRow(row) : null;
+}
+
+export async function clockInEmployee(
+  db: DbClient,
+  actor: User,
+  input: {
+    user_id?: number;
+    clock_in_at?: string;
+    work_date?: string;
+    notes?: string | null;
+  }
+): Promise<EmployeeAttendanceRecord> {
+  const targetUserId = input.user_id ?? actor.id;
+  if (targetUserId !== actor.id && actor.role !== 'admin') {
+    throw new AppError(403, 'Only administrators can clock in other employees', 'FORBIDDEN');
+  }
+
+  return db.transaction(async (tx) => {
+    const targetUser = await tx.get<User>(
+      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+      targetUserId
+    );
+    if (!targetUser) throw new AppError(404, 'Employee user account not found');
+
+    const openShift = await tx.get<{ id: number }>(
+      "SELECT id FROM employee_attendance WHERE user_id = ? AND status = 'open'",
+      targetUserId
+    );
+    if (openShift) {
+      throw new AppError(409, 'Employee already has an open shift', 'ALREADY_CLOCKED_IN');
+    }
+
+    const clockInAt = normalizeLocalTimestamp(input.clock_in_at);
+    const workDate = normalizeIsoDate(input.work_date || clockInAt.slice(0, 10));
+    const rateSnapshot = await getEffectiveMinuteRateCents(tx, targetUserId);
+
+    const id = await tx.insertReturningId(
+      `INSERT INTO employee_attendance (
+        user_id, work_date, clock_in_at, clock_out_at, break_minutes,
+        worked_minutes, minute_rate_cents_snapshot, earned_cents, status,
+        notes, recorded_by_user_id, recorded_by_name_snapshot
+      ) VALUES (?, ?, ?, NULL, 0, 0, ?, 0, 'open', ?, ?, ?)`,
+      targetUserId,
+      workDate,
+      clockInAt,
+      rateSnapshot,
+      input.notes?.trim() || null,
+      actor.id,
+      actor.full_name || actor.username
+    );
+
+    await logAudit(tx, actor, 'PAYROLL_CLOCK_IN', 'employee_attendance', id, {
+      employeeUserId: targetUserId,
+      clockInAt,
+      rateSnapshot,
+    });
+
+    const created = (await tx.get<EmployeeAttendanceRecord>(
+      `SELECT a.*, u.full_name as user_name, u.username, u.role as user_role
+       FROM employee_attendance a
+       JOIN users u ON u.id = a.user_id
+       WHERE a.id = ?`,
+      id
+    ))!;
+    return normalizeAttendanceRow(created);
+  });
+}
+
+export async function clockOutEmployee(
+  db: DbClient,
+  actor: User,
+  attendanceId: number,
+  input?: {
+    clock_out_at?: string;
+    break_minutes?: number;
+    notes?: string | null;
+  }
+): Promise<EmployeeAttendanceRecord> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<EmployeeAttendanceRecord>(
+      'SELECT * FROM employee_attendance WHERE id = ?',
+      attendanceId
+    );
+    if (!existing) throw new AppError(404, 'Attendance record not found');
+    if (existing.user_id !== actor.id && actor.role !== 'admin') {
+      throw new AppError(403, 'Only administrators can clock out other employees', 'FORBIDDEN');
+    }
+    if (existing.status !== 'open') {
+      throw new AppError(400, 'Attendance shift is already closed', 'SHIFT_ALREADY_CLOSED');
+    }
+
+    const clockOutAt = normalizeLocalTimestamp(input?.clock_out_at);
+    const breakMinutes = Math.max(0, Math.floor(Number(input?.break_minutes ?? existing.break_minutes ?? 0)));
+    const workedMinutes = computeWorkedMinutes(existing.clock_in_at, clockOutAt, breakMinutes);
+    const rateSnapshot = Number(existing.minute_rate_cents_snapshot || 0);
+    const earnedCents = Math.round(workedMinutes * rateSnapshot);
+    const nextNotes =
+      input?.notes !== undefined ? input.notes?.trim() || null : existing.notes ?? null;
+
+    await tx.run(
+      `UPDATE employee_attendance
+       SET clock_out_at = ?, break_minutes = ?, worked_minutes = ?,
+           earned_cents = ?, status = 'closed', notes = ?, updated_at = ${tx.nowExpr()}
+       WHERE id = ?`,
+      clockOutAt,
+      breakMinutes,
+      workedMinutes,
+      earnedCents,
+      nextNotes,
+      attendanceId
+    );
+
+    await logAudit(tx, actor, 'PAYROLL_CLOCK_OUT', 'employee_attendance', attendanceId, {
+      employeeUserId: existing.user_id,
+      clockOutAt,
+      workedMinutes,
+      earnedCents,
+    });
+
+    const updated = (await tx.get<EmployeeAttendanceRecord>(
+      `SELECT a.*, u.full_name as user_name, u.username, u.role as user_role
+       FROM employee_attendance a
+       JOIN users u ON u.id = a.user_id
+       WHERE a.id = ?`,
+      attendanceId
+    ))!;
+    return normalizeAttendanceRow(updated);
+  });
+}
+
+export async function createManualAttendance(
+  db: DbClient,
+  actor: User,
+  input: {
+    user_id: number;
+    work_date?: string;
+    clock_in_at: string;
+    clock_out_at: string;
+    break_minutes?: number;
+    minute_rate_cents?: number | null;
+    notes?: string | null;
+  }
+): Promise<EmployeeAttendanceRecord> {
+  return db.transaction(async (tx) => {
+    const targetUser = await tx.get<User>(
+      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+      input.user_id
+    );
+    if (!targetUser) throw new AppError(404, 'Employee user account not found');
+
+    const clockInAt = normalizeLocalTimestamp(input.clock_in_at);
+    const clockOutAt = normalizeLocalTimestamp(input.clock_out_at);
+    const workDate = normalizeIsoDate(input.work_date || clockInAt.slice(0, 10));
+    const breakMinutes = Math.max(0, Math.floor(Number(input.break_minutes || 0)));
+    const workedMinutes = computeWorkedMinutes(clockInAt, clockOutAt, breakMinutes);
+
+    const rateSnapshot =
+      input.minute_rate_cents !== undefined && input.minute_rate_cents !== null
+        ? Math.max(0, Math.round(Number(input.minute_rate_cents)))
+        : await getEffectiveMinuteRateCents(tx, input.user_id);
+    const earnedCents = Math.round(workedMinutes * rateSnapshot);
+
+    const id = await tx.insertReturningId(
+      `INSERT INTO employee_attendance (
+        user_id, work_date, clock_in_at, clock_out_at, break_minutes,
+        worked_minutes, minute_rate_cents_snapshot, earned_cents, status,
+        notes, recorded_by_user_id, recorded_by_name_snapshot
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'closed', ?, ?, ?)`,
+      input.user_id,
+      workDate,
+      clockInAt,
+      clockOutAt,
+      breakMinutes,
+      workedMinutes,
+      rateSnapshot,
+      earnedCents,
+      input.notes?.trim() || null,
+      actor.id,
+      actor.full_name || actor.username
+    );
+
+    await logAudit(tx, actor, 'PAYROLL_MANUAL_ATTENDANCE', 'employee_attendance', id, {
+      employeeUserId: input.user_id,
+      workDate,
+      workedMinutes,
+      earnedCents,
+    });
+
+    const created = (await tx.get<EmployeeAttendanceRecord>(
+      `SELECT a.*, u.full_name as user_name, u.username, u.role as user_role
+       FROM employee_attendance a
+       JOIN users u ON u.id = a.user_id
+       WHERE a.id = ?`,
+      id
+    ))!;
+    return normalizeAttendanceRow(created);
+  });
+}
+
+export async function updateAttendance(
+  db: DbClient,
+  actor: User,
+  attendanceId: number,
+  input: {
+    work_date?: string;
+    clock_in_at?: string;
+    clock_out_at?: string | null;
+    break_minutes?: number;
+    minute_rate_cents?: number | null;
+    notes?: string | null;
+  }
+): Promise<EmployeeAttendanceRecord> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<EmployeeAttendanceRecord>(
+      'SELECT * FROM employee_attendance WHERE id = ?',
+      attendanceId
+    );
+    if (!existing) throw new AppError(404, 'Attendance record not found');
+
+    const clockInAt =
+      input.clock_in_at !== undefined
+        ? normalizeLocalTimestamp(input.clock_in_at)
+        : existing.clock_in_at;
+    const clockOutAt =
+      input.clock_out_at === null
+        ? null
+        : input.clock_out_at !== undefined
+        ? normalizeLocalTimestamp(input.clock_out_at)
+        : existing.clock_out_at;
+    const workDate =
+      input.work_date !== undefined
+        ? normalizeIsoDate(input.work_date)
+        : clockInAt.slice(0, 10);
+    const breakMinutes =
+      input.break_minutes !== undefined
+        ? Math.max(0, Math.floor(Number(input.break_minutes)))
+        : Number(existing.break_minutes || 0);
+    const rateSnapshot =
+      input.minute_rate_cents !== undefined && input.minute_rate_cents !== null
+        ? Math.max(0, Math.round(Number(input.minute_rate_cents)))
+        : Number(existing.minute_rate_cents_snapshot || 0);
+
+    let workedMinutes = 0;
+    let earnedCents = 0;
+    let status: 'open' | 'closed' = 'open';
+    if (clockOutAt) {
+      workedMinutes = computeWorkedMinutes(clockInAt, clockOutAt, breakMinutes);
+      earnedCents = Math.round(workedMinutes * rateSnapshot);
+      status = 'closed';
+    }
+
+    const nextNotes =
+      input.notes !== undefined ? input.notes?.trim() || null : existing.notes ?? null;
+
+    await tx.run(
+      `UPDATE employee_attendance
+       SET work_date = ?, clock_in_at = ?, clock_out_at = ?, break_minutes = ?,
+           worked_minutes = ?, minute_rate_cents_snapshot = ?, earned_cents = ?,
+           status = ?, notes = ?, updated_at = ${tx.nowExpr()}
+       WHERE id = ?`,
+      workDate,
+      clockInAt,
+      clockOutAt,
+      breakMinutes,
+      workedMinutes,
+      rateSnapshot,
+      earnedCents,
+      status,
+      nextNotes,
+      attendanceId
+    );
+
+    await logAudit(tx, actor, 'PAYROLL_UPDATE_ATTENDANCE', 'employee_attendance', attendanceId, {
+      workDate,
+      workedMinutes,
+      earnedCents,
+    });
+
+    const updated = (await tx.get<EmployeeAttendanceRecord>(
+      `SELECT a.*, u.full_name as user_name, u.username, u.role as user_role
+       FROM employee_attendance a
+       JOIN users u ON u.id = a.user_id
+       WHERE a.id = ?`,
+      attendanceId
+    ))!;
+    return normalizeAttendanceRow(updated);
+  });
+}
+
+export async function deleteAttendance(
+  db: DbClient,
+  actor: User,
+  attendanceId: number
+): Promise<{ deleted: true; id: number }> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<EmployeeAttendanceRecord>(
+      'SELECT * FROM employee_attendance WHERE id = ?',
+      attendanceId
+    );
+    if (!existing) throw new AppError(404, 'Attendance record not found');
+    await tx.run('DELETE FROM employee_attendance WHERE id = ?', attendanceId);
+    await logAudit(tx, actor, 'PAYROLL_DELETE_ATTENDANCE', 'employee_attendance', attendanceId, {
+      employeeUserId: existing.user_id,
+      workDate: existing.work_date,
+    });
+    return { deleted: true, id: attendanceId };
+  });
+}
+
+export async function listAttendance(
+  db: DbClient,
+  filters?: { periodMonth?: string; userId?: number }
+): Promise<EmployeeAttendanceRecord[]> {
+  const conds: string[] = [];
+  const params: unknown[] = [];
+  if (filters?.periodMonth) {
+    conds.push('a.work_date LIKE ?');
+    params.push(`${normalizePeriodMonth(filters.periodMonth)}%`);
+  }
+  if (filters?.userId) {
+    conds.push('a.user_id = ?');
+    params.push(filters.userId);
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  const rows = await db.all<EmployeeAttendanceRecord>(
+    `SELECT a.*, u.full_name as user_name, u.username, u.role as user_role
+     FROM employee_attendance a
+     JOIN users u ON u.id = a.user_id
+     ${where}
+     ORDER BY a.work_date DESC, a.id DESC`,
+    ...params
+  );
+  return rows.map(normalizeAttendanceRow);
+}
+
+export async function listPayrollAdjustments(
+  db: DbClient,
+  filters?: { periodMonth?: string; userId?: number; entryType?: PayrollAdjustmentType }
+): Promise<EmployeePayrollAdjustment[]> {
+  const conds: string[] = [];
+  const params: unknown[] = [];
+  if (filters?.periodMonth) {
+    conds.push('adj.period_month = ?');
+    params.push(normalizePeriodMonth(filters.periodMonth));
+  }
+  if (filters?.userId) {
+    conds.push('adj.user_id = ?');
+    params.push(filters.userId);
+  }
+  if (filters?.entryType) {
+    conds.push('adj.entry_type = ?');
+    params.push(filters.entryType);
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  const rows = await db.all<EmployeePayrollAdjustment>(
+    `SELECT adj.*, u.full_name as user_name, u.username, u.role as user_role, cb.name as cash_box_name
+     FROM employee_payroll_adjustments adj
+     JOIN users u ON u.id = adj.user_id
+     LEFT JOIN cash_boxes cb ON cb.id = adj.cash_box_id
+     ${where}
+     ORDER BY adj.entry_date DESC, adj.id DESC`,
+    ...params
+  );
+  return rows.map(normalizeAdjustmentRow);
+}
+
+export async function createPayrollAdjustment(
+  db: DbClient,
+  actor: User,
+  input: {
+    user_id: number;
+    entry_type: PayrollAdjustmentType;
+    entry_date?: string;
+    period_month?: string;
+    amount_cents?: number;
+    absence_days?: number;
+    cash_box_id?: number | null;
+    deduct_from_cash_register?: boolean;
+    notes?: string | null;
+  },
+  terminalCtx?: Partial<TerminalContext>
+): Promise<{
+  adjustment: EmployeePayrollAdjustment;
+  expenseCreated: boolean;
+  cashBoxUpdated: boolean;
+  cashSessionUpdated: boolean;
+}> {
+  if (!['absence', 'advance', 'deduction'].includes(input.entry_type)) {
+    throw new AppError(400, 'Invalid payroll adjustment type');
+  }
+  const entryDate = normalizeIsoDate(input.entry_date);
+  const periodMonth = normalizePeriodMonth(input.period_month || entryDate.slice(0, 7));
+  const amountCents = Math.max(0, Math.round(Number(input.amount_cents || 0)));
+  const absenceDays =
+    input.entry_type === 'absence'
+      ? Math.max(0, Math.round(Number(input.absence_days || 1) * 100) / 100)
+      : 0;
+
+  if ((input.entry_type === 'advance' || input.entry_type === 'deduction') && amountCents <= 0) {
+    throw new AppError(400, 'Amount must be greater than zero');
+  }
+  if (input.entry_type === 'absence' && absenceDays <= 0 && amountCents <= 0) {
+    throw new AppError(400, 'Specify absence days or deduction amount');
+  }
+
+  const terminal = normalizeTerminalContext(terminalCtx);
+  const cashBoxId = input.entry_type === 'advance' ? parseOptionalCashBoxId(input.cash_box_id) : null;
+  const shouldDeductRegister =
+    input.entry_type === 'advance' && cashBoxId === null && Boolean(input.deduct_from_cash_register);
+
+  return db.transaction(async (tx) => {
+    const targetUser = await tx.get<User>(
+      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+      input.user_id
+    );
+    if (!targetUser) throw new AppError(404, 'Employee user account not found');
+
+    let expenseId: number | null = null;
+    let cashSessionId: number | null = null;
+    let cashBoxUpdated = false;
+    let cashSessionUpdated = false;
+
+    if (input.entry_type === 'advance' && (cashBoxId !== null || shouldDeductRegister)) {
+      const desc = `Avance salaire / سلفة راتب: ${targetUser.full_name} (${periodMonth})${input.notes?.trim() ? ` - ${input.notes.trim()}` : ''}`;
+
+      if (cashBoxId !== null) {
+        expenseId = await tx.insertReturningId(
+          `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, cash_box_id, supplier_payment_id)
+           VALUES ('salaries', ?, ?, ?, ?, NULL, ?, NULL)`,
+          amountCents,
+          desc,
+          entryDate,
+          actor.id,
+          cashBoxId
+        );
+        await recordCashBoxTransaction(tx, actor, {
+          cashBoxId,
+          txType: 'expense_payment',
+          direction: 'out',
+          amountCents,
+          sourceType: 'expense',
+          sourceId: expenseId,
+          sourceLabel: desc,
+          notes: input.notes?.trim() || desc,
+        });
+        cashBoxUpdated = true;
+      } else {
+        const activeSession = await getActiveCashSession(tx, terminal.terminalId);
+        if (!activeSession) {
+          throw new AppError(400, 'No open cash register session found on this terminal', 'NO_OPEN_CASH_SESSION');
+        }
+        cashSessionId = activeSession.id;
+        expenseId = await tx.insertReturningId(
+          `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, cash_box_id, supplier_payment_id)
+           VALUES ('salaries', ?, ?, ?, ?, ?, NULL, NULL)`,
+          amountCents,
+          desc,
+          entryDate,
+          actor.id,
+          activeSession.id
+        );
+        const nextExp = activeSession.cash_expenses_cents + amountCents;
+        const nextExpected = computeExpectedCash({
+          ...activeSession,
+          cash_expenses_cents: nextExp,
+        });
+        await tx.run(
+          'UPDATE cash_sessions SET cash_expenses_cents = ?, expected_cash_cents = ? WHERE id = ?',
+          nextExp,
+          nextExpected,
+          activeSession.id
+        );
+        await tx.run(
+          `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
+           VALUES (?, 'expense', ?, 'expense', ?, ?, ?)`,
+          activeSession.id,
+          -amountCents,
+          expenseId,
+          actor.id,
+          desc
+        );
+        cashSessionUpdated = true;
+      }
+    }
+
+    const adjId = await tx.insertReturningId(
+      `INSERT INTO employee_payroll_adjustments (
+        user_id, period_month, entry_type, entry_date, amount_cents, absence_days,
+        cash_box_id, cash_session_id, expense_id, notes,
+        recorded_by_user_id, recorded_by_name_snapshot
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.user_id,
+      periodMonth,
+      input.entry_type,
+      entryDate,
+      amountCents,
+      absenceDays,
+      cashBoxId,
+      cashSessionId,
+      expenseId,
+      input.notes?.trim() || null,
+      actor.id,
+      actor.full_name || actor.username
+    );
+
+    await logAudit(tx, actor, 'PAYROLL_ADJUSTMENT', 'employee_payroll_adjustment', adjId, {
+      employeeUserId: input.user_id,
+      entryType: input.entry_type,
+      periodMonth,
+      amountCents,
+      absenceDays,
+      expenseId,
+      cashBoxId,
+    });
+
+    const row = (await tx.get<EmployeePayrollAdjustment>(
+      `SELECT adj.*, u.full_name as user_name, u.username, u.role as user_role, cb.name as cash_box_name
+       FROM employee_payroll_adjustments adj
+       JOIN users u ON u.id = adj.user_id
+       LEFT JOIN cash_boxes cb ON cb.id = adj.cash_box_id
+       WHERE adj.id = ?`,
+      adjId
+    ))!;
+    return {
+      adjustment: normalizeAdjustmentRow(row),
+      expenseCreated: expenseId !== null,
+      cashBoxUpdated,
+      cashSessionUpdated,
+    };
+  });
+}
+
+export async function deletePayrollAdjustment(
+  db: DbClient,
+  actor: User,
+  adjustmentId: number
+): Promise<{ deleted: true; id: number }> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<EmployeePayrollAdjustment>(
+      'SELECT * FROM employee_payroll_adjustments WHERE id = ?',
+      adjustmentId
+    );
+    if (!existing) throw new AppError(404, 'Payroll adjustment not found');
+    if (existing.expense_id) {
+      throw new AppError(
+        400,
+        'Cannot delete an advance that has already been disbursed from a cash box or register',
+        'LINKED_TO_EXPENSE'
+      );
+    }
+    await tx.run('DELETE FROM employee_payroll_adjustments WHERE id = ?', adjustmentId);
+    await logAudit(tx, actor, 'PAYROLL_DELETE_ADJUSTMENT', 'employee_payroll_adjustment', adjustmentId, {
+      employeeUserId: existing.user_id,
+      entryType: existing.entry_type,
+      amountCents: existing.amount_cents,
+    });
+    return { deleted: true, id: adjustmentId };
+  });
+}
+
+export async function listSalaryPayments(
+  db: DbClient,
+  filters?: { periodMonth?: string; userId?: number }
+): Promise<EmployeeSalaryPayment[]> {
+  const conds: string[] = [];
+  const params: unknown[] = [];
+  if (filters?.periodMonth) {
+    conds.push('p.period_month = ?');
+    params.push(normalizePeriodMonth(filters.periodMonth));
+  }
+  if (filters?.userId) {
+    conds.push('p.user_id = ?');
+    params.push(filters.userId);
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  const rows = await db.all<EmployeeSalaryPayment>(
+    `SELECT p.*, u.username, u.role as user_role
+     FROM employee_salary_payments p
+     LEFT JOIN users u ON u.id = p.user_id
+     ${where}
+     ORDER BY p.payment_date DESC, p.id DESC`,
+    ...params
+  );
+  return rows.map(normalizePaymentRow);
+}
+
+export async function recordSalaryPayment(
+  db: DbClient,
+  actor: User,
+  input: {
+    user_id: number;
+    period_month?: string;
+    payment_date?: string;
+    amount_cents: number;
+    payment_kind?: PayrollPaymentKind;
+    payment_source?: PayrollPaymentSource;
+    cash_box_id?: number | null;
+    notes?: string | null;
+  },
+  terminalCtx?: Partial<TerminalContext>
+): Promise<{
+  payment: EmployeeSalaryPayment;
+  expenseId: number;
+  cashBoxUpdated: boolean;
+  cashSessionUpdated: boolean;
+}> {
+  const amountCents = Math.round(Number(input.amount_cents));
+  if (!Number.isFinite(amountCents) || amountCents <= 0) {
+    throw new AppError(400, 'Payment amount must be greater than zero', 'INVALID_AMOUNT');
+  }
+  const paymentDate = normalizeIsoDate(input.payment_date);
+  const periodMonth = normalizePeriodMonth(input.period_month || paymentDate.slice(0, 7));
+  const cashBoxId = parseOptionalCashBoxId(input.cash_box_id);
+  const paymentSource: PayrollPaymentSource =
+    input.payment_source === 'cash_register' && cashBoxId === null ? 'cash_register' : 'cash_box';
+  if (paymentSource === 'cash_box' && cashBoxId === null) {
+    throw new AppError(400, 'Select a cash box to pay this salary from', 'CASH_BOX_REQUIRED');
+  }
+
+  const terminal = normalizeTerminalContext(terminalCtx);
+
+  return db.transaction(async (tx) => {
+    const targetUser = await tx.get<User>(
+      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+      input.user_id
+    );
+    if (!targetUser) throw new AppError(404, 'Employee user account not found');
+
+    const kind: PayrollPaymentKind =
+      input.payment_kind === 'full' || input.payment_kind === 'partial'
+        ? input.payment_kind
+        : 'partial';
+    const kindLabel = kind === 'full' ? 'Paiement complet / كامل' : 'Paiement partiel / جزئي';
+    const desc = `Salaire / راتب: ${targetUser.full_name} (${periodMonth} · ${kindLabel})${input.notes?.trim() ? ` - ${input.notes.trim()}` : ''}`;
+
+    let expenseId: number;
+    let cashBoxNameSnapshot: string | null = null;
+    let cashSessionId: number | null = null;
+    let cashBoxUpdated = false;
+    let cashSessionUpdated = false;
+
+    if (paymentSource === 'cash_box' && cashBoxId !== null) {
+      expenseId = await tx.insertReturningId(
+        `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, cash_box_id, supplier_payment_id)
+         VALUES ('salaries', ?, ?, ?, ?, NULL, ?, NULL)`,
+        amountCents,
+        desc,
+        paymentDate,
+        actor.id,
+        cashBoxId
+      );
+      const txRes = await recordCashBoxTransaction(tx, actor, {
+        cashBoxId,
+        txType: 'expense_payment',
+        direction: 'out',
+        amountCents,
+        sourceType: 'expense',
+        sourceId: expenseId,
+        sourceLabel: desc,
+        notes: input.notes?.trim() || desc,
+      });
+      cashBoxNameSnapshot = txRes.box.name;
+      cashBoxUpdated = true;
+    } else {
+      const activeSession = await getActiveCashSession(tx, terminal.terminalId);
+      if (!activeSession) {
+        throw new AppError(400, 'No open cash register session found on this terminal', 'NO_OPEN_CASH_SESSION');
+      }
+      cashSessionId = activeSession.id;
+      expenseId = await tx.insertReturningId(
+        `INSERT INTO expenses (category, amount_cents, description, expense_date, user_id, cash_session_id, cash_box_id, supplier_payment_id)
+         VALUES ('salaries', ?, ?, ?, ?, ?, NULL, NULL)`,
+        amountCents,
+        desc,
+        paymentDate,
+        actor.id,
+        activeSession.id
+      );
+      const nextExp = activeSession.cash_expenses_cents + amountCents;
+      const nextExpected = computeExpectedCash({
+        ...activeSession,
+        cash_expenses_cents: nextExp,
+      });
+      await tx.run(
+        'UPDATE cash_sessions SET cash_expenses_cents = ?, expected_cash_cents = ? WHERE id = ?',
+        nextExp,
+        nextExpected,
+        activeSession.id
+      );
+      await tx.run(
+        `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
+         VALUES (?, 'expense', ?, 'expense', ?, ?, ?)`,
+        activeSession.id,
+        -amountCents,
+        expenseId,
+        actor.id,
+        desc
+      );
+      cashSessionUpdated = true;
+    }
+
+    const paymentId = await tx.insertReturningId(
+      `INSERT INTO employee_salary_payments (
+        user_id, user_name_snapshot, period_month, payment_date, amount_cents,
+        payment_kind, payment_source, cash_box_id, cash_box_name_snapshot,
+        cash_session_id, expense_id, notes, paid_by_user_id, paid_by_name_snapshot
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      input.user_id,
+      targetUser.full_name,
+      periodMonth,
+      paymentDate,
+      amountCents,
+      kind,
+      paymentSource,
+      cashBoxId,
+      cashBoxNameSnapshot,
+      cashSessionId,
+      expenseId,
+      input.notes?.trim() || null,
+      actor.id,
+      actor.full_name || actor.username
+    );
+
+    await logAudit(tx, actor, 'PAYROLL_SALARY_PAYMENT', 'employee_salary_payment', paymentId, {
+      employeeUserId: input.user_id,
+      periodMonth,
+      amountCents,
+      paymentKind: kind,
+      paymentSource,
+      cashBoxId,
+      expenseId,
+    });
+
+    const row = (await tx.get<EmployeeSalaryPayment>(
+      `SELECT p.*, u.username, u.role as user_role
+       FROM employee_salary_payments p
+       LEFT JOIN users u ON u.id = p.user_id
+       WHERE p.id = ?`,
+      paymentId
+    ))!;
+
+    return {
+      payment: normalizePaymentRow(row),
+      expenseId,
+      cashBoxUpdated,
+      cashSessionUpdated,
+    };
+  });
+}
+
+function buildEmployeeSummaryRow(
+  u: User,
+  profile: EmployeePayrollProfile | undefined,
+  settings: PayrollSettingsPayload,
+  periodMonth: string,
+  attStats: { shifts_count: number; worked_minutes: number; earned_cents: number },
+  openShift: EmployeeAttendanceRecord | null,
+  adjStats: {
+    absence_days: number;
+    absence_deductions_cents: number;
+    advances_cents: number;
+    deductions_cents: number;
+  },
+  paidCents: number
+): EmployeePayrollSummaryRow {
+  const payMode: PayrollPayMode = profile?.pay_mode || 'monthly_fixed';
+  const monthlySalaryCents = Number(profile?.monthly_salary_cents || 0);
+  const minuteRateCents =
+    profile && profile.minute_rate_cents !== null && profile.minute_rate_cents !== undefined
+      ? Number(profile.minute_rate_cents)
+      : null;
+  const effectiveMinuteRateCents =
+    minuteRateCents !== null ? minuteRateCents : settings.payroll_default_minute_rate_cents;
+
+  const baseEarnedCents =
+    payMode === 'per_minute' ? Number(attStats.earned_cents || 0) : monthlySalaryCents;
+  const absenceDeductions = Number(adjStats.absence_deductions_cents || 0);
+  const advances = Number(adjStats.advances_cents || 0);
+  const deductions = Number(adjStats.deductions_cents || 0);
+  const netSalaryCents = Math.max(0, baseEarnedCents - absenceDeductions - deductions);
+  const netPayableCents = netSalaryCents - advances;
+  const remainingDueCents = Math.max(0, netPayableCents - paidCents);
+  const overpaidCents = Math.max(0, paidCents - Math.max(0, netPayableCents));
+
+  return {
+    user_id: u.id,
+    username: u.username,
+    full_name: u.full_name,
+    role: u.role,
+    user_is_active: Number(u.is_active ? 1 : 0),
+    pay_mode: payMode,
+    monthly_salary_cents: monthlySalaryCents,
+    minute_rate_cents: minuteRateCents,
+    effective_minute_rate_cents: effectiveMinuteRateCents,
+    job_title: profile?.job_title ?? null,
+    profile_is_active: profile ? Number(profile.is_active ? 1 : 0) : 1,
+    notes: profile?.notes ?? null,
+    period_month: periodMonth,
+    shifts_count: Number(attStats.shifts_count || 0),
+    open_shift: openShift,
+    worked_minutes: Number(attStats.worked_minutes || 0),
+    base_earned_cents: baseEarnedCents,
+    absence_days: Number(adjStats.absence_days || 0),
+    absence_deductions_cents: absenceDeductions,
+    advances_cents: advances,
+    deductions_cents: deductions,
+    net_salary_cents: netSalaryCents,
+    net_payable_cents: netPayableCents,
+    paid_cents: paidCents,
+    remaining_due_cents: remainingDueCents,
+    overpaid_cents: overpaidCents,
+  };
+}
+
+export async function getPayrollOverview(
+  db: DbClient,
+  rawPeriodMonth?: string
+): Promise<PayrollOverviewResponse> {
+  const periodMonth = normalizePeriodMonth(rawPeriodMonth);
+  const [settings, users, profiles, closedAttRows, openAttRows, adjRows, payRows] =
+    await Promise.all([
+      getPayrollSettings(db),
+      listUsers(db),
+      db.all<EmployeePayrollProfile>('SELECT * FROM employee_payroll_profiles'),
+      db.all<{
+        user_id: number;
+        shifts_count: number;
+        worked_minutes: number;
+        earned_cents: number;
+      }>(
+        `SELECT user_id,
+                COUNT(*) as shifts_count,
+                COALESCE(SUM(worked_minutes), 0) as worked_minutes,
+                COALESCE(SUM(earned_cents), 0) as earned_cents
+         FROM employee_attendance
+         WHERE status = 'closed' AND work_date LIKE ?
+         GROUP BY user_id`,
+        `${periodMonth}%`
+      ),
+      db.all<EmployeeAttendanceRecord>(
+        `SELECT a.*, u.full_name as user_name, u.username, u.role as user_role
+         FROM employee_attendance a
+         JOIN users u ON u.id = a.user_id
+         WHERE a.status = 'open'`
+      ),
+      db.all<{
+        user_id: number;
+        entry_type: PayrollAdjustmentType;
+        total_amount_cents: number;
+        total_absence_days: number;
+      }>(
+        `SELECT user_id, entry_type,
+                COALESCE(SUM(amount_cents), 0) as total_amount_cents,
+                COALESCE(SUM(absence_days), 0) as total_absence_days
+         FROM employee_payroll_adjustments
+         WHERE period_month = ?
+         GROUP BY user_id, entry_type`,
+        periodMonth
+      ),
+      db.all<{ user_id: number; total_paid_cents: number }>(
+        `SELECT user_id, COALESCE(SUM(amount_cents), 0) as total_paid_cents
+         FROM employee_salary_payments
+         WHERE period_month = ?
+         GROUP BY user_id`,
+        periodMonth
+      ),
+    ]);
+
+  const profileMap = new Map<number, EmployeePayrollProfile>();
+  for (const p of profiles) profileMap.set(p.user_id, p);
+
+  const attMap = new Map<number, { shifts_count: number; worked_minutes: number; earned_cents: number }>();
+  for (const a of closedAttRows) {
+    attMap.set(a.user_id, {
+      shifts_count: Number(a.shifts_count || 0),
+      worked_minutes: Number(a.worked_minutes || 0),
+      earned_cents: Number(a.earned_cents || 0),
+    });
+  }
+
+  const openMap = new Map<number, EmployeeAttendanceRecord>();
+  for (const o of openAttRows) openMap.set(o.user_id, normalizeAttendanceRow(o));
+
+  const adjMap = new Map<
+    number,
+    {
+      absence_days: number;
+      absence_deductions_cents: number;
+      advances_cents: number;
+      deductions_cents: number;
+    }
+  >();
+  for (const r of adjRows) {
+    const cur = adjMap.get(r.user_id) || {
+      absence_days: 0,
+      absence_deductions_cents: 0,
+      advances_cents: 0,
+      deductions_cents: 0,
+    };
+    if (r.entry_type === 'absence') {
+      cur.absence_days += Number(r.total_absence_days || 0);
+      cur.absence_deductions_cents += Number(r.total_amount_cents || 0);
+    } else if (r.entry_type === 'advance') {
+      cur.advances_cents += Number(r.total_amount_cents || 0);
+    } else if (r.entry_type === 'deduction') {
+      cur.deductions_cents += Number(r.total_amount_cents || 0);
+    }
+    adjMap.set(r.user_id, cur);
+  }
+
+  const payMap = new Map<number, number>();
+  for (const p of payRows) payMap.set(p.user_id, Number(p.total_paid_cents || 0));
+
+  const employees = users.map((u) =>
+    buildEmployeeSummaryRow(
+      u,
+      profileMap.get(u.id),
+      settings,
+      periodMonth,
+      attMap.get(u.id) || { shifts_count: 0, worked_minutes: 0, earned_cents: 0 },
+      openMap.get(u.id) || null,
+      adjMap.get(u.id) || {
+        absence_days: 0,
+        absence_deductions_cents: 0,
+        advances_cents: 0,
+        deductions_cents: 0,
+      },
+      payMap.get(u.id) || 0
+    )
+  );
+
+  const totals = {
+    employees_count: employees.length,
+    total_worked_minutes: employees.reduce((s, e) => s + e.worked_minutes, 0),
+    total_base_earned_cents: employees.reduce((s, e) => s + e.base_earned_cents, 0),
+    total_absence_days: employees.reduce((s, e) => s + e.absence_days, 0),
+    total_absence_deductions_cents: employees.reduce((s, e) => s + e.absence_deductions_cents, 0),
+    total_advances_cents: employees.reduce((s, e) => s + e.advances_cents, 0),
+    total_deductions_cents: employees.reduce((s, e) => s + e.deductions_cents, 0),
+    total_net_salary_cents: employees.reduce((s, e) => s + e.net_salary_cents, 0),
+    total_paid_cents: employees.reduce((s, e) => s + e.paid_cents, 0),
+    total_remaining_due_cents: employees.reduce((s, e) => s + e.remaining_due_cents, 0),
+  };
+
+  return { period_month: periodMonth, settings, totals, employees };
+}
+
+export async function getEmployeeMonthlyReport(
+  db: DbClient,
+  userId: number,
+  rawPeriodMonth?: string
+): Promise<EmployeeMonthlyReportResponse> {
+  const periodMonth = normalizePeriodMonth(rawPeriodMonth);
+  const overview = await getPayrollOverview(db, periodMonth);
+  const summary = overview.employees.find((e) => e.user_id === userId);
+  if (!summary) throw new AppError(404, 'Employee user account not found');
+
+  const [attendance, adjustments, payments] = await Promise.all([
+    listAttendance(db, { periodMonth, userId }),
+    listPayrollAdjustments(db, { periodMonth, userId }),
+    listSalaryPayments(db, { periodMonth, userId }),
+  ]);
+
+  return {
+    period_month: periodMonth,
+    settings: overview.settings,
+    summary,
+    attendance,
+    adjustments,
+    payments,
+  };
+}
+
 
 

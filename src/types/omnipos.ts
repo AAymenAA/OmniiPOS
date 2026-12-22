@@ -470,6 +470,8 @@ export interface ApplicationSettings {
   loyalty_point_value_cents: string;
   loyalty_allow_earn: string; // 'true' | 'false'
   loyalty_allow_redeem: string; // 'true' | 'false'
+  payroll_default_minute_rate_cents: string;
+  payroll_default_work_hours_per_day: string;
   github_repo?: string;
   github_branch?: string;
   github_installed_sha?: string;
@@ -545,6 +547,150 @@ export interface LoyaltyReward {
 export interface LoyaltyCustomerDetail {
   customer: LoyaltyCustomer;
   transactions: LoyaltyTransaction[];
+}
+
+// ============================================================================
+// EMPLOYEE PAYROLL (GESTION DE LA PAIE DES EMPLOYÉS)
+// ============================================================================
+
+export type PayrollPayMode = 'per_minute' | 'monthly_fixed';
+export type PayrollAdjustmentType = 'absence' | 'advance' | 'deduction';
+export type PayrollPaymentKind = 'full' | 'partial';
+export type PayrollPaymentSource = 'cash_box' | 'cash_register';
+
+export interface PayrollSettingsPayload {
+  payroll_default_minute_rate_cents: number;
+  payroll_default_work_hours_per_day: number;
+}
+
+export interface EmployeePayrollProfile {
+  user_id: number;
+  pay_mode: PayrollPayMode;
+  monthly_salary_cents: number;
+  minute_rate_cents: number | null;
+  job_title: string | null;
+  is_active: number;
+  notes: string | null;
+  updated_at: string;
+}
+
+export interface EmployeeAttendanceRecord {
+  id: number;
+  user_id: number;
+  user_name?: string;
+  username?: string;
+  user_role?: UserRole;
+  work_date: string;
+  clock_in_at: string;
+  clock_out_at: string | null;
+  break_minutes: number;
+  worked_minutes: number;
+  minute_rate_cents_snapshot: number;
+  earned_cents: number;
+  status: 'open' | 'closed';
+  notes: string | null;
+  recorded_by_user_id: number | null;
+  recorded_by_name_snapshot: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EmployeePayrollAdjustment {
+  id: number;
+  user_id: number;
+  user_name?: string;
+  username?: string;
+  user_role?: UserRole;
+  period_month: string;
+  entry_type: PayrollAdjustmentType;
+  entry_date: string;
+  amount_cents: number;
+  absence_days: number;
+  cash_box_id: number | null;
+  cash_box_name?: string | null;
+  cash_session_id: number | null;
+  expense_id: number | null;
+  notes: string | null;
+  recorded_by_user_id: number | null;
+  recorded_by_name_snapshot: string;
+  created_at: string;
+}
+
+export interface EmployeeSalaryPayment {
+  id: number;
+  user_id: number;
+  user_name_snapshot: string;
+  username?: string;
+  user_role?: UserRole;
+  period_month: string;
+  payment_date: string;
+  amount_cents: number;
+  payment_kind: PayrollPaymentKind;
+  payment_source: PayrollPaymentSource;
+  cash_box_id: number | null;
+  cash_box_name_snapshot: string | null;
+  cash_session_id: number | null;
+  expense_id: number | null;
+  notes: string | null;
+  paid_by_user_id: number | null;
+  paid_by_name_snapshot: string;
+  created_at: string;
+}
+
+export interface EmployeePayrollSummaryRow {
+  user_id: number;
+  username: string;
+  full_name: string;
+  role: UserRole;
+  user_is_active: number;
+  pay_mode: PayrollPayMode;
+  monthly_salary_cents: number;
+  minute_rate_cents: number | null;
+  effective_minute_rate_cents: number;
+  job_title: string | null;
+  profile_is_active: number;
+  notes: string | null;
+  period_month: string;
+  shifts_count: number;
+  open_shift: EmployeeAttendanceRecord | null;
+  worked_minutes: number;
+  base_earned_cents: number;
+  absence_days: number;
+  absence_deductions_cents: number;
+  advances_cents: number;
+  deductions_cents: number;
+  net_salary_cents: number;
+  net_payable_cents: number;
+  paid_cents: number;
+  remaining_due_cents: number;
+  overpaid_cents: number;
+}
+
+export interface PayrollOverviewResponse {
+  period_month: string;
+  settings: PayrollSettingsPayload;
+  totals: {
+    employees_count: number;
+    total_worked_minutes: number;
+    total_base_earned_cents: number;
+    total_absence_days: number;
+    total_absence_deductions_cents: number;
+    total_advances_cents: number;
+    total_deductions_cents: number;
+    total_net_salary_cents: number;
+    total_paid_cents: number;
+    total_remaining_due_cents: number;
+  };
+  employees: EmployeePayrollSummaryRow[];
+}
+
+export interface EmployeeMonthlyReportResponse {
+  period_month: string;
+  settings: PayrollSettingsPayload;
+  summary: EmployeePayrollSummaryRow;
+  attendance: EmployeeAttendanceRecord[];
+  adjustments: EmployeePayrollAdjustment[];
+  payments: EmployeeSalaryPayment[];
 }
 
 export interface UpdateCheckResult {
@@ -803,6 +949,7 @@ export type RealtimeEventType =
   | 'expense:changed'
   | 'supplier:changed'
   | 'loyalty:changed'
+  | 'payroll:changed'
   | 'settings:changed'
   | 'product_request:changed'
   | 'database:reconfigured'
