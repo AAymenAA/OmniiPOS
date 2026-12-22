@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Barcode, Minus, Plus, Printer, RotateCcw, ShoppingBag, Trash2 } from 'lucide-react';
+import { Barcode, CreditCard, Minus, Plus, Printer, RotateCcw, Search, ShoppingBag, Trash2, X } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
 import { ThermalReceiptModal } from '../components/ThermalReceiptModal';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
-import type { Product, ReturnInvoice } from '../types/omnipos';
+import type { LoyaltyCustomer, Product, ReturnInvoice } from '../types/omnipos';
 import { formatDateTime, formatDZD, formatQty } from '../utils/format';
 import { groupNoBarcodeProductsByCategory } from '../utils/posCart';
 
@@ -62,6 +62,10 @@ export const ReturnsPage: React.FC = () => {
   const [notes, setNotes] = useState('');
   const [draftItems, setDraftItems] = useState<DraftReturnLine[]>([]);
   const [printedReturn, setPrintedReturn] = useState<ReturnInvoice | null>(null);
+  const [loyaltyQuery, setLoyaltyQuery] = useState('');
+  const [loyaltyCustomer, setLoyaltyCustomer] = useState<LoyaltyCustomer | null>(null);
+  const [loyaltySearching, setLoyaltySearching] = useState(false);
+  const [saleIdInput, setSaleIdInput] = useState('');
 
   const scanInputRef = useRef<HTMLInputElement>(null);
   const scanBufferRef = useRef<{ text: string; lastTs: number }>({ text: '', lastTs: 0 });
@@ -204,8 +208,33 @@ export const ReturnsPage: React.FC = () => {
     [lang, products, t.pos.uncategorized]
   );
 
+  const handleLoyaltyLookup = useCallback(async () => {
+    const q = loyaltyQuery.trim();
+    if (!q || loyaltySearching) return;
+    setLoyaltySearching(true);
+    try {
+      const found = await apiRequest<LoyaltyCustomer>(
+        `/loyalty/customers/lookup?q=${encodeURIComponent(q)}`
+      );
+      setLoyaltyCustomer(found);
+      setLoyaltyQuery('');
+      if (!found.is_active) {
+        notify('error', t.loyalty.posInactiveWarning);
+      }
+    } catch {
+      notify('error', t.loyalty.posNotFound);
+    } finally {
+      setLoyaltySearching(false);
+    }
+  }, [loyaltyQuery, loyaltySearching, notify, t.loyalty.posInactiveWarning, t.loyalty.posNotFound]);
+
   const submitReturn = () => {
     if (draftItems.length === 0) return;
+    const parsedSaleId = saleIdInput.trim() ? Number(saleIdInput.trim()) : null;
+    if (parsedSaleId !== null && (!Number.isInteger(parsedSaleId) || parsedSaleId <= 0)) {
+      notify('error', `${t.loyalty.returnSaleOptional}`);
+      return;
+    }
     confirmAction({
       message: `${t.ret.submitReturn} (${formatDZD(draftTotalCents, lang, currency)})?`,
       onConfirm: async () => {
@@ -218,11 +247,16 @@ export const ReturnsPage: React.FC = () => {
                 qty: d.qty,
                 condition: d.condition,
               })),
+              customer_id: loyaltyCustomer?.id ?? null,
+              sale_id: parsedSaleId,
               notes,
             }),
           });
           setDraftItems([]);
           setNotes('');
+          setLoyaltyCustomer(null);
+          setLoyaltyQuery('');
+          setSaleIdInput('');
           setPrintedReturn(created);
           notify('success', t.saveBtn);
           await Promise.all([loadData(), refreshActiveSession()]);
@@ -407,6 +441,72 @@ export const ReturnsPage: React.FC = () => {
           )}
         </div>
 
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1 flex items-center gap-1.5">
+              <CreditCard className="h-3.5 w-3.5 text-emerald-700" />
+              <span>{t.loyalty.returnCustomerOptional}</span>
+            </label>
+            {loyaltyCustomer ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs">
+                <div className="min-w-0">
+                  <div className="font-semibold text-emerald-900 truncate">
+                    {loyaltyCustomer.full_name}
+                  </div>
+                  <div className="font-mono text-[11px] text-emerald-700">
+                    {loyaltyCustomer.card_number} · {loyaltyCustomer.points_balance} {t.loyalty.points}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLoyaltyCustomer(null)}
+                  className="p-1 text-emerald-700 hover:text-red-600"
+                  title={t.loyalty.posClearCustomer}
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={loyaltyQuery}
+                  onChange={(e) => setLoyaltyQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleLoyaltyLookup();
+                    }
+                  }}
+                  placeholder={t.loyalty.returnLookupPlaceholder}
+                  className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs focus:border-emerald-600 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={loyaltySearching || !loyaltyQuery.trim()}
+                  onClick={handleLoyaltyLookup}
+                  className="rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-40 flex items-center gap-1"
+                >
+                  <Search className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              {t.loyalty.returnSaleOptional}
+            </label>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={saleIdInput}
+              onChange={(e) => setSaleIdInput(e.target.value.replace(/[^\d]/g, ''))}
+              placeholder="ID (ex: 42)"
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs focus:border-emerald-600 focus:outline-none"
+            />
+          </div>
+        </div>
+
         <div>
           <label className="block text-xs font-medium text-slate-700 mb-1">{t.notes}</label>
           <input
@@ -458,7 +558,14 @@ export const ReturnsPage: React.FC = () => {
                   <td className="px-4 py-3 text-xs text-slate-600 tabular-nums">
                     {formatDateTime(r.created_at, lang)}
                   </td>
-                  <td className="px-4 py-3 text-slate-700">{r.user_name_snapshot}</td>
+                  <td className="px-4 py-3 text-slate-700">
+                    <div>{r.user_name_snapshot}</div>
+                    {r.loyalty_points_reversed ? (
+                      <div className="mt-0.5 inline-flex items-center gap-1 rounded bg-amber-50 border border-amber-200 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-800">
+                        {t.loyalty.receiptPointsReversed}: -{r.loyalty_points_reversed} {t.loyalty.points}
+                      </div>
+                    ) : null}
+                  </td>
                   <td className="px-4 py-3 text-end font-mono font-semibold text-red-600 tabular-nums">
                     -{formatDZD(r.total_cents, lang, currency)}
                   </td>

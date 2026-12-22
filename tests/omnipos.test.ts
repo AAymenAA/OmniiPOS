@@ -6202,3 +6202,427 @@ test('OmniPOS Cash Boxes Management: Admin RBAC, immutable ledger, transfers, se
   assert.equal(statsRes.status, 200);
 });
 
+test('OmniPOS Loyalty Card & Points System: CRUD, barcode/phone lookup, rounding, product exclusion, redemption/rewards, returns, void sale, RBAC, and PG schema parity', async (t) => {
+  const expressMod = await import('express');
+  const express = expressMod.default;
+  const http = await import('node:http');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createAuthToken } = await import('../server/security.ts');
+  const { getPostgresSchemaSql, OMNIPOS_TABLES_IN_ORDER, SERIAL_TABLES } = await import('../server/dbPostgres.ts');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-loyalty-'));
+  const dbPath = path.join(tmpDir, 'test.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const db = createDatabase(dbPath);
+  let server: import('node:http').Server | null = null;
+
+  t.after(async () => {
+    if (server) {
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    try {
+      await db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1) PG schema & FK ordering parity
+  const pgSql = getPostgresSchemaSql();
+  assert.match(pgSql, /CREATE TABLE IF NOT EXISTS loyalty_customers/);
+  assert.match(pgSql, /CREATE TABLE IF NOT EXISTS loyalty_rewards/);
+  assert.match(pgSql, /CREATE TABLE IF NOT EXISTS loyalty_transactions/);
+  assert.match(pgSql, /idx_loyalty_tx_sale_earn_unique/);
+  assert.match(pgSql, /idx_loyalty_tx_sale_redeem_unique/);
+  assert.match(pgSql, /idx_loyalty_tx_sale_void_unique/);
+  assert.match(pgSql, /idx_loyalty_tx_sale_void_restore_unique/);
+  assert.match(pgSql, /idx_loyalty_tx_return_unique/);
+  const custIdx = OMNIPOS_TABLES_IN_ORDER.indexOf('loyalty_customers');
+  const salesIdx = OMNIPOS_TABLES_IN_ORDER.indexOf('sales');
+  const ltxIdx = OMNIPOS_TABLES_IN_ORDER.indexOf('loyalty_transactions');
+  assert.ok(custIdx >= 0 && custIdx < salesIdx, 'loyalty_customers must precede sales');
+  assert.ok(ltxIdx > salesIdx, 'loyalty_transactions must follow sales');
+  assert.ok(SERIAL_TABLES.includes('loyalty_customers'));
+  assert.ok(SERIAL_TABLES.includes('loyalty_rewards'));
+  assert.ok(SERIAL_TABLES.includes('loyalty_transactions'));
+
+  // 2) Users & default settings (point value MUST default to 0 — no hardcoded value)
+  const admin = await svc.bootstrapAdmin(db, {
+    username: 'admin',
+    full_name: 'Admin Loyalty',
+    password: 'StrongPassword123',
+    seed_catalog: false,
+  });
+  const cashier = await svc.createUser(db, admin, {
+    username: 'cashier1',
+    full_name: 'Cashier Loyalty',
+    password: 'CashierPassword123',
+    role: 'cashier',
+  });
+  const defaultLs = await svc.getLoyaltySettings(db);
+  assert.equal(defaultLs.loyalty_enabled, true);
+  assert.equal(defaultLs.loyalty_earn_amount_dzd, 100);
+  assert.equal(defaultLs.loyalty_point_value_cents, 0);
+  assert.equal(defaultLs.loyalty_allow_earn, true);
+  assert.equal(defaultLs.loyalty_allow_redeem, true);
+
+  // 3) Customer CRUD, normalized duplicate phone / card / barcode rejection
+  const cust1 = await svc.createLoyaltyCustomer(db, cashier, {
+    full_name: 'Karim Benali',
+    phone: '0550 12-34-56',
+    address: 'Alger Centre',
+  });
+  assert.ok(cust1.card_number.startsWith('FID-'));
+  assert.ok(cust1.card_barcode.length >= 8);
+  assert.equal(cust1.points_balance, 0);
+
+  await assert.rejects(
+    () =>
+      svc.createLoyaltyCustomer(db, admin, {
+        full_name: 'Duplicate Phone',
+        phone: '0550123456',
+      }),
+    (err: { status?: number }) => err.status === 409
+  );
+  await assert.rejects(
+    () =>
+      svc.createLoyaltyCustomer(db, admin, {
+        full_name: 'Duplicate Card',
+        phone: '0550999888',
+        card_number: cust1.card_number,
+      }),
+    (err: { status?: number }) => err.status === 409
+  );
+  await assert.rejects(
+    () =>
+      svc.createLoyaltyCustomer(db, admin, {
+        full_name: 'Duplicate Barcode',
+        phone: '0550999777',
+        card_barcode: cust1.card_barcode,
+      }),
+    (err: { status?: number }) => err.status === 409
+  );
+
+  // Lookup by phone and by barcode
+  const byPhone = await svc.lookupLoyaltyCustomer(db, '0550-12 34 56');
+  assert.equal(byPhone?.id, cust1.id);
+  const byBarcode = await svc.lookupLoyaltyCustomer(db, cust1.card_barcode);
+  assert.equal(byBarcode?.id, cust1.id);
+
+  // 4) Products (eligible & excluded) & Cash session
+  const prodEligible = await svc.createProduct(db, admin, {
+    name_fr: 'Café Moulu',
+    name_ar: 'قهوة مطحونة',
+    unit_barcode: '6130000000011',
+    purchase_price_cents: 5000,
+    unit_selling_price_cents: 10000, // 100 DZD
+    initial_stock_qty: 200,
+    loyalty_enabled: 1,
+  });
+  const prodOdd = await svc.createProduct(db, admin, {
+    name_fr: 'Eau Minérale',
+    name_ar: 'ماء معدني',
+    unit_barcode: '6130000000028',
+    purchase_price_cents: 10000,
+    unit_selling_price_cents: 29900, // 299 DZD -> 2 pts (floor!)
+    initial_stock_qty: 50,
+    loyalty_enabled: 1,
+  });
+  const prodExcluded = await svc.createProduct(db, admin, {
+    name_fr: 'Carte Recharge',
+    name_ar: 'بطاقة تعبئة',
+    unit_barcode: '6130000000035',
+    purchase_price_cents: 90000,
+    unit_selling_price_cents: 100000, // 1000 DZD -> 0 pts
+    initial_stock_qty: 50,
+    loyalty_enabled: 0,
+  });
+
+  const session = await svc.openCashSession(db, cashier, {
+    opening_cash_cents: 0,
+    opening_float_cents: 0,
+    notes: 'Loyalty shift',
+  });
+
+  // 5) Exact earning rounding formula: 100->1, 500->5, 299->2, 2500->25, 5000->50
+  const expectedEarn = [
+    { prod: prodEligible, qty: 1, pts: 1 },   // 100 DZD -> 1
+    { prod: prodEligible, qty: 5, pts: 5 },   // 500 DZD -> 5
+    { prod: prodOdd, qty: 1, pts: 2 },        // 299 DZD -> 2 (floor)
+    { prod: prodEligible, qty: 25, pts: 25 }, // 2500 DZD -> 25
+    { prod: prodEligible, qty: 50, pts: 50 }, // 5000 DZD -> 50
+  ];
+  type SaleTestRow = {
+    id: number;
+    subtotal_cents?: number;
+    loyalty_discount_cents?: number;
+    total_cents: number;
+    loyalty_points_earned?: number;
+    loyalty_points_redeemed?: number;
+    loyalty_points_balance_after?: number | null;
+    status?: string;
+  };
+  let runningPoints = 0;
+  for (const c of expectedEarn) {
+    const s = (await svc.createSale(db, cashier, {
+      items: [{ product_id: c.prod.id, qty: c.qty, is_pack: false }],
+      amount_received_cents: c.prod.unit_selling_price_cents * c.qty,
+      customer_id: cust1.id,
+    })) as unknown as SaleTestRow;
+    runningPoints += c.pts;
+    assert.equal(s.loyalty_points_earned, c.pts);
+    assert.equal(s.loyalty_points_balance_after, runningPoints);
+  }
+  assert.equal(runningPoints, 83); // 1+5+2+25+50
+
+  // 6) Excluded product gives 0 points; mixed cart earns only on eligible portion
+  const mixedSale = (await svc.createSale(db, cashier, {
+    items: [
+      { product_id: prodEligible.id, qty: 4, is_pack: false }, // 400 DZD -> 4 pts
+      { product_id: prodExcluded.id, qty: 2, is_pack: false }, // 2000 DZD -> 0 pts
+    ],
+    amount_received_cents: 240000,
+    customer_id: cust1.id,
+  })) as unknown as SaleTestRow;
+  assert.equal(mixedSale.loyalty_points_earned, 4);
+  runningPoints += 4; // 87
+
+  // Toggling prodEligible -> excluded applies ONLY to future sales (past snapshot stays intact)
+  await svc.updateProduct(db, admin, prodEligible.id, { loyalty_enabled: 0 }, true);
+  const futureExcludedSale = (await svc.createSale(db, cashier, {
+    items: [{ product_id: prodEligible.id, qty: 5, is_pack: false }],
+    amount_received_cents: 50000,
+    customer_id: cust1.id,
+  })) as unknown as SaleTestRow;
+  assert.equal(futureExcludedSale.loyalty_points_earned, 0);
+  // Restore eligible for remaining checks
+  await svc.updateProduct(db, admin, prodEligible.id, { loyalty_enabled: 1 }, true);
+
+  // 7) Idempotency: duplicate idempotency_key does NOT double-earn
+  const idemSale1 = (await svc.createSale(db, cashier, {
+    idempotency_key: 'loyalty-idem-001',
+    items: [{ product_id: prodEligible.id, qty: 3, is_pack: false }], // 300 DZD -> 3 pts
+    amount_received_cents: 30000,
+    customer_id: cust1.id,
+  })) as unknown as SaleTestRow;
+  const idemSale2 = (await svc.createSale(db, cashier, {
+    idempotency_key: 'loyalty-idem-001',
+    items: [{ product_id: prodEligible.id, qty: 3, is_pack: false }],
+    amount_received_cents: 30000,
+    customer_id: cust1.id,
+  })) as unknown as SaleTestRow;
+  assert.equal(idemSale1.id, idemSale2.id);
+  runningPoints += 3; // 90
+  assert.equal((await svc.getLoyaltyCustomerDetail(db, cust1.id)).customer.points_balance, runningPoints);
+
+  // Unique partial index blocks duplicate earn at DB level too
+  await assert.rejects(() =>
+    db.run(
+      `INSERT INTO loyalty_transactions (
+        customer_id, tx_type, points_delta, balance_before, balance_after,
+        sale_id, user_id, user_name_snapshot
+      ) VALUES (?, 'earn', 5, 90, 95, ?, ?, 'Test')`,
+      cust1.id,
+      idemSale1.id,
+      admin.id
+    )
+  );
+
+  // 8) Reissue lost card preserves balance & history
+  const oldBarcode = cust1.card_barcode;
+  const reissued = await svc.reissueLoyaltyCard(db, admin, cust1.id, 'Carte perdue');
+  assert.notEqual(reissued.card_barcode, oldBarcode);
+  assert.equal(reissued.points_balance, runningPoints);
+  assert.equal(await svc.lookupLoyaltyCustomer(db, oldBarcode), null);
+  assert.equal((await svc.lookupLoyaltyCustomer(db, reissued.card_barcode))?.id, cust1.id);
+  const detailAfterReissue = await svc.getLoyaltyCustomerDetail(db, cust1.id);
+  assert.ok(detailAfterReissue.transactions.some((tx) => tx.tx_type === 'card_reissue'));
+
+  // 9) Redemption guards when point value is 0 (default)
+  await assert.rejects(
+    () =>
+      svc.createSale(db, cashier, {
+        items: [{ product_id: prodEligible.id, qty: 5, is_pack: false }],
+        amount_received_cents: 50000,
+        customer_id: cust1.id,
+        loyalty_points_to_redeem: 10,
+      }),
+    (err: { code?: string }) => err.code === 'LOYALTY_POINT_VALUE_NOT_SET'
+  );
+
+  // Configure point value = 10 DZD (1000 cents) and min redeem = 20 pts
+  await svc.updateLoyaltySettings(db, admin, {
+    loyalty_point_value_cents: 1000,
+    loyalty_min_redeem_points: 20,
+  });
+
+  await assert.rejects(
+    () =>
+      svc.createSale(db, cashier, {
+        items: [{ product_id: prodEligible.id, qty: 5, is_pack: false }],
+        amount_received_cents: 50000,
+        customer_id: cust1.id,
+        loyalty_points_to_redeem: 10,
+      }),
+    (err: { code?: string }) => err.code === 'LOYALTY_MIN_REDEEM'
+  );
+
+  await assert.rejects(
+    () =>
+      svc.createSale(db, cashier, {
+        items: [{ product_id: prodEligible.id, qty: 10, is_pack: false }],
+        amount_received_cents: 100000,
+        customer_id: cust1.id,
+        loyalty_points_to_redeem: 999,
+      }),
+    (err: { code?: string }) => err.code === 'LOYALTY_INSUFFICIENT_POINTS'
+  );
+
+  // Valid direct redemption: 1000 DZD cart, redeem 20 pts (-200 DZD) -> payable 800 DZD -> earn 8 pts
+  const redeemSale = (await svc.createSale(db, cashier, {
+    items: [{ product_id: prodEligible.id, qty: 10, is_pack: false }], // 1000 DZD
+    amount_received_cents: 80000,
+    customer_id: cust1.id,
+    loyalty_points_to_redeem: 20,
+  })) as unknown as SaleTestRow;
+  assert.equal(redeemSale.subtotal_cents, 100000);
+  assert.equal(redeemSale.loyalty_discount_cents, 20000);
+  assert.equal(redeemSale.total_cents, 80000);
+  assert.equal(redeemSale.loyalty_points_redeemed, 20);
+  assert.equal(redeemSale.loyalty_points_earned, 8);
+  runningPoints = runningPoints - 20 + 8; // 78
+  assert.equal(redeemSale.loyalty_points_balance_after, runningPoints);
+
+  // Reward CRUD & redemption: 30 pts -> 500 DZD discount
+  const reward = await svc.createLoyaltyReward(db, admin, {
+    name_fr: 'Bon 500 DA',
+    name_ar: 'قسيمة 500 دج',
+    points_cost: 30,
+    discount_cents: 50000,
+  });
+  const rewardSale = (await svc.createSale(db, cashier, {
+    items: [{ product_id: prodEligible.id, qty: 12, is_pack: false }], // 1200 DZD
+    amount_received_cents: 70000, // 1200 - 500 = 700 DZD
+    customer_id: cust1.id,
+    loyalty_reward_id: reward.id,
+  })) as unknown as SaleTestRow;
+  assert.equal(rewardSale.loyalty_discount_cents, 50000);
+  assert.equal(rewardSale.total_cents, 70000);
+  assert.equal(rewardSale.loyalty_points_redeemed, 30);
+  assert.equal(rewardSale.loyalty_points_earned, 7);
+  runningPoints = runningPoints - 30 + 7; // 55
+  assert.equal(rewardSale.loyalty_points_balance_after, runningPoints);
+
+  // 10) Return reversal: linked to mixedSale (where prodExcluded had snapshot 0!) -> only eligible item reverses
+  const ret = (await svc.createReturn(db, cashier, {
+    sale_id: mixedSale.id,
+    items: [
+      { product_id: prodEligible.id, qty: 2, condition: 'sellable' }, // 200 DZD -> -2 pts
+      { product_id: prodExcluded.id, qty: 1, condition: 'sellable' }, // 1000 DZD -> 0 pts (excluded)
+    ],
+    notes: 'Partial return',
+  })) as unknown as { loyalty_points_reversed?: number };
+  assert.equal(ret.loyalty_points_reversed, 2);
+  runningPoints -= 2; // 53
+  assert.equal((await svc.getLoyaltyCustomerDetail(db, cust1.id)).customer.points_balance, runningPoints);
+
+  // 11) Void sale (Admin/Manager): restores stock, reverses cash, reverses earned & restores redeemed points
+  const stockBeforeVoid = (await svc.getProductById(db, prodEligible.id))!.stock_qty;
+  const activeBeforeVoid = await svc.getActiveCashSession(db, session.terminal_id);
+  const voided = (await svc.voidSale(db, admin, redeemSale.id, 'Erreur caisse')) as unknown as SaleTestRow;
+  assert.equal(voided.status, 'voided');
+  assert.equal((await svc.getProductById(db, prodEligible.id))!.stock_qty, stockBeforeVoid + 10);
+  const activeAfterVoid = await svc.getActiveCashSession(db, session.terminal_id);
+  assert.equal(
+    activeAfterVoid!.expected_cash_cents,
+    activeBeforeVoid!.expected_cash_cents - redeemSale.total_cents
+  );
+  // Voiding redeemSale reversed +8 earned and restored 20 redeemed => +12 net
+  runningPoints = runningPoints - 8 + 20; // 65
+  assert.equal((await svc.getLoyaltyCustomerDetail(db, cust1.id)).customer.points_balance, runningPoints);
+
+  // Double void is rejected
+  await assert.rejects(() => svc.voidSale(db, admin, redeemSale.id, 'Again'));
+
+  // Voided sale must be excluded from dashboard stats revenue
+  const dash = await svc.getDashboardMetrics(db);
+  const rawActiveSum = await db.get<{ total: number }>(
+    `SELECT COALESCE(SUM(total_cents), 0) as total FROM sales WHERE status != 'voided'`
+  );
+  assert.equal(dash.kpis.total_sales_cents, rawActiveSum!.total);
+
+  // 12) Manual adjustment requires notes, records actor, blocks negative balance
+  await assert.rejects(() => svc.adjustLoyaltyPoints(db, admin, cust1.id, 10, '   '));
+  await assert.rejects(
+    () => svc.adjustLoyaltyPoints(db, admin, cust1.id, -9999, 'Too big'),
+    (err: { code?: string }) => err.code === 'LOYALTY_NEGATIVE_BALANCE'
+  );
+  const adjusted = await svc.adjustLoyaltyPoints(db, admin, cust1.id, 5, 'Geste commercial');
+  assert.equal(adjusted.customer.points_balance, runningPoints + 5);
+  assert.equal(adjusted.transactions[0].user_id, admin.id);
+  assert.equal(adjusted.transactions[0].user_name_snapshot, admin.full_name);
+
+  // 13) HTTP API RBAC verification
+  const app = express();
+  app.use(express.json());
+  app.use('/api', createApiRouter({ db, dbPath, backupDir }));
+  server = http.createServer(app);
+  await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as import('node:net').AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}/api`;
+  const cashierToken = createAuthToken(cashier);
+  const adminToken = createAuthToken(admin);
+
+  // Cashier CAN lookup & read loyalty settings
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/loyalty/customers/lookup?q=${encodeURIComponent(reissued.card_barcode)}`, {
+        headers: { Authorization: `Bearer ${cashierToken}` },
+      })
+    ).status,
+    200
+  );
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/loyalty/settings`, {
+        headers: { Authorization: `Bearer ${cashierToken}` },
+      })
+    ).status,
+    200
+  );
+
+  // Cashier CANNOT update settings, create rewards, adjust points, or void sales
+  for (const [method, url, body] of [
+    ['PUT', '/loyalty/settings', { loyalty_point_value_cents: 500 }],
+    ['POST', '/loyalty/rewards', { name_fr: 'Hack', name_ar: 'هاك', points_cost: 1, discount_cents: 99999 }],
+    ['POST', `/loyalty/customers/${cust1.id}/adjust`, { points_delta: 500, notes: 'Free pts' }],
+    ['POST', `/sales/${rewardSale.id}/void`, { reason: 'Hack void' }],
+  ] as const) {
+    const res = await fetch(`${baseUrl}${url}`, {
+      method,
+      headers: {
+        Authorization: `Bearer ${cashierToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 403, `Expected 403 for cashier on ${method} ${url}`);
+  }
+
+  // Admin CAN update settings
+  assert.equal(
+    (
+      await fetch(`${baseUrl}/loyalty/settings`, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ loyalty_earn_amount_dzd: 100 }),
+      })
+    ).status,
+    200
+  );
+});
+

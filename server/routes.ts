@@ -1547,6 +1547,18 @@ export function createApiRouter(ctx: DbContext) {
           items: bodyObj.items as svc.SaleLineInput[],
           amount_received_cents: bodyObj.amount_received_cents as number,
           idempotency_key: idempotencyKey || undefined,
+          customer_id:
+            bodyObj.customer_id !== undefined && bodyObj.customer_id !== null
+              ? Number(bodyObj.customer_id)
+              : null,
+          loyalty_points_to_redeem:
+            bodyObj.loyalty_points_to_redeem !== undefined
+              ? Number(bodyObj.loyalty_points_to_redeem)
+              : undefined,
+          loyalty_reward_id:
+            bodyObj.loyalty_reward_id !== undefined && bodyObj.loyalty_reward_id !== null
+              ? Number(bodyObj.loyalty_reward_id)
+              : null,
         },
         lang,
         req.terminalContext
@@ -1559,8 +1571,43 @@ export function createApiRouter(ctx: DbContext) {
           actorName: req.currentUser!.full_name,
           entityId: (sale as { id?: number }).id,
         });
+        if ((sale as { customer_id?: number | null }).customer_id) {
+          ctx.realtime?.broadcast('loyalty:changed', {
+            terminalId: req.terminalContext?.terminalId,
+            actorName: req.currentUser!.full_name,
+            entityId: (sale as { customer_id?: number }).customer_id,
+          });
+        }
       }
       res.status(isDeduplicated ? 200 : 201).json(sale);
+    })
+  );
+
+  router.post(
+    '/sales/:id/void',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      if (req.currentUser!.role !== 'admin' && req.currentUser!.role !== 'manager') {
+        throw new AppError(403, 'Only admin or manager can void sales', 'FORBIDDEN');
+      }
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid sale ID');
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      const voided = await svc.voidSale(ctx.db, req.currentUser!, id, reason);
+      await cache.onSaleCreated();
+      ctx.realtime?.broadcast('sale:voided', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      if ((voided as { customer_id?: number | null }).customer_id) {
+        ctx.realtime?.broadcast('loyalty:changed', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+          entityId: (voided as { customer_id?: number }).customer_id,
+        });
+      }
+      res.json(voided);
     })
   );
 
@@ -1598,6 +1645,13 @@ export function createApiRouter(ctx: DbContext) {
         actorName: req.currentUser!.full_name,
         entityId: (ret as { id?: number }).id,
       });
+      if ((ret as { customer_id?: number | null }).customer_id) {
+        ctx.realtime?.broadcast('loyalty:changed', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+          entityId: (ret as { customer_id?: number }).customer_id,
+        });
+      }
       res.status(201).json(ret);
     })
   );
@@ -1981,6 +2035,200 @@ export function createApiRouter(ctx: DbContext) {
         entityId: id,
       });
       res.json(result);
+    })
+  );
+
+  // Loyalty Card & Points System (Carte de fidélité)
+  router.get(
+    '/loyalty/settings',
+    requireAuth,
+    asyncHandler(async (_req, res) => {
+      res.json(await svc.getLoyaltySettings(ctx.db));
+    })
+  );
+
+  router.put(
+    '/loyalty/settings',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const updated = await svc.updateLoyaltySettings(ctx.db, req.currentUser!, req.body || {});
+      await cache.onSettingsUpdated(await svc.getSettings(ctx.db));
+      ctx.realtime?.broadcast('loyalty:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+      });
+      res.json(updated);
+    })
+  );
+
+  router.get(
+    '/loyalty/customers',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const search = typeof req.query.q === 'string' ? req.query.q : undefined;
+      const includeInactive = req.query.activeOnly !== 'true';
+      res.json(await svc.listLoyaltyCustomers(ctx.db, search, includeInactive));
+    })
+  );
+
+  router.get(
+    '/loyalty/customers/lookup',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const q = typeof req.query.q === 'string' ? req.query.q : '';
+      const customer = await svc.lookupLoyaltyCustomer(ctx.db, q);
+      if (!customer) {
+        throw new AppError(404, 'Loyalty customer not found', 'LOYALTY_CUSTOMER_NOT_FOUND');
+      }
+      res.json(customer);
+    })
+  );
+
+  router.post(
+    '/loyalty/customers',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      if (
+        !hasPermission(req.currentUser!.role, 'pos.sell') &&
+        req.currentUser!.role !== 'admin' &&
+        req.currentUser!.role !== 'manager'
+      ) {
+        throw new AppError(403, 'Insufficient permissions to create loyalty customer', 'FORBIDDEN');
+      }
+      const created = await svc.createLoyaltyCustomer(ctx.db, req.currentUser!, req.body || {});
+      ctx.realtime?.broadcast('loyalty:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: created.id,
+      });
+      res.status(201).json(created);
+    })
+  );
+
+  router.get(
+    '/loyalty/customers/:id',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid loyalty customer ID');
+      res.json(await svc.getLoyaltyCustomerDetail(ctx.db, id));
+    })
+  );
+
+  router.put(
+    '/loyalty/customers/:id',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      if (req.currentUser!.role !== 'admin' && req.currentUser!.role !== 'manager') {
+        throw new AppError(403, 'Only admin or manager can update loyalty customers', 'FORBIDDEN');
+      }
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid loyalty customer ID');
+      const updated = await svc.updateLoyaltyCustomer(ctx.db, req.currentUser!, id, req.body || {});
+      ctx.realtime?.broadcast('loyalty:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.json(updated);
+    })
+  );
+
+  router.post(
+    '/loyalty/customers/:id/reissue',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      if (req.currentUser!.role !== 'admin' && req.currentUser!.role !== 'manager') {
+        throw new AppError(403, 'Only admin or manager can reissue loyalty cards', 'FORBIDDEN');
+      }
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid loyalty customer ID');
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      const updated = await svc.reissueLoyaltyCard(ctx.db, req.currentUser!, id, reason);
+      ctx.realtime?.broadcast('loyalty:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.json(updated);
+    })
+  );
+
+  router.post(
+    '/loyalty/customers/:id/adjust',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid loyalty customer ID');
+      const delta = Number(req.body?.points_delta);
+      const notes = String(req.body?.notes || '');
+      const detail = await svc.adjustLoyaltyPoints(ctx.db, req.currentUser!, id, delta, notes);
+      ctx.realtime?.broadcast('loyalty:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.json(detail);
+    })
+  );
+
+  router.get(
+    '/loyalty/rewards',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const includeInactive = req.query.activeOnly !== 'true';
+      res.json(await svc.listLoyaltyRewards(ctx.db, includeInactive));
+    })
+  );
+
+  router.post(
+    '/loyalty/rewards',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const created = await svc.createLoyaltyReward(ctx.db, req.currentUser!, req.body || {});
+      ctx.realtime?.broadcast('loyalty:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: created.id,
+      });
+      res.status(201).json(created);
+    })
+  );
+
+  router.put(
+    '/loyalty/rewards/:id',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid reward ID');
+      const updated = await svc.updateLoyaltyReward(ctx.db, req.currentUser!, id, req.body || {});
+      ctx.realtime?.broadcast('loyalty:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.json(updated);
+    })
+  );
+
+  router.delete(
+    '/loyalty/rewards/:id',
+    requireAuth,
+    requireAdmin,
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid reward ID');
+      const deleted = await svc.deleteLoyaltyReward(ctx.db, req.currentUser!, id);
+      ctx.realtime?.broadcast('loyalty:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.json(deleted);
     })
   );
 

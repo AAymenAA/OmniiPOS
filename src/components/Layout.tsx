@@ -5,6 +5,7 @@ import {
   Calculator,
   ChevronDown,
   ClipboardList,
+  CreditCard,
   Database,
   Download,
   Eye,
@@ -51,6 +52,7 @@ export type NavPage =
   | 'expenses'
   | 'cashRegister'
   | 'cashBoxes'
+  | 'loyalty'
   | 'reports'
   | 'users'
   | 'settings'
@@ -131,6 +133,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
     { key: 'expenses', label: t.nav.expenses, icon: Wallet, perm: 'expenses.view' },
     { key: 'cashRegister', label: t.nav.cashRegister, icon: Calculator, perm: 'cash.manage' },
     { key: 'cashBoxes', label: t.nav.cashBoxes, icon: Landmark, adminOnly: true },
+    { key: 'loyalty', label: t.nav.loyalty, icon: CreditCard, perm: 'pos.sell' },
     { key: 'reports', label: t.nav.reports, icon: BarChart3, perm: 'reports.view' },
     { key: 'users', label: t.nav.users, icon: Users, perm: 'users.manage' },
     { key: 'settings', label: t.nav.settings, icon: Settings, perm: 'settings.manage' },

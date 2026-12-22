@@ -70,6 +70,7 @@ export interface Product {
   expiration_date: string | null;
   is_active: number;
   is_favorite?: number;
+  loyalty_enabled?: number;
   created_at: string;
   updated_at: string;
 }
@@ -216,6 +217,7 @@ export interface SaleItem {
   unit_price_cents: number;
   unit_cost_cents_snapshot: number;
   line_total_cents: number;
+  loyalty_enabled_snapshot?: number;
 }
 
 export interface SaleInvoice {
@@ -226,6 +228,20 @@ export interface SaleInvoice {
   cash_session_id: number | null;
   terminal_id?: string;
   terminal_name_snapshot?: string;
+  customer_id?: number | null;
+  customer_name_snapshot?: string | null;
+  customer_card_number_snapshot?: string | null;
+  subtotal_cents?: number;
+  loyalty_eligible_cents?: number;
+  loyalty_points_earned?: number;
+  loyalty_points_redeemed?: number;
+  loyalty_discount_cents?: number;
+  loyalty_points_balance_after?: number | null;
+  status?: 'completed' | 'voided';
+  voided_at?: string | null;
+  voided_by_user_id?: number | null;
+  voided_by_name_snapshot?: string | null;
+  void_reason?: string | null;
   total_cents: number;
   amount_received_cents: number;
   change_cents: number;
@@ -243,6 +259,7 @@ export interface ReturnItem {
   unit_price_cents: number;
   line_total_cents: number;
   condition: 'sellable' | 'damaged';
+  loyalty_enabled_snapshot?: number;
 }
 
 export interface ReturnInvoice {
@@ -253,6 +270,10 @@ export interface ReturnInvoice {
   cash_session_id: number | null;
   terminal_id?: string;
   terminal_name_snapshot?: string;
+  customer_id?: number | null;
+  customer_name_snapshot?: string | null;
+  sale_id?: number | null;
+  loyalty_points_reversed?: number;
   total_cents: number;
   notes: string | null;
   created_at: string;
@@ -443,10 +464,87 @@ export interface ApplicationSettings {
   purchase_prefix: string;
   auto_backup_enabled: string; // 'true' | 'false'
   auto_backup_interval_hours: string;
+  loyalty_enabled: string; // 'true' | 'false'
+  loyalty_earn_amount_dzd: string;
+  loyalty_min_redeem_points: string;
+  loyalty_point_value_cents: string;
+  loyalty_allow_earn: string; // 'true' | 'false'
+  loyalty_allow_redeem: string; // 'true' | 'false'
   github_repo?: string;
   github_branch?: string;
   github_installed_sha?: string;
   github_last_checked_at?: string;
+}
+
+export interface LoyaltySettingsPayload {
+  loyalty_enabled: boolean;
+  loyalty_earn_amount_dzd: number;
+  loyalty_min_redeem_points: number;
+  loyalty_point_value_cents: number;
+  loyalty_allow_earn: boolean;
+  loyalty_allow_redeem: boolean;
+}
+
+export interface LoyaltyCustomer {
+  id: number;
+  full_name: string;
+  phone: string;
+  address: string | null;
+  card_number: string;
+  card_barcode: string;
+  points_balance: number;
+  total_points_earned: number;
+  total_points_redeemed: number;
+  is_active: number;
+  notes: string | null;
+  registered_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type LoyaltyTxType =
+  | 'earn'
+  | 'redeem'
+  | 'return_reversal'
+  | 'sale_void_reversal'
+  | 'sale_void_redeem_restore'
+  | 'manual_adjust'
+  | 'card_reissue';
+
+export interface LoyaltyTransaction {
+  id: number;
+  customer_id: number;
+  tx_type: LoyaltyTxType;
+  points_delta: number;
+  balance_before: number;
+  balance_after: number;
+  eligible_amount_cents: number;
+  discount_cents: number;
+  sale_id: number | null;
+  return_invoice_id: number | null;
+  reward_id: number | null;
+  reference_label: string | null;
+  user_id: number | null;
+  user_name_snapshot: string;
+  notes: string | null;
+  created_at: string;
+}
+
+export interface LoyaltyReward {
+  id: number;
+  name_fr: string;
+  name_ar: string;
+  description: string | null;
+  points_cost: number;
+  discount_cents: number;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LoyaltyCustomerDetail {
+  customer: LoyaltyCustomer;
+  transactions: LoyaltyTransaction[];
 }
 
 export interface UpdateCheckResult {
@@ -698,11 +796,13 @@ export type RealtimeEventType =
   | 'cash:changed'
   | 'cash_box:changed'
   | 'sale:created'
+  | 'sale:voided'
   | 'return:created'
   | 'product:changed'
   | 'purchase:changed'
   | 'expense:changed'
   | 'supplier:changed'
+  | 'loyalty:changed'
   | 'settings:changed'
   | 'product_request:changed'
   | 'database:reconfigured'

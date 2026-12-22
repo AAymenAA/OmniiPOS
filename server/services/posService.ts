@@ -18,6 +18,11 @@ import type {
   ExpenseCategory,
   InventoryStockItem,
   InventoryStockSummary,
+  LoyaltyCustomer,
+  LoyaltyCustomerDetail,
+  LoyaltyReward,
+  LoyaltySettingsPayload,
+  LoyaltyTransaction,
   NetworkAddressEntry,
   PaginatedInventoryStock,
   PaginatedStockMovements,
@@ -170,6 +175,12 @@ export async function updateSettings(
     'purchase_prefix',
     'auto_backup_enabled',
     'auto_backup_interval_hours',
+    'loyalty_enabled',
+    'loyalty_earn_amount_dzd',
+    'loyalty_min_redeem_points',
+    'loyalty_point_value_cents',
+    'loyalty_allow_earn',
+    'loyalty_allow_redeem',
     'github_repo',
     'github_branch',
     'github_installed_sha',
@@ -1327,6 +1338,7 @@ export interface ProductInput {
   expiration_date?: string | null;
   is_active?: boolean | number;
   is_favorite?: boolean | number;
+  loyalty_enabled?: boolean | number;
 }
 
 export async function createProduct(db: DbClient, actor: User, input: ProductInput): Promise<Product> {
@@ -1362,8 +1374,8 @@ export async function createProduct(db: DbClient, actor: User, input: ProductInp
         name_fr, name_ar, category_id, description, unit_barcode,
         purchase_price_cents, unit_selling_price_cents, has_pack,
         pack_barcode, pack_selling_price_cents, units_per_pack,
-        min_stock_qty, stock_qty, allow_decimal, expiration_date, is_active, is_favorite
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        min_stock_qty, stock_qty, allow_decimal, expiration_date, is_active, is_favorite, loyalty_enabled
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       nameFr,
       nameAr,
       input.category_id ?? null,
@@ -1380,7 +1392,8 @@ export async function createProduct(db: DbClient, actor: User, input: ProductInp
       allowDecimal,
       input.expiration_date?.trim() || null,
       input.is_active === false || input.is_active === 0 ? 0 : 1,
-      input.is_favorite === true || input.is_favorite === 1 ? 1 : 0
+      input.is_favorite === true || input.is_favorite === 1 ? 1 : 0,
+      input.loyalty_enabled === false || input.loyalty_enabled === 0 ? 0 : 1
     );
 
     await replaceExtraBarcodes(tx, productId, extraBarcodes);
@@ -1476,7 +1489,7 @@ export async function updateProduct(
         purchase_price_cents = ?, unit_selling_price_cents = ?, has_pack = ?,
         pack_barcode = ?, pack_selling_price_cents = ?, units_per_pack = ?,
         min_stock_qty = ?, allow_decimal = ?, expiration_date = ?, is_active = ?,
-        is_favorite = ?, updated_at = ${tx.nowExpr()}
+        is_favorite = ?, loyalty_enabled = ?, updated_at = ${tx.nowExpr()}
        WHERE id = ?`,
       nameFr,
       nameAr || nameFr,
@@ -1494,6 +1507,9 @@ export async function updateProduct(
       input.expiration_date !== undefined ? input.expiration_date?.trim() || null : existing.expiration_date,
       input.is_active !== undefined ? (input.is_active ? 1 : 0) : existing.is_active,
       input.is_favorite !== undefined ? (input.is_favorite ? 1 : 0) : (existing.is_favorite ?? 0),
+      input.loyalty_enabled !== undefined
+        ? (input.loyalty_enabled ? 1 : 0)
+        : (existing.loyalty_enabled === 0 ? 0 : 1),
       productId
     );
 
@@ -2413,7 +2429,14 @@ export interface SaleLineInput {
 export async function createSale(
   db: DbClient,
   actor: User,
-  input: { items: SaleLineInput[]; amount_received_cents: number; idempotency_key?: string },
+  input: {
+    items: SaleLineInput[];
+    amount_received_cents: number;
+    idempotency_key?: string;
+    customer_id?: number | null;
+    loyalty_points_to_redeem?: number;
+    loyalty_reward_id?: number | null;
+  },
   lang: 'fr' | 'ar' = 'fr',
   terminalCtx?: Partial<TerminalContext>
 ) {
@@ -2450,6 +2473,7 @@ export async function createSale(
       const settings = await getSettings(tx);
       const allowNegative = settings.allow_negative_stock === 'true';
       const prefix = settings.invoice_prefix || 'FAC';
+      const loyaltySettings = parseLoyaltySettings(settings);
 
       const requiredByProduct = new Map<number, number>();
       const preparedLines: Array<{
@@ -2461,9 +2485,11 @@ export async function createSale(
         unitPriceCents: number;
         lineTotalCents: number;
         barcodeScanned: string | null;
+        loyaltyEnabled: number;
       }> = [];
 
-      let totalCents = 0;
+      let subtotalCents = 0;
+      let eligibleCents = 0;
 
       for (const item of input.items) {
         const qty = roundQty(Number(item.qty));
@@ -2506,8 +2532,12 @@ export async function createSale(
           lineTotal = pricing.lineTotalCents;
         }
 
+        const lineLoyaltyEnabled = product.loyalty_enabled === 0 ? 0 : 1;
         requiredByProduct.set(product.id, roundQty((requiredByProduct.get(product.id) || 0) + baseUnits));
-        totalCents += lineTotal;
+        subtotalCents += lineTotal;
+        if (lineLoyaltyEnabled === 1) {
+          eligibleCents += lineTotal;
+        }
 
         preparedLines.push({
           product,
@@ -2518,6 +2548,7 @@ export async function createSale(
           unitPriceCents: unitPrice,
           lineTotalCents: lineTotal,
           barcodeScanned: item.barcode_scanned ?? null,
+          loyaltyEnabled: lineLoyaltyEnabled,
         });
       }
 
@@ -2537,6 +2568,111 @@ export async function createSale(
         }
       }
 
+      // Loyalty customer & redemption / earning calculation
+      const requestedCustomerId =
+        input.customer_id !== undefined && input.customer_id !== null
+          ? Number(input.customer_id)
+          : null;
+      const requestedPointsToRedeem = Math.max(0, Math.floor(Number(input.loyalty_points_to_redeem || 0)));
+      const requestedRewardId =
+        input.loyalty_reward_id !== undefined && input.loyalty_reward_id !== null
+          ? Number(input.loyalty_reward_id)
+          : null;
+
+      if (!requestedCustomerId && (requestedPointsToRedeem > 0 || requestedRewardId)) {
+        throw new AppError(400, 'Select a loyalty customer before redeeming points', 'LOYALTY_CUSTOMER_REQUIRED');
+      }
+
+      let customer: LoyaltyCustomer | undefined;
+      let loyaltyReward: LoyaltyReward | undefined;
+      let loyaltyPointsRedeemed = 0;
+      let loyaltyDiscountCents = 0;
+      let finalEligibleCents = 0;
+      let loyaltyPointsEarned = 0;
+
+      if (requestedCustomerId) {
+        if (!Number.isInteger(requestedCustomerId) || requestedCustomerId <= 0) {
+          throw new AppError(400, 'Invalid loyalty customer ID');
+        }
+        customer = await tx.get<LoyaltyCustomer>(
+          'SELECT * FROM loyalty_customers WHERE id = ?',
+          requestedCustomerId
+        );
+        if (!customer) {
+          throw new AppError(404, 'Loyalty customer not found', 'LOYALTY_CUSTOMER_NOT_FOUND');
+        }
+        if (customer.is_active !== 1) {
+          throw new AppError(400, 'Loyalty customer account is inactive', 'LOYALTY_CUSTOMER_INACTIVE');
+        }
+
+        if (requestedRewardId && requestedPointsToRedeem > 0) {
+          throw new AppError(400, 'Cannot combine reward redemption and manual points redemption on the same invoice');
+        }
+
+        if (requestedRewardId) {
+          if (!loyaltySettings.loyalty_enabled || !loyaltySettings.loyalty_allow_redeem) {
+            throw new AppError(400, 'Points redemption is disabled in loyalty settings', 'LOYALTY_REDEEM_DISABLED');
+          }
+          loyaltyReward = await tx.get<LoyaltyReward>(
+            'SELECT * FROM loyalty_rewards WHERE id = ? AND is_active = 1',
+            requestedRewardId
+          );
+          if (!loyaltyReward) {
+            throw new AppError(404, 'Loyalty reward not found or inactive', 'LOYALTY_REWARD_NOT_FOUND');
+          }
+          if (loyaltyReward.points_cost < loyaltySettings.loyalty_min_redeem_points) {
+            throw new AppError(
+              400,
+              `Minimum points required for redemption is ${loyaltySettings.loyalty_min_redeem_points}`,
+              'LOYALTY_MIN_REDEEM'
+            );
+          }
+          if (Number(customer.points_balance) < Number(loyaltyReward.points_cost)) {
+            throw new AppError(400, 'Insufficient loyalty points balance', 'LOYALTY_INSUFFICIENT_POINTS');
+          }
+          loyaltyPointsRedeemed = Number(loyaltyReward.points_cost);
+          loyaltyDiscountCents = Math.min(subtotalCents, Number(loyaltyReward.discount_cents));
+        } else if (requestedPointsToRedeem > 0) {
+          if (!loyaltySettings.loyalty_enabled || !loyaltySettings.loyalty_allow_redeem) {
+            throw new AppError(400, 'Points redemption is disabled in loyalty settings', 'LOYALTY_REDEEM_DISABLED');
+          }
+          if (loyaltySettings.loyalty_point_value_cents <= 0) {
+            throw new AppError(
+              400,
+              'Point redemption value is not configured in loyalty settings',
+              'LOYALTY_POINT_VALUE_NOT_SET'
+            );
+          }
+          if (requestedPointsToRedeem < loyaltySettings.loyalty_min_redeem_points) {
+            throw new AppError(
+              400,
+              `Minimum points required for redemption is ${loyaltySettings.loyalty_min_redeem_points}`,
+              'LOYALTY_MIN_REDEEM'
+            );
+          }
+          if (requestedPointsToRedeem > Number(customer.points_balance)) {
+            throw new AppError(400, 'Insufficient loyalty points balance', 'LOYALTY_INSUFFICIENT_POINTS');
+          }
+          loyaltyPointsRedeemed = requestedPointsToRedeem;
+          loyaltyDiscountCents = Math.min(
+            subtotalCents,
+            loyaltyPointsRedeemed * loyaltySettings.loyalty_point_value_cents
+          );
+        }
+
+        finalEligibleCents =
+          subtotalCents > 0
+            ? Math.max(0, eligibleCents - Math.round(loyaltyDiscountCents * (eligibleCents / subtotalCents)))
+            : 0;
+        loyaltyPointsEarned =
+          loyaltySettings.loyalty_enabled &&
+          loyaltySettings.loyalty_allow_earn &&
+          loyaltySettings.loyalty_earn_amount_dzd > 0
+            ? Math.floor(finalEligibleCents / (loyaltySettings.loyalty_earn_amount_dzd * 100))
+            : 0;
+      }
+
+      const totalCents = Math.max(0, subtotalCents - loyaltyDiscountCents);
       const amountReceived = Math.round(Number(input.amount_received_cents));
       if (Number.isNaN(amountReceived) || amountReceived < totalCents) {
         throw new AppError(400, 'Amount received is less than total', 'INSUFFICIENT_PAYMENT');
@@ -2547,15 +2683,27 @@ export async function createSale(
       const saleId = await tx.insertReturningId(
         `INSERT INTO sales (
           invoice_number, user_id, cashier_name_snapshot, cash_session_id,
-          terminal_id, terminal_name_snapshot, total_cents, amount_received_cents,
-          change_cents, payment_method, idempotency_key
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'cash', ?)`,
+          terminal_id, terminal_name_snapshot,
+          customer_id, customer_name_snapshot, customer_card_number_snapshot,
+          subtotal_cents, loyalty_eligible_cents, loyalty_points_earned,
+          loyalty_points_redeemed, loyalty_discount_cents, loyalty_points_balance_after,
+          status, total_cents, amount_received_cents, change_cents, payment_method, idempotency_key
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, 'cash', ?)`,
         invoiceNumber,
         actor.id,
         actor.full_name,
         activeSession.id,
         terminal.terminalId,
         terminal.terminalName,
+        customer ? customer.id : null,
+        customer ? customer.full_name : null,
+        customer ? customer.card_number : null,
+        subtotalCents,
+        customer ? finalEligibleCents : 0,
+        loyaltyPointsEarned,
+        loyaltyPointsRedeemed,
+        loyaltyDiscountCents,
+        customer ? Number(customer.points_balance) : null,
         totalCents,
         amountReceived,
         changeCents,
@@ -2565,8 +2713,8 @@ export async function createSale(
       const insertItemSql = `INSERT INTO sale_items (
         sale_id, product_id, product_name_snapshot, barcode_scanned, is_pack,
         units_per_pack_snapshot, qty, base_units_deducted, unit_price_cents,
-        unit_cost_cents_snapshot, line_total_cents
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+        unit_cost_cents_snapshot, line_total_cents, loyalty_enabled_snapshot
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
       const updateStockSql = `UPDATE products SET stock_qty = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`;
 
@@ -2596,7 +2744,8 @@ export async function createSale(
           line.baseUnitsDeducted,
           line.unitPriceCents,
           line.product.purchase_price_cents,
-          line.lineTotalCents
+          line.lineTotalCents,
+          line.loyaltyEnabled
         );
 
         await tx.run(updateStockSql, newStock, line.product.id);
@@ -2610,6 +2759,85 @@ export async function createSale(
           actor.id,
           actor.full_name,
           `${invoiceNumber} (${line.isPack ? `${line.qty} pack x ${line.unitsPerPack}` : `${line.qty} unit`})`
+        );
+      }
+
+      // Apply loyalty ledger entries atomically after sale confirmation
+      if (customer) {
+        let runningBalance = Number(customer.points_balance);
+        let totalEarned = Number(customer.total_points_earned);
+        let totalRedeemed = Number(customer.total_points_redeemed);
+
+        if (loyaltyPointsRedeemed > 0) {
+          const before = runningBalance;
+          const after = before - loyaltyPointsRedeemed;
+          if (after < 0) {
+            throw new AppError(400, 'Loyalty points balance cannot become negative', 'LOYALTY_NEGATIVE_BALANCE');
+          }
+          await tx.run(
+            `INSERT INTO loyalty_transactions (
+              customer_id, tx_type, points_delta, balance_before, balance_after,
+              eligible_amount_cents, discount_cents, sale_id, reward_id,
+              reference_label, user_id, user_name_snapshot, notes
+            ) VALUES (?, 'redeem', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            customer.id,
+            -loyaltyPointsRedeemed,
+            before,
+            after,
+            finalEligibleCents,
+            loyaltyDiscountCents,
+            saleId,
+            loyaltyReward ? loyaltyReward.id : null,
+            invoiceNumber,
+            actor.id,
+            actor.full_name,
+            loyaltyReward
+              ? `Reward: ${lang === 'ar' ? loyaltyReward.name_ar : loyaltyReward.name_fr}`
+              : `Discount redemption on ${invoiceNumber}`
+          );
+          runningBalance = after;
+          totalRedeemed += loyaltyPointsRedeemed;
+        }
+
+        if (loyaltyPointsEarned > 0) {
+          const before = runningBalance;
+          const after = before + loyaltyPointsEarned;
+          await tx.run(
+            `INSERT INTO loyalty_transactions (
+              customer_id, tx_type, points_delta, balance_before, balance_after,
+              eligible_amount_cents, discount_cents, sale_id,
+              reference_label, user_id, user_name_snapshot, notes
+            ) VALUES (?, 'earn', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+            customer.id,
+            loyaltyPointsEarned,
+            before,
+            after,
+            finalEligibleCents,
+            saleId,
+            invoiceNumber,
+            actor.id,
+            actor.full_name,
+            `Points earned on ${invoiceNumber}`
+          );
+          runningBalance = after;
+          totalEarned += loyaltyPointsEarned;
+        }
+
+        if (loyaltyPointsRedeemed > 0 || loyaltyPointsEarned > 0) {
+          await tx.run(
+            `UPDATE loyalty_customers
+             SET points_balance = ?, total_points_earned = ?, total_points_redeemed = ?, updated_at = ${tx.nowExpr()}
+             WHERE id = ?`,
+            runningBalance,
+            totalEarned,
+            totalRedeemed,
+            customer.id
+          );
+        }
+        await tx.run(
+          'UPDATE sales SET loyalty_points_balance_after = ? WHERE id = ?',
+          runningBalance,
+          saleId
         );
       }
 
@@ -2637,7 +2865,12 @@ export async function createSale(
 
       await logAudit(tx, actor, 'CREATE_SALE', 'sale', saleId, {
         invoiceNumber,
+        subtotalCents,
+        loyaltyDiscountCents,
         totalCents,
+        customerId: customer?.id ?? null,
+        loyaltyPointsEarned,
+        loyaltyPointsRedeemed,
         terminalId: terminal.terminalId,
       });
 
@@ -2668,6 +2901,192 @@ export async function createSale(
   }
 }
 
+export async function voidSale(
+  db: DbClient,
+  actor: User,
+  saleId: number,
+  reason?: string
+) {
+  return db.transaction(async (tx) => {
+    const sale = await tx.get<{
+      id: number;
+      invoice_number: string;
+      status?: string;
+      cash_session_id: number | null;
+      total_cents: number;
+      customer_id: number | null;
+      loyalty_points_earned: number;
+      loyalty_points_redeemed: number;
+    }>('SELECT * FROM sales WHERE id = ?', saleId);
+    if (!sale) throw new AppError(404, 'Sale invoice not found');
+    if (sale.status === 'voided') {
+      throw new AppError(409, 'Sale invoice is already voided', 'SALE_ALREADY_VOIDED');
+    }
+
+    const cleanReason = reason?.trim().slice(0, 240) || null;
+    await tx.run(
+      `UPDATE sales
+       SET status = 'voided',
+           voided_at = ${tx.nowExpr()},
+           voided_by_user_id = ?,
+           voided_by_name_snapshot = ?,
+           void_reason = ?
+       WHERE id = ?`,
+      actor.id,
+      actor.full_name,
+      cleanReason,
+      saleId
+    );
+
+    const items = await tx.all<{
+      product_id: number | null;
+      base_units_deducted: number;
+      product_name_snapshot: string;
+    }>('SELECT product_id, base_units_deducted, product_name_snapshot FROM sale_items WHERE sale_id = ?', saleId);
+
+    for (const item of items) {
+      if (!item.product_id) continue;
+      const product = await tx.get<{ stock_qty: number }>(
+        'SELECT stock_qty FROM products WHERE id = ?',
+        item.product_id
+      );
+      if (!product) continue;
+      const prevStock = roundQty(product.stock_qty);
+      const restoreQty = roundQty(Number(item.base_units_deducted));
+      const newStock = roundQty(prevStock + restoreQty);
+      await tx.run(
+        `UPDATE products SET stock_qty = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
+        newStock,
+        item.product_id
+      );
+      await tx.run(
+        `INSERT INTO stock_movements (
+          product_id, movement_type, quantity_delta, previous_stock, new_stock,
+          reference_type, reference_id, user_id, user_name_snapshot, notes
+        ) VALUES (?, 'adjustment', ?, ?, ?, 'sale_void', ?, ?, ?, ?)`,
+        item.product_id,
+        restoreQty,
+        prevStock,
+        newStock,
+        saleId,
+        actor.id,
+        actor.full_name,
+        `Void ${sale.invoice_number}${cleanReason ? `: ${cleanReason}` : ''}`
+      );
+    }
+
+    if (sale.cash_session_id) {
+      const session = await tx.get<CashSession>(
+        'SELECT * FROM cash_sessions WHERE id = ?',
+        sale.cash_session_id
+      );
+      if (session && session.status === 'open') {
+        const nextSales = Math.max(0, Number(session.cash_sales_cents) - Number(sale.total_cents));
+        const nextExpected = computeExpectedCash({
+          ...session,
+          cash_sales_cents: nextSales,
+        });
+        await tx.run(
+          'UPDATE cash_sessions SET cash_sales_cents = ?, expected_cash_cents = ? WHERE id = ?',
+          nextSales,
+          nextExpected,
+          session.id
+        );
+        await tx.run(
+          `INSERT INTO cash_movements (cash_session_id, movement_type, amount_cents, reference_type, reference_id, user_id, notes)
+           VALUES (?, 'sale', ?, 'sale_void', ?, ?, ?)`,
+          session.id,
+          -Number(sale.total_cents),
+          saleId,
+          actor.id,
+          `Void ${sale.invoice_number}`
+        );
+      }
+    }
+
+    if (sale.customer_id) {
+      const customer = await tx.get<LoyaltyCustomer>(
+        'SELECT * FROM loyalty_customers WHERE id = ?',
+        sale.customer_id
+      );
+      if (customer) {
+        let runningBalance = Number(customer.points_balance);
+        let totalEarned = Number(customer.total_points_earned);
+        let totalRedeemed = Number(customer.total_points_redeemed);
+
+        const earned = Number(sale.loyalty_points_earned || 0);
+        if (earned > 0) {
+          const reversal = Math.min(runningBalance, earned);
+          const before = runningBalance;
+          const after = before - reversal;
+          await tx.run(
+            `INSERT INTO loyalty_transactions (
+              customer_id, tx_type, points_delta, balance_before, balance_after,
+              eligible_amount_cents, discount_cents, sale_id,
+              reference_label, user_id, user_name_snapshot, notes
+            ) VALUES (?, 'sale_void_reversal', ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
+            customer.id,
+            -reversal,
+            before,
+            after,
+            saleId,
+            sale.invoice_number,
+            actor.id,
+            actor.full_name,
+            reversal < earned
+              ? `Void ${sale.invoice_number} (capped from -${earned} to -${reversal} to prevent negative balance)`
+              : `Void ${sale.invoice_number}`
+          );
+          runningBalance = after;
+          totalEarned = Math.max(0, totalEarned - reversal);
+        }
+
+        const redeemed = Number(sale.loyalty_points_redeemed || 0);
+        if (redeemed > 0) {
+          const before = runningBalance;
+          const after = before + redeemed;
+          await tx.run(
+            `INSERT INTO loyalty_transactions (
+              customer_id, tx_type, points_delta, balance_before, balance_after,
+              eligible_amount_cents, discount_cents, sale_id,
+              reference_label, user_id, user_name_snapshot, notes
+            ) VALUES (?, 'sale_void_redeem_restore', ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
+            customer.id,
+            redeemed,
+            before,
+            after,
+            saleId,
+            sale.invoice_number,
+            actor.id,
+            actor.full_name,
+            `Restore redeemed points from voided ${sale.invoice_number}`
+          );
+          runningBalance = after;
+          totalRedeemed = Math.max(0, totalRedeemed - redeemed);
+        }
+
+        await tx.run(
+          `UPDATE loyalty_customers
+           SET points_balance = ?, total_points_earned = ?, total_points_redeemed = ?, updated_at = ${tx.nowExpr()}
+           WHERE id = ?`,
+          runningBalance,
+          totalEarned,
+          totalRedeemed,
+          customer.id
+        );
+      }
+    }
+
+    await logAudit(tx, actor, 'VOID_SALE', 'sale', saleId, {
+      invoiceNumber: sale.invoice_number,
+      totalCents: sale.total_cents,
+      reason: cleanReason,
+    });
+
+    return getSaleById(tx, saleId);
+  });
+}
+
 export async function listSales(db: DbClient, limit = 150) {
   return db.all('SELECT * FROM sales ORDER BY id DESC LIMIT ?', limit);
 }
@@ -2689,6 +3108,8 @@ export async function createReturn(
   input: {
     items: Array<{ product_id: number; qty: number; condition: 'sellable' | 'damaged' }>;
     notes?: string;
+    customer_id?: number | null;
+    sale_id?: number | null;
   },
   lang: 'fr' | 'ar' = 'fr',
   terminalCtx?: Partial<TerminalContext>
@@ -2706,16 +3127,59 @@ export async function createReturn(
     }
 
     const settings = await getSettings(tx);
+    const loyaltySettings = parseLoyaltySettings(settings);
     const prefix = settings.return_prefix || 'RET';
     const returnNumber = await nextSequenceNumber(tx, 'return_invoices', 'return_number', prefix);
 
+    let linkedSale: { id: number; status?: string; customer_id: number | null } | undefined;
+    const saleItemSnapshotMap = new Map<number, number>();
+    if (input.sale_id !== undefined && input.sale_id !== null) {
+      const saleIdNum = Number(input.sale_id);
+      if (!Number.isInteger(saleIdNum) || saleIdNum <= 0) {
+        throw new AppError(400, 'Invalid sale ID');
+      }
+      linkedSale = await tx.get<{ id: number; status?: string; customer_id: number | null }>(
+        'SELECT id, status, customer_id FROM sales WHERE id = ?',
+        saleIdNum
+      );
+      if (!linkedSale) throw new AppError(404, 'Linked sale invoice not found');
+      if (linkedSale.status === 'voided') {
+        throw new AppError(400, 'Cannot create return for a voided sale invoice', 'SALE_ALREADY_VOIDED');
+      }
+      const saleItems = await tx.all<{ product_id: number | null; loyalty_enabled_snapshot: number }>(
+        'SELECT product_id, loyalty_enabled_snapshot FROM sale_items WHERE sale_id = ?',
+        saleIdNum
+      );
+      for (const si of saleItems) {
+        if (si.product_id) {
+          saleItemSnapshotMap.set(si.product_id, si.loyalty_enabled_snapshot === 0 ? 0 : 1);
+        }
+      }
+    }
+
+    const resolvedCustomerId =
+      input.customer_id !== undefined && input.customer_id !== null
+        ? Number(input.customer_id)
+        : (linkedSale?.customer_id ?? null);
+
+    let customer: LoyaltyCustomer | undefined;
+    if (resolvedCustomerId) {
+      customer = await tx.get<LoyaltyCustomer>(
+        'SELECT * FROM loyalty_customers WHERE id = ?',
+        resolvedCustomerId
+      );
+      if (!customer) throw new AppError(404, 'Loyalty customer not found', 'LOYALTY_CUSTOMER_NOT_FOUND');
+    }
+
     let totalCents = 0;
+    let eligibleReturnCents = 0;
     const prepared: Array<{
       product: Product;
       qty: number;
       condition: 'sellable' | 'damaged';
       unitPriceCents: number;
       lineTotalCents: number;
+      loyaltyEnabled: number;
     }> = [];
 
     for (const item of input.items) {
@@ -2733,34 +3197,54 @@ export async function createReturn(
       }
 
       const lineTotal = Math.round(qty * product.unit_selling_price_cents);
+      const loyaltyEnabled = saleItemSnapshotMap.has(product.id)
+        ? saleItemSnapshotMap.get(product.id)!
+        : (product.loyalty_enabled === 0 ? 0 : 1);
+
       totalCents += lineTotal;
+      if (loyaltyEnabled === 1) {
+        eligibleReturnCents += lineTotal;
+      }
       prepared.push({
         product,
         qty,
         condition: item.condition,
         unitPriceCents: product.unit_selling_price_cents,
         lineTotalCents: lineTotal,
+        loyaltyEnabled,
       });
+    }
+
+    let pointsToReverse = 0;
+    if (customer && loyaltySettings.loyalty_earn_amount_dzd > 0 && eligibleReturnCents > 0) {
+      const rawPoints = Math.floor(eligibleReturnCents / (loyaltySettings.loyalty_earn_amount_dzd * 100));
+      pointsToReverse = Math.min(Number(customer.points_balance), rawPoints);
     }
 
     const returnId = await tx.insertReturningId(
       `INSERT INTO return_invoices (
         return_number, user_id, user_name_snapshot, cash_session_id,
-        terminal_id, terminal_name_snapshot, total_cents, notes
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        terminal_id, terminal_name_snapshot,
+        customer_id, customer_name_snapshot, sale_id, loyalty_points_reversed,
+        total_cents, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       returnNumber,
       actor.id,
       actor.full_name,
       activeSession.id,
       terminal.terminalId,
       terminal.terminalName,
+      customer ? customer.id : null,
+      customer ? customer.full_name : null,
+      linkedSale ? linkedSale.id : null,
+      pointsToReverse,
       totalCents,
       input.notes?.trim() || null
     );
 
     const insertItemSql = `INSERT INTO return_items (
-      return_invoice_id, product_id, product_name_snapshot, qty, unit_price_cents, line_total_cents, condition
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`;
+      return_invoice_id, product_id, product_name_snapshot, qty, unit_price_cents, line_total_cents, condition, loyalty_enabled_snapshot
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`;
 
     const insertMoveSql = `INSERT INTO stock_movements (
       product_id, movement_type, quantity_delta, previous_stock, new_stock,
@@ -2783,7 +3267,8 @@ export async function createReturn(
         line.qty,
         line.unitPriceCents,
         line.lineTotalCents,
-        line.condition
+        line.condition,
+        line.loyaltyEnabled
       );
 
       if (line.condition === 'sellable') {
@@ -2827,6 +3312,37 @@ export async function createReturn(
       }
     }
 
+    if (customer && pointsToReverse > 0) {
+      const before = Number(customer.points_balance);
+      const after = Math.max(0, before - pointsToReverse);
+      await tx.run(
+        `INSERT INTO loyalty_transactions (
+          customer_id, tx_type, points_delta, balance_before, balance_after,
+          eligible_amount_cents, discount_cents, sale_id, return_invoice_id,
+          reference_label, user_id, user_name_snapshot, notes
+        ) VALUES (?, 'return_reversal', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+        customer.id,
+        -(before - after),
+        before,
+        after,
+        eligibleReturnCents,
+        linkedSale ? linkedSale.id : null,
+        returnId,
+        returnNumber,
+        actor.id,
+        actor.full_name,
+        `Return reversal for ${returnNumber}`
+      );
+      await tx.run(
+        `UPDATE loyalty_customers
+         SET points_balance = ?, total_points_earned = ?, updated_at = ${tx.nowExpr()}
+         WHERE id = ?`,
+        after,
+        Math.max(0, Number(customer.total_points_earned) - (before - after)),
+        customer.id
+      );
+    }
+
     const nextReturns = activeSession.cash_returns_cents + totalCents;
     const nextExpected = computeExpectedCash({
       ...activeSession,
@@ -2852,6 +3368,8 @@ export async function createReturn(
     await logAudit(tx, actor, 'CREATE_RETURN', 'return', returnId, {
       returnNumber,
       totalCents,
+      customerId: customer?.id ?? null,
+      loyaltyPointsReversed: pointsToReverse,
       terminalId: terminal.terminalId,
     });
     return getReturnById(tx, returnId);
@@ -3608,7 +4126,7 @@ export async function getDashboardMetrics(
         `SELECT COALESCE(SUM(total_cents), 0) as total_sales_cents,
                 COUNT(*) as sales_count
          FROM sales
-         WHERE cash_session_id IN (${placeholders})`,
+         WHERE status != 'voided' AND cash_session_id IN (${placeholders})`,
         ...sessionIds
       )) ?? salesAgg;
 
@@ -3624,7 +4142,7 @@ export async function getDashboardMetrics(
         `SELECT COALESCE(SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}), 0) as cogs_cents
          FROM sale_items si
          JOIN sales s ON s.id = si.sale_id
-         WHERE s.cash_session_id IN (${placeholders})`,
+         WHERE s.status != 'voided' AND s.cash_session_id IN (${placeholders})`,
         ...sessionIds
       )) ?? cogsSales;
 
@@ -3679,7 +4197,7 @@ export async function getDashboardMetrics(
          FROM sale_items si
          JOIN sales s ON s.id = si.sale_id
          LEFT JOIN products p ON p.id = si.product_id
-         WHERE s.cash_session_id IN (${placeholders})
+         WHERE s.status != 'voided' AND s.cash_session_id IN (${placeholders})
          GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
          ORDER BY total_revenue_cents DESC LIMIT 8`,
         ...sessionIds
@@ -3700,7 +4218,7 @@ export async function getDashboardMetrics(
       `SELECT COALESCE(SUM(total_cents), 0) as total_sales_cents,
               COUNT(*) as sales_count
        FROM sales
-       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}${terminalSalesClause}`,
+       WHERE status != 'voided' AND ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}${terminalSalesClause}`,
       startTs,
       endTs,
       ...terminalArgs
@@ -3720,7 +4238,7 @@ export async function getDashboardMetrics(
       `SELECT COALESCE(SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}), 0) as cogs_cents
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
-       WHERE ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}${terminalSalesJoinClause}`,
+       WHERE s.status != 'voided' AND ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}${terminalSalesJoinClause}`,
       startTs,
       endTs,
       ...terminalArgs
@@ -3798,7 +4316,7 @@ export async function getDashboardMetrics(
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
        LEFT JOIN products p ON p.id = si.product_id
-       WHERE ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}${terminalSalesJoinClause}
+       WHERE s.status != 'voided' AND ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}${terminalSalesJoinClause}
        GROUP BY COALESCE(CAST(si.product_id AS TEXT), 'deleted:' || si.product_name_snapshot)
        ORDER BY total_revenue_cents DESC LIMIT 8`,
       startTs,
@@ -3859,7 +4377,7 @@ export async function getDashboardMetrics(
             SUM(total_cents) as sales_cents,
             COUNT(*) as invoice_count
      FROM sales
-     WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()}${chartTerminalClause}
+     WHERE status != 'voided' AND ${db.tsExpr('created_at')} >= ${db.tsParam()}${chartTerminalClause}
      GROUP BY ${dayExpr}
      ORDER BY day ASC`,
     dailySince,
@@ -3876,7 +4394,7 @@ export async function getDashboardMetrics(
     `SELECT ${monthExpr} as month,
             SUM(total_cents) as sales_cents
      FROM sales
-     WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()}${chartTerminalClause}
+     WHERE status != 'voided' AND ${db.tsExpr('created_at')} >= ${db.tsParam()}${chartTerminalClause}
      GROUP BY ${monthExpr}
      ORDER BY month ASC`,
     monthlySince,
@@ -3911,7 +4429,7 @@ export async function getDashboardMetrics(
               COALESCE(SUM(total_cents), 0) as total_sales_cents,
               COUNT(*) as sales_count
        FROM sales
-       WHERE ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}
+       WHERE status != 'voided' AND ${db.tsExpr('created_at')} >= ${db.tsParam()} AND ${db.tsExpr('created_at')} <= ${db.tsParam()}
        GROUP BY terminal_id`,
       todayStartTs,
       todayEndTs
@@ -3936,7 +4454,7 @@ export async function getDashboardMetrics(
               COALESCE(SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}), 0) as cogs_cents
        FROM sale_items si
        JOIN sales s ON s.id = si.sale_id
-       WHERE ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}
+       WHERE s.status != 'voided' AND ${db.tsExpr('s.created_at')} >= ${db.tsParam()} AND ${db.tsExpr('s.created_at')} <= ${db.tsParam()}
        GROUP BY s.terminal_id`,
       todayStartTs,
       todayEndTs
@@ -4122,6 +4640,7 @@ export async function getReports(
   const endTs = `${end} 23:59:59`;
 
   const prodClauses = [
+    "s.status != 'voided'",
     `${db.tsExpr('s.created_at')} >= ${db.tsParam()}`,
     `${db.tsExpr('s.created_at')} <= ${db.tsParam()}`,
   ];
@@ -4175,6 +4694,7 @@ export async function getReports(
   );
 
   const cashierClauses = [
+    "s.status != 'voided'",
     `${db.tsExpr('s.created_at')} >= ${db.tsParam()}`,
     `${db.tsExpr('s.created_at')} <= ${db.tsParam()}`,
   ];
@@ -4240,7 +4760,7 @@ export async function getReports(
   const salesCountMap = new Map<number, number>();
   for (const row of await db.all<{ cash_session_id: number; cnt: number }>(
     `SELECT cash_session_id, COUNT(*) as cnt
-     FROM sales WHERE cash_session_id IS NOT NULL
+     FROM sales WHERE status != 'voided' AND cash_session_id IS NOT NULL
      GROUP BY cash_session_id`
   )) {
     salesCountMap.set(row.cash_session_id, Number(row.cnt));
@@ -4252,7 +4772,7 @@ export async function getReports(
             COALESCE(SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}), 0) as cogs_cents
      FROM sale_items si
      JOIN sales s ON s.id = si.sale_id
-     WHERE s.cash_session_id IS NOT NULL
+     WHERE s.status != 'voided' AND s.cash_session_id IS NOT NULL
      GROUP BY s.cash_session_id`
   )) {
     salesCogsMap.set(row.cash_session_id, Number(row.cogs_cents));
@@ -5669,4 +6189,625 @@ export async function listCashBoxTransactions(
     totalPages: Math.max(1, Math.ceil(total / pageSize)),
   };
 }
+
+// ============================================================================
+// LOYALTY CARD & POINTS SYSTEM (CARTE DE FIDÉLITÉ)
+// ============================================================================
+
+export function parseLoyaltySettings(settings: Partial<ApplicationSettings>): LoyaltySettingsPayload {
+  const earnRaw = Number(settings.loyalty_earn_amount_dzd);
+  const minRedeemRaw = Number(settings.loyalty_min_redeem_points);
+  const pointValRaw = Number(settings.loyalty_point_value_cents);
+  return {
+    loyalty_enabled: settings.loyalty_enabled !== 'false',
+    loyalty_earn_amount_dzd: Number.isFinite(earnRaw) && earnRaw >= 1 ? Math.floor(earnRaw) : 100,
+    loyalty_min_redeem_points:
+      Number.isFinite(minRedeemRaw) && minRedeemRaw >= 0 ? Math.floor(minRedeemRaw) : 0,
+    loyalty_point_value_cents:
+      Number.isFinite(pointValRaw) && pointValRaw >= 0 ? Math.floor(pointValRaw) : 0,
+    loyalty_allow_earn: settings.loyalty_allow_earn !== 'false',
+    loyalty_allow_redeem: settings.loyalty_allow_redeem !== 'false',
+  };
+}
+
+export async function getLoyaltySettings(db: DbClient): Promise<LoyaltySettingsPayload> {
+  const settings = await getSettings(db);
+  return parseLoyaltySettings(settings);
+}
+
+export async function updateLoyaltySettings(
+  db: DbClient,
+  actor: User,
+  input: Partial<LoyaltySettingsPayload>
+): Promise<LoyaltySettingsPayload> {
+  const updates: Partial<ApplicationSettings> = {};
+  if (input.loyalty_enabled !== undefined) {
+    updates.loyalty_enabled = input.loyalty_enabled ? 'true' : 'false';
+  }
+  if (input.loyalty_allow_earn !== undefined) {
+    updates.loyalty_allow_earn = input.loyalty_allow_earn ? 'true' : 'false';
+  }
+  if (input.loyalty_allow_redeem !== undefined) {
+    updates.loyalty_allow_redeem = input.loyalty_allow_redeem ? 'true' : 'false';
+  }
+  if (input.loyalty_earn_amount_dzd !== undefined) {
+    const val = Math.floor(Number(input.loyalty_earn_amount_dzd));
+    if (!Number.isFinite(val) || val < 1) {
+      throw new AppError(400, 'Earn amount must be at least 1 DZD');
+    }
+    updates.loyalty_earn_amount_dzd = String(val);
+  }
+  if (input.loyalty_min_redeem_points !== undefined) {
+    const val = Math.floor(Number(input.loyalty_min_redeem_points));
+    if (!Number.isFinite(val) || val < 0) {
+      throw new AppError(400, 'Minimum redeem points cannot be negative');
+    }
+    updates.loyalty_min_redeem_points = String(val);
+  }
+  if (input.loyalty_point_value_cents !== undefined) {
+    const val = Math.floor(Number(input.loyalty_point_value_cents));
+    if (!Number.isFinite(val) || val < 0) {
+      throw new AppError(400, 'Point value cannot be negative');
+    }
+    updates.loyalty_point_value_cents = String(val);
+  }
+  const saved = await updateSettings(db, actor, updates);
+  return parseLoyaltySettings(saved);
+}
+
+export function normalizeLoyaltyPhone(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[\s\-().]/g, '');
+}
+
+async function generateUniqueCardNumber(tx: DbClient): Promise<string> {
+  for (let i = 0; i < 50; i += 1) {
+    const code = `FID-${crypto.randomInt(100000, 1000000)}`;
+    const exists = await tx.get('SELECT id FROM loyalty_customers WHERE card_number = ?', code);
+    if (!exists) return code;
+  }
+  throw new AppError(500, 'Failed to generate unique loyalty card number');
+}
+
+async function generateUniqueCardBarcode(tx: DbClient): Promise<string> {
+  for (let i = 0; i < 50; i += 1) {
+    const barcode = `29${crypto.randomInt(1000000000, 9999999999)}`;
+    const exists = await tx.get('SELECT id FROM loyalty_customers WHERE card_barcode = ?', barcode);
+    if (!exists) return barcode;
+  }
+  throw new AppError(500, 'Failed to generate unique loyalty card barcode');
+}
+
+function normalizeCustomerRow(row: LoyaltyCustomer): LoyaltyCustomer {
+  return {
+    ...row,
+    id: Number(row.id),
+    points_balance: Number(row.points_balance || 0),
+    total_points_earned: Number(row.total_points_earned || 0),
+    total_points_redeemed: Number(row.total_points_redeemed || 0),
+    is_active: Number(row.is_active),
+  };
+}
+
+function normalizeLoyaltyTxRow(row: LoyaltyTransaction): LoyaltyTransaction {
+  return {
+    ...row,
+    id: Number(row.id),
+    customer_id: Number(row.customer_id),
+    points_delta: Number(row.points_delta || 0),
+    balance_before: Number(row.balance_before || 0),
+    balance_after: Number(row.balance_after || 0),
+    eligible_amount_cents: Number(row.eligible_amount_cents || 0),
+    discount_cents: Number(row.discount_cents || 0),
+    sale_id: row.sale_id !== null && row.sale_id !== undefined ? Number(row.sale_id) : null,
+    return_invoice_id:
+      row.return_invoice_id !== null && row.return_invoice_id !== undefined
+        ? Number(row.return_invoice_id)
+        : null,
+    reward_id: row.reward_id !== null && row.reward_id !== undefined ? Number(row.reward_id) : null,
+    user_id: row.user_id !== null && row.user_id !== undefined ? Number(row.user_id) : null,
+  };
+}
+
+function normalizeRewardRow(row: LoyaltyReward): LoyaltyReward {
+  return {
+    ...row,
+    id: Number(row.id),
+    points_cost: Number(row.points_cost || 0),
+    discount_cents: Number(row.discount_cents || 0),
+    is_active: Number(row.is_active),
+  };
+}
+
+export async function listLoyaltyCustomers(
+  db: DbClient,
+  search?: string,
+  includeInactive = true
+): Promise<LoyaltyCustomer[]> {
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+  if (!includeInactive) {
+    clauses.push('is_active = 1');
+  }
+  const q = search?.trim();
+  if (q) {
+    const like = `%${q}%`;
+    const normPhone = normalizeLoyaltyPhone(q);
+    clauses.push('(full_name LIKE ? OR phone LIKE ? OR phone LIKE ? OR card_number LIKE ? OR card_barcode LIKE ?)');
+    params.push(like, like, `%${normPhone}%`, like, like);
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const rows = await db.all<LoyaltyCustomer>(
+    `SELECT * FROM loyalty_customers ${whereSql} ORDER BY id DESC LIMIT 300`,
+    ...params
+  );
+  return rows.map(normalizeCustomerRow);
+}
+
+export async function lookupLoyaltyCustomer(
+  db: DbClient,
+  query: string
+): Promise<LoyaltyCustomer | null> {
+  const q = String(query || '').trim();
+  if (!q) return null;
+  const normPhone = normalizeLoyaltyPhone(q);
+  const row = await db.get<LoyaltyCustomer>(
+    `SELECT * FROM loyalty_customers
+     WHERE card_barcode = ? OR LOWER(card_number) = LOWER(?) OR phone = ?
+     LIMIT 1`,
+    q,
+    q,
+    normPhone
+  );
+  return row ? normalizeCustomerRow(row) : null;
+}
+
+export async function getLoyaltyCustomerDetail(
+  db: DbClient,
+  customerId: number
+): Promise<LoyaltyCustomerDetail> {
+  const customer = await db.get<LoyaltyCustomer>(
+    'SELECT * FROM loyalty_customers WHERE id = ?',
+    customerId
+  );
+  if (!customer) throw new AppError(404, 'Loyalty customer not found', 'LOYALTY_CUSTOMER_NOT_FOUND');
+  const txs = await db.all<LoyaltyTransaction>(
+    'SELECT * FROM loyalty_transactions WHERE customer_id = ? ORDER BY id DESC LIMIT 500',
+    customerId
+  );
+  return {
+    customer: normalizeCustomerRow(customer),
+    transactions: txs.map(normalizeLoyaltyTxRow),
+  };
+}
+
+export async function createLoyaltyCustomer(
+  db: DbClient,
+  actor: User,
+  input: {
+    full_name: string;
+    phone: string;
+    address?: string | null;
+    card_number?: string | null;
+    card_barcode?: string | null;
+    notes?: string | null;
+    registered_at?: string | null;
+  }
+): Promise<LoyaltyCustomer> {
+  const fullName = String(input.full_name || '').trim();
+  if (!fullName) throw new AppError(400, 'Customer name is required');
+  const phone = normalizeLoyaltyPhone(input.phone);
+  if (!phone) throw new AppError(400, 'Customer phone number is required');
+
+  return db.transaction(async (tx) => {
+    const dupPhone = await tx.get<{ id: number }>(
+      'SELECT id FROM loyalty_customers WHERE phone = ?',
+      phone
+    );
+    if (dupPhone) {
+      throw new AppError(409, 'A customer with this phone number already exists', 'DUPLICATE_PHONE');
+    }
+
+    const cardNumber = input.card_number?.trim()
+      ? input.card_number.trim().toUpperCase()
+      : await generateUniqueCardNumber(tx);
+    const dupCard = await tx.get<{ id: number }>(
+      'SELECT id FROM loyalty_customers WHERE LOWER(card_number) = LOWER(?)',
+      cardNumber
+    );
+    if (dupCard) {
+      throw new AppError(409, 'This loyalty card number is already in use', 'DUPLICATE_CARD_NUMBER');
+    }
+
+    const cardBarcode = input.card_barcode?.trim()
+      ? input.card_barcode.trim()
+      : await generateUniqueCardBarcode(tx);
+    const dupBarcode = await tx.get<{ id: number }>(
+      'SELECT id FROM loyalty_customers WHERE card_barcode = ?',
+      cardBarcode
+    );
+    if (dupBarcode) {
+      throw new AppError(409, 'This loyalty card barcode is already in use', 'DUPLICATE_CARD_BARCODE');
+    }
+
+    const registeredAt = input.registered_at?.trim() || null;
+    const customerId = registeredAt
+      ? await tx.insertReturningId(
+          `INSERT INTO loyalty_customers (
+            full_name, phone, address, card_number, card_barcode, notes, registered_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          fullName,
+          phone,
+          input.address?.trim() || null,
+          cardNumber,
+          cardBarcode,
+          input.notes?.trim() || null,
+          registeredAt
+        )
+      : await tx.insertReturningId(
+          `INSERT INTO loyalty_customers (
+            full_name, phone, address, card_number, card_barcode, notes
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+          fullName,
+          phone,
+          input.address?.trim() || null,
+          cardNumber,
+          cardBarcode,
+          input.notes?.trim() || null
+        );
+
+    await logAudit(tx, actor, 'CREATE_LOYALTY_CUSTOMER', 'loyalty_customer', customerId, {
+      fullName,
+      phone,
+      cardNumber,
+      cardBarcode,
+    });
+    const created = (await tx.get<LoyaltyCustomer>(
+      'SELECT * FROM loyalty_customers WHERE id = ?',
+      customerId
+    ))!;
+    return normalizeCustomerRow(created);
+  });
+}
+
+export async function updateLoyaltyCustomer(
+  db: DbClient,
+  actor: User,
+  customerId: number,
+  input: {
+    full_name?: string;
+    phone?: string;
+    address?: string | null;
+    card_number?: string;
+    notes?: string | null;
+    is_active?: boolean | number;
+  }
+): Promise<LoyaltyCustomer> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<LoyaltyCustomer>(
+      'SELECT * FROM loyalty_customers WHERE id = ?',
+      customerId
+    );
+    if (!existing) throw new AppError(404, 'Loyalty customer not found', 'LOYALTY_CUSTOMER_NOT_FOUND');
+
+    const fullName = input.full_name !== undefined ? String(input.full_name).trim() : existing.full_name;
+    if (!fullName) throw new AppError(400, 'Customer name is required');
+
+    const phone = input.phone !== undefined ? normalizeLoyaltyPhone(input.phone) : existing.phone;
+    if (!phone) throw new AppError(400, 'Customer phone number is required');
+
+    if (phone !== existing.phone) {
+      const dupPhone = await tx.get<{ id: number }>(
+        'SELECT id FROM loyalty_customers WHERE phone = ? AND id != ?',
+        phone,
+        customerId
+      );
+      if (dupPhone) {
+        throw new AppError(409, 'A customer with this phone number already exists', 'DUPLICATE_PHONE');
+      }
+    }
+
+    const cardNumber =
+      input.card_number !== undefined ? String(input.card_number).trim().toUpperCase() : existing.card_number;
+    if (!cardNumber) throw new AppError(400, 'Card number cannot be empty');
+    if (cardNumber.toLowerCase() !== existing.card_number.toLowerCase()) {
+      const dupCard = await tx.get<{ id: number }>(
+        'SELECT id FROM loyalty_customers WHERE LOWER(card_number) = LOWER(?) AND id != ?',
+        cardNumber,
+        customerId
+      );
+      if (dupCard) {
+        throw new AppError(409, 'This loyalty card number is already in use', 'DUPLICATE_CARD_NUMBER');
+      }
+    }
+
+    const isActive =
+      input.is_active !== undefined ? (input.is_active ? 1 : 0) : Number(existing.is_active);
+
+    await tx.run(
+      `UPDATE loyalty_customers
+       SET full_name = ?, phone = ?, address = ?, card_number = ?, notes = ?, is_active = ?, updated_at = ${tx.nowExpr()}
+       WHERE id = ?`,
+      fullName,
+      phone,
+      input.address !== undefined ? input.address?.trim() || null : existing.address,
+      cardNumber,
+      input.notes !== undefined ? input.notes?.trim() || null : existing.notes,
+      isActive,
+      customerId
+    );
+
+    await logAudit(tx, actor, 'UPDATE_LOYALTY_CUSTOMER', 'loyalty_customer', customerId, {
+      fullName,
+      phone,
+      cardNumber,
+      isActive,
+    });
+    const updated = (await tx.get<LoyaltyCustomer>(
+      'SELECT * FROM loyalty_customers WHERE id = ?',
+      customerId
+    ))!;
+    return normalizeCustomerRow(updated);
+  });
+}
+
+export async function reissueLoyaltyCard(
+  db: DbClient,
+  actor: User,
+  customerId: number,
+  reason?: string
+): Promise<LoyaltyCustomer> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<LoyaltyCustomer>(
+      'SELECT * FROM loyalty_customers WHERE id = ?',
+      customerId
+    );
+    if (!existing) throw new AppError(404, 'Loyalty customer not found', 'LOYALTY_CUSTOMER_NOT_FOUND');
+
+    const newCardNumber = await generateUniqueCardNumber(tx);
+    const newCardBarcode = await generateUniqueCardBarcode(tx);
+    const balance = Number(existing.points_balance || 0);
+
+    await tx.run(
+      `UPDATE loyalty_customers
+       SET card_number = ?, card_barcode = ?, updated_at = ${tx.nowExpr()}
+       WHERE id = ?`,
+      newCardNumber,
+      newCardBarcode,
+      customerId
+    );
+
+    await tx.run(
+      `INSERT INTO loyalty_transactions (
+        customer_id, tx_type, points_delta, balance_before, balance_after,
+        eligible_amount_cents, discount_cents, reference_label,
+        user_id, user_name_snapshot, notes
+      ) VALUES (?, 'card_reissue', 0, ?, ?, 0, 0, ?, ?, ?, ?)`,
+      customerId,
+      balance,
+      balance,
+      newCardNumber,
+      actor.id,
+      actor.full_name,
+      `Reissued from ${existing.card_number} (${existing.card_barcode})${reason?.trim() ? ` - ${reason.trim()}` : ''}`
+    );
+
+    await logAudit(tx, actor, 'REISSUE_LOYALTY_CARD', 'loyalty_customer', customerId, {
+      oldCardNumber: existing.card_number,
+      newCardNumber,
+      reason: reason?.trim() || null,
+    });
+    const updated = (await tx.get<LoyaltyCustomer>(
+      'SELECT * FROM loyalty_customers WHERE id = ?',
+      customerId
+    ))!;
+    return normalizeCustomerRow(updated);
+  });
+}
+
+export async function adjustLoyaltyPoints(
+  db: DbClient,
+  actor: User,
+  customerId: number,
+  pointsDelta: number,
+  notes: string
+): Promise<LoyaltyCustomerDetail> {
+  const delta = Math.trunc(Number(pointsDelta));
+  if (!Number.isFinite(delta) || delta === 0) {
+    throw new AppError(400, 'Points adjustment must be a non-zero integer');
+  }
+  const cleanNotes = String(notes || '').trim();
+  if (!cleanNotes) {
+    throw new AppError(400, 'Reason / notes are required for manual points adjustment');
+  }
+
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<LoyaltyCustomer>(
+      'SELECT * FROM loyalty_customers WHERE id = ?',
+      customerId
+    );
+    if (!existing) throw new AppError(404, 'Loyalty customer not found', 'LOYALTY_CUSTOMER_NOT_FOUND');
+
+    const before = Number(existing.points_balance || 0);
+    const after = before + delta;
+    if (after < 0) {
+      throw new AppError(
+        400,
+        `Cannot reduce balance below 0 (current balance: ${before})`,
+        'LOYALTY_NEGATIVE_BALANCE'
+      );
+    }
+
+    const totalEarned =
+      delta > 0 ? Number(existing.total_points_earned || 0) + delta : Number(existing.total_points_earned || 0);
+    const totalRedeemed = Number(existing.total_points_redeemed || 0);
+
+    await tx.run(
+      `UPDATE loyalty_customers
+       SET points_balance = ?, total_points_earned = ?, total_points_redeemed = ?, updated_at = ${tx.nowExpr()}
+       WHERE id = ?`,
+      after,
+      totalEarned,
+      totalRedeemed,
+      customerId
+    );
+
+    await tx.run(
+      `INSERT INTO loyalty_transactions (
+        customer_id, tx_type, points_delta, balance_before, balance_after,
+        eligible_amount_cents, discount_cents, reference_label,
+        user_id, user_name_snapshot, notes
+      ) VALUES (?, 'manual_adjust', ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+      customerId,
+      delta,
+      before,
+      after,
+      delta > 0 ? `+${delta} pts` : `${delta} pts`,
+      actor.id,
+      actor.full_name,
+      cleanNotes
+    );
+
+    await logAudit(tx, actor, 'ADJUST_LOYALTY_POINTS', 'loyalty_customer', customerId, {
+      delta,
+      before,
+      after,
+      notes: cleanNotes,
+    });
+    return getLoyaltyCustomerDetail(tx, customerId);
+  });
+}
+
+export async function listLoyaltyRewards(
+  db: DbClient,
+  includeInactive = true
+): Promise<LoyaltyReward[]> {
+  const rows = includeInactive
+    ? await db.all<LoyaltyReward>('SELECT * FROM loyalty_rewards ORDER BY points_cost ASC, id DESC')
+    : await db.all<LoyaltyReward>(
+        'SELECT * FROM loyalty_rewards WHERE is_active = 1 ORDER BY points_cost ASC, id DESC'
+      );
+  return rows.map(normalizeRewardRow);
+}
+
+export async function createLoyaltyReward(
+  db: DbClient,
+  actor: User,
+  input: {
+    name_fr: string;
+    name_ar: string;
+    description?: string | null;
+    points_cost: number;
+    discount_cents: number;
+    is_active?: boolean | number;
+  }
+): Promise<LoyaltyReward> {
+  const nameFr = String(input.name_fr || '').trim();
+  const nameAr = String(input.name_ar || nameFr).trim();
+  if (!nameFr) throw new AppError(400, 'Reward name is required');
+  const pointsCost = Math.floor(Number(input.points_cost));
+  if (!Number.isFinite(pointsCost) || pointsCost <= 0) {
+    throw new AppError(400, 'Reward points cost must be positive');
+  }
+  const discountCents = Math.max(0, Math.round(Number(input.discount_cents || 0)));
+
+  return db.transaction(async (tx) => {
+    const id = await tx.insertReturningId(
+      `INSERT INTO loyalty_rewards (name_fr, name_ar, description, points_cost, discount_cents, is_active)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      nameFr,
+      nameAr,
+      input.description?.trim() || null,
+      pointsCost,
+      discountCents,
+      input.is_active === false || input.is_active === 0 ? 0 : 1
+    );
+    await logAudit(tx, actor, 'CREATE_LOYALTY_REWARD', 'loyalty_reward', id, {
+      nameFr,
+      pointsCost,
+      discountCents,
+    });
+    const row = (await tx.get<LoyaltyReward>('SELECT * FROM loyalty_rewards WHERE id = ?', id))!;
+    return normalizeRewardRow(row);
+  });
+}
+
+export async function updateLoyaltyReward(
+  db: DbClient,
+  actor: User,
+  rewardId: number,
+  input: {
+    name_fr?: string;
+    name_ar?: string;
+    description?: string | null;
+    points_cost?: number;
+    discount_cents?: number;
+    is_active?: boolean | number;
+  }
+): Promise<LoyaltyReward> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<LoyaltyReward>(
+      'SELECT * FROM loyalty_rewards WHERE id = ?',
+      rewardId
+    );
+    if (!existing) throw new AppError(404, 'Loyalty reward not found');
+
+    const nameFr = input.name_fr !== undefined ? String(input.name_fr).trim() : existing.name_fr;
+    const nameAr = input.name_ar !== undefined ? String(input.name_ar).trim() : existing.name_ar;
+    if (!nameFr) throw new AppError(400, 'Reward name is required');
+    const pointsCost =
+      input.points_cost !== undefined ? Math.floor(Number(input.points_cost)) : Number(existing.points_cost);
+    if (!Number.isFinite(pointsCost) || pointsCost <= 0) {
+      throw new AppError(400, 'Reward points cost must be positive');
+    }
+    const discountCents =
+      input.discount_cents !== undefined
+        ? Math.max(0, Math.round(Number(input.discount_cents)))
+        : Number(existing.discount_cents);
+    const isActive =
+      input.is_active !== undefined ? (input.is_active ? 1 : 0) : Number(existing.is_active);
+
+    await tx.run(
+      `UPDATE loyalty_rewards
+       SET name_fr = ?, name_ar = ?, description = ?, points_cost = ?, discount_cents = ?, is_active = ?, updated_at = ${tx.nowExpr()}
+       WHERE id = ?`,
+      nameFr,
+      nameAr || nameFr,
+      input.description !== undefined ? input.description?.trim() || null : existing.description,
+      pointsCost,
+      discountCents,
+      isActive,
+      rewardId
+    );
+    await logAudit(tx, actor, 'UPDATE_LOYALTY_REWARD', 'loyalty_reward', rewardId, {
+      nameFr,
+      pointsCost,
+      discountCents,
+      isActive,
+    });
+    const row = (await tx.get<LoyaltyReward>('SELECT * FROM loyalty_rewards WHERE id = ?', rewardId))!;
+    return normalizeRewardRow(row);
+  });
+}
+
+export async function deleteLoyaltyReward(
+  db: DbClient,
+  actor: User,
+  rewardId: number
+): Promise<{ deleted: true; id: number }> {
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<LoyaltyReward>(
+      'SELECT * FROM loyalty_rewards WHERE id = ?',
+      rewardId
+    );
+    if (!existing) throw new AppError(404, 'Loyalty reward not found');
+    await tx.run('DELETE FROM loyalty_rewards WHERE id = ?', rewardId);
+    await logAudit(tx, actor, 'DELETE_LOYALTY_REWARD', 'loyalty_reward', rewardId, {
+      nameFr: existing.name_fr,
+    });
+    return { deleted: true, id: rewardId };
+  });
+}
+
 

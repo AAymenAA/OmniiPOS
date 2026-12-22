@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Apple,
+  Award,
   Barcode,
   Banknote,
   Calculator,
@@ -11,6 +12,7 @@ import {
   Clock,
   Coffee,
   Cookie,
+  CreditCard,
   Croissant,
   Hash,
   LayoutGrid,
@@ -37,7 +39,13 @@ import { ThermalReceiptModal } from '../components/ThermalReceiptModal';
 import { useApp } from '../context/AppContext';
 import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
-import type { Product, SaleInvoice } from '../types/omnipos';
+import type {
+  LoyaltyCustomer,
+  LoyaltyReward,
+  LoyaltySettingsPayload,
+  Product,
+  SaleInvoice,
+} from '../types/omnipos';
 import {
   formatDZD,
   formatQty,
@@ -230,6 +238,15 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const [qtyDraft, setQtyDraft] = useState<{ key: string; value: string } | null>(null);
   const [mobileTab, setMobileTab] = useState<'invoice' | 'products' | 'calculator'>('invoice');
 
+  // Loyalty card & points state
+  const [loyaltySettings, setLoyaltySettings] = useState<LoyaltySettingsPayload | null>(null);
+  const [loyaltyRewards, setLoyaltyRewards] = useState<LoyaltyReward[]>([]);
+  const [loyaltyQuery, setLoyaltyQuery] = useState('');
+  const [loyaltyCustomer, setLoyaltyCustomer] = useState<LoyaltyCustomer | null>(null);
+  const [loyaltyLookupLoading, setLoyaltyLookupLoading] = useState(false);
+  const [redeemPointsInput, setRedeemPointsInput] = useState('');
+  const [selectedRewardId, setSelectedRewardId] = useState<number | null>(null);
+
   const searchInputRef = useRef<HTMLInputElement>(null);
   const qtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
   const categoryDropdownRef = useRef<HTMLDivElement>(null);
@@ -277,12 +294,12 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   }, [cart, cartStorageKey]);
 
   useEffect(() => {
-    const signature = cart.map((l) => `${l.key}:${l.qty}:${l.unitPriceCents}`).join('|');
+    const signature = `${cart.map((l) => `${l.key}:${l.qty}:${l.unitPriceCents}`).join('|')}#c:${loyaltyCustomer?.id ?? 0}#r:${selectedRewardId ?? 0}#p:${redeemPointsInput}`;
     if (prevSaleCartSignatureRef.current !== signature) {
       prevSaleCartSignatureRef.current = signature;
       pendingSaleIdempotencyKeyRef.current = null;
     }
-  }, [cart]);
+  }, [cart, loyaltyCustomer?.id, redeemPointsInput, selectedRewardId]);
 
   useEffect(() => {
     if (activeCatalogPrefsKeyRef.current === catalogPrefsStorageKey) return;
@@ -440,10 +457,51 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     };
   }, [loadProducts]);
 
+  const loadLoyaltyMeta = useCallback(async () => {
+    try {
+      const [ls, rewards] = await Promise.all([
+        apiRequest<LoyaltySettingsPayload>('/loyalty/settings'),
+        apiRequest<LoyaltyReward[]>('/loyalty/rewards?activeOnly=true'),
+      ]);
+      if (!mountedRef.current) return;
+      setLoyaltySettings(ls);
+      setLoyaltyRewards(rewards);
+    } catch {
+      // Keep POS usable if loyalty metadata fails transiently
+    }
+  }, []);
+
+  const refreshSelectedLoyaltyCustomer = useCallback(async (customerId: number) => {
+    try {
+      const detail = await apiRequest<{ customer: LoyaltyCustomer }>(
+        `/loyalty/customers/${customerId}`
+      );
+      if (!mountedRef.current) return;
+      setLoyaltyCustomer((prev) => (prev && prev.id === customerId ? detail.customer : prev));
+    } catch {
+      // Ignore transient refresh errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadLoyaltyMeta();
+  }, [loadLoyaltyMeta]);
+
   useRealtimeEvent(
-    ['product:changed', 'sale:created', 'return:created', 'purchase:changed', 'database:restored'],
+    ['product:changed', 'sale:created', 'sale:voided', 'return:created', 'purchase:changed', 'database:restored'],
     () => {
       void loadProducts();
+    },
+    { debounceMs: 350 }
+  );
+
+  useRealtimeEvent(
+    ['loyalty:changed', 'sale:created', 'sale:voided', 'return:created', 'database:restored'],
+    () => {
+      void loadLoyaltyMeta();
+      if (loyaltyCustomer) {
+        void refreshSelectedLoyaltyCustomer(loyaltyCustomer.id);
+      }
     },
     { debounceMs: 350 }
   );
@@ -848,6 +906,101 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     [cart]
   );
 
+  const eligibleSubtotalCents = useMemo(
+    () =>
+      cart.reduce((sum, l) => {
+        if (l.product.loyalty_enabled === 0) return sum;
+        return sum + calculateTieredLinePricing(l.product, l.qty).lineTotalCents;
+      }, 0),
+    [cart]
+  );
+
+  const selectedReward = useMemo(
+    () =>
+      selectedRewardId !== null
+        ? loyaltyRewards.find((r) => r.id === selectedRewardId && r.is_active === 1) ?? null
+        : null,
+    [loyaltyRewards, selectedRewardId]
+  );
+
+  const requestedRedeemPoints = useMemo(() => {
+    if (!loyaltyCustomer || !loyaltyCustomer.is_active) return 0;
+    if (!loyaltySettings?.loyalty_enabled || !loyaltySettings?.loyalty_allow_redeem) return 0;
+    if (selectedReward) return 0;
+    if ((loyaltySettings.loyalty_point_value_cents ?? 0) <= 0) return 0;
+    const raw = Math.floor(Number.parseInt(redeemPointsInput || '0', 10));
+    if (!Number.isFinite(raw) || raw <= 0) return 0;
+    return raw;
+  }, [loyaltyCustomer, loyaltySettings, redeemPointsInput, selectedReward]);
+
+  const effectiveRedeemPoints = useMemo(() => {
+    if (!loyaltyCustomer || !loyaltyCustomer.is_active) return 0;
+    if (!loyaltySettings?.loyalty_enabled || !loyaltySettings?.loyalty_allow_redeem) return 0;
+    if (selectedReward) {
+      return loyaltyCustomer.points_balance >= selectedReward.points_cost
+        ? selectedReward.points_cost
+        : 0;
+    }
+    if (requestedRedeemPoints <= 0) return 0;
+    if (requestedRedeemPoints > loyaltyCustomer.points_balance) return 0;
+    if (requestedRedeemPoints < (loyaltySettings.loyalty_min_redeem_points ?? 0)) return 0;
+    return requestedRedeemPoints;
+  }, [loyaltyCustomer, loyaltySettings, requestedRedeemPoints, selectedReward]);
+
+  const loyaltyDiscountCents = useMemo(() => {
+    if (effectiveRedeemPoints <= 0) return 0;
+    const rawDiscount = selectedReward
+      ? selectedReward.discount_cents
+      : effectiveRedeemPoints * (loyaltySettings?.loyalty_point_value_cents ?? 0);
+    return Math.min(Math.max(0, rawDiscount), cartTotalCents);
+  }, [cartTotalCents, effectiveRedeemPoints, loyaltySettings, selectedReward]);
+
+  const payableTotalCents = useMemo(
+    () => Math.max(0, cartTotalCents - loyaltyDiscountCents),
+    [cartTotalCents, loyaltyDiscountCents]
+  );
+
+  const estimatedEarnedPoints = useMemo(() => {
+    if (!loyaltyCustomer || !loyaltyCustomer.is_active) return 0;
+    if (!loyaltySettings?.loyalty_enabled || !loyaltySettings?.loyalty_allow_earn) return 0;
+    const earnAmountDzd = loyaltySettings.loyalty_earn_amount_dzd || 100;
+    if (earnAmountDzd <= 0 || cartTotalCents <= 0 || eligibleSubtotalCents <= 0) return 0;
+    const eligibleDiscountCents = Math.round(
+      (loyaltyDiscountCents * eligibleSubtotalCents) / cartTotalCents
+    );
+    const finalEligibleCents = Math.max(0, eligibleSubtotalCents - eligibleDiscountCents);
+    return Math.floor(finalEligibleCents / (earnAmountDzd * 100));
+  }, [cartTotalCents, eligibleSubtotalCents, loyaltyCustomer, loyaltyDiscountCents, loyaltySettings]);
+
+  const clearLoyaltySelection = useCallback(() => {
+    setLoyaltyCustomer(null);
+    setLoyaltyQuery('');
+    setRedeemPointsInput('');
+    setSelectedRewardId(null);
+  }, []);
+
+  const handleLoyaltyLookup = useCallback(async () => {
+    const q = loyaltyQuery.trim();
+    if (!q || loyaltyLookupLoading) return;
+    setLoyaltyLookupLoading(true);
+    try {
+      const found = await apiRequest<LoyaltyCustomer>(
+        `/loyalty/customers/lookup?q=${encodeURIComponent(q)}`
+      );
+      setLoyaltyCustomer(found);
+      setLoyaltyQuery('');
+      setRedeemPointsInput('');
+      setSelectedRewardId(null);
+      if (!found.is_active) {
+        notify('error', t.loyalty.posInactiveWarning);
+      }
+    } catch {
+      notify('error', t.loyalty.posNotFound);
+    } finally {
+      setLoyaltyLookupLoading(false);
+    }
+  }, [loyaltyLookupLoading, loyaltyQuery, notify, t.loyalty.posInactiveWarning, t.loyalty.posNotFound]);
+
   const invoiceDateLabel = useMemo(
     () =>
       new Intl.DateTimeFormat(lang === 'ar' ? 'ar-DZ' : 'fr-FR', {
@@ -867,8 +1020,27 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
         notify('error', t.pos.openSessionWarning);
         return;
       }
-      const effectiveReceived = customReceivedCents ?? cartTotalCents;
-      if (effectiveReceived < cartTotalCents) {
+      if (loyaltyCustomer && !loyaltyCustomer.is_active) {
+        notify('error', t.loyalty.posInactiveWarning);
+        return;
+      }
+      if (
+        !selectedReward &&
+        requestedRedeemPoints > 0 &&
+        loyaltyCustomer &&
+        (requestedRedeemPoints > loyaltyCustomer.points_balance ||
+          requestedRedeemPoints < (loyaltySettings?.loyalty_min_redeem_points ?? 0))
+      ) {
+        notify(
+          'error',
+          requestedRedeemPoints > loyaltyCustomer.points_balance
+            ? `${t.loyalty.pointsBalance}: ${loyaltyCustomer.points_balance}`
+            : `${t.loyalty.posMinPointsWarning} ${loyaltySettings?.loyalty_min_redeem_points ?? 0}`
+        );
+        return;
+      }
+      const effectiveReceived = customReceivedCents ?? payableTotalCents;
+      if (effectiveReceived < payableTotalCents) {
         notify('error', 'Amount received is less than total');
         return;
       }
@@ -896,12 +1068,22 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               barcode_scanned: l.barcodeScanned,
             })),
             amount_received_cents: effectiveReceived,
+            customer_id: loyaltyCustomer?.id ?? null,
+            loyalty_reward_id:
+              loyaltyCustomer && selectedReward && effectiveRedeemPoints > 0
+                ? selectedReward.id
+                : null,
+            loyalty_points_to_redeem:
+              loyaltyCustomer && !selectedReward && effectiveRedeemPoints > 0
+                ? effectiveRedeemPoints
+                : 0,
           }),
         });
         pendingSaleIdempotencyKeyRef.current = null;
         setCart([]);
         setQtyDraft(null);
         setKeypadTarget({ type: 'barcode' });
+        clearLoyaltySelection();
         setAutoPrintReceipt(withPrint);
         setHideReceiptChangeDetails(hideChangeDetails);
         setCompletedSale(sale);
@@ -916,11 +1098,20 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     [
       activeCashSession,
       cart,
-      cartTotalCents,
+      clearLoyaltySelection,
+      effectiveRedeemPoints,
       loadProducts,
+      loyaltyCustomer,
+      loyaltySettings?.loyalty_min_redeem_points,
       notify,
+      payableTotalCents,
       refreshActiveSession,
+      requestedRedeemPoints,
+      selectedReward,
       submittingSale,
+      t.loyalty.pointsBalance,
+      t.loyalty.posInactiveWarning,
+      t.loyalty.posMinPointsWarning,
       t.pos.openSessionWarning,
     ]
   );
@@ -929,8 +1120,9 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     setCart([]);
     setQtyDraft(null);
     setKeypadTarget({ type: 'barcode' });
+    clearLoyaltySelection();
     searchInputRef.current?.focus();
-  }, []);
+  }, [clearLoyaltySelection]);
 
   const handleHoldInvoice = useCallback(() => {
     if (cart.length === 0 || submittingSale) return;
@@ -1036,7 +1228,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           }
           return;
         }
-        executeSale(false, cartTotalCents, true);
+        executeSale(false, payableTotalCents, true);
         return;
       }
       if (e.key === 'F9') {
@@ -1048,7 +1240,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           searchInputRef.current?.focus();
           return;
         }
-        executeSale(true, cartTotalCents, false);
+        executeSale(true, payableTotalCents, false);
         return;
       }
 
@@ -1077,7 +1269,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     autoPrintReceipt,
     cart,
     cart.length,
-    cartTotalCents,
+    payableTotalCents,
     completedSale,
     executeSale,
     focusBarcodeInput,
@@ -1931,13 +2123,158 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
             data-tour="pos-checkout-actions"
             className="shrink-0 bg-white px-4 py-2.5 space-y-2"
           >
+            {/* Compact Loyalty Card & Points Panel */}
+            {loyaltySettings?.loyalty_enabled !== false && (
+              <div className="rounded-lg border border-[#D8E3F1] bg-slate-50/80 px-3 py-2 space-y-1.5">
+                {!loyaltyCustomer ? (
+                  <div className="flex items-center gap-1.5">
+                    <CreditCard className="h-4 w-4 text-emerald-700 shrink-0" />
+                    <input
+                      type="text"
+                      value={loyaltyQuery}
+                      onChange={(e) => setLoyaltyQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleLoyaltyLookup();
+                        }
+                      }}
+                      placeholder={t.loyalty.posCardPlaceholder}
+                      className="flex-1 min-w-0 rounded-md border border-[#D8E3F1] bg-white px-2.5 py-1 text-xs focus:border-emerald-600 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={loyaltyLookupLoading || !loyaltyQuery.trim()}
+                      onClick={() => void handleLoyaltyLookup()}
+                      className="rounded-md bg-[#102D55] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#174A83] disabled:opacity-40 whitespace-nowrap"
+                    >
+                      {t.loyalty.posFindCustomer}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Award className="h-4 w-4 text-emerald-700 shrink-0" />
+                        <span className="font-bold text-[#102D55] truncate">
+                          {loyaltyCustomer.full_name}
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500 hidden sm:inline">
+                          {loyaltyCustomer.card_number}
+                        </span>
+                        <span className="rounded bg-emerald-100 border border-emerald-200 px-1.5 py-0.5 font-mono text-[10px] font-extrabold text-emerald-800 whitespace-nowrap">
+                          {loyaltyCustomer.points_balance} {t.loyalty.points}
+                        </span>
+                        {!loyaltyCustomer.is_active && (
+                          <span className="rounded bg-red-100 border border-red-200 px-1.5 py-0.5 text-[10px] font-bold text-red-700">
+                            {t.loyalty.inactive}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={clearLoyaltySelection}
+                        className="rounded p-0.5 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                        title={t.loyalty.posClearCustomer}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    {loyaltyCustomer.is_active === 1 && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                          <span>
+                            {t.loyalty.posEligibleAmount}:{' '}
+                            <strong className="font-mono text-slate-800">
+                              {formatDZD(eligibleSubtotalCents, lang, currency)}
+                            </strong>
+                          </span>
+                          {loyaltySettings?.loyalty_allow_earn && (
+                            <span className="text-emerald-700 font-semibold">
+                              {t.loyalty.posEstimatedEarn}:{' '}
+                              <strong className="font-mono">+{estimatedEarnedPoints}</strong>
+                            </span>
+                          )}
+                        </div>
+
+                        {loyaltySettings?.loyalty_allow_redeem && loyaltyCustomer.points_balance > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {loyaltyRewards.length > 0 && (
+                              <select
+                                value={selectedRewardId ?? ''}
+                                onChange={(e) => {
+                                  const next = e.target.value ? Number(e.target.value) : null;
+                                  setSelectedRewardId(next);
+                                  if (next !== null) setRedeemPointsInput('');
+                                }}
+                                className="rounded-md border border-[#D8E3F1] bg-white px-1.5 py-0.5 text-[11px] text-slate-800 max-w-[165px]"
+                              >
+                                <option value="">{t.loyalty.posNoReward}</option>
+                                {loyaltyRewards.map((r) => {
+                                  const canAfford = loyaltyCustomer.points_balance >= r.points_cost;
+                                  return (
+                                    <option key={r.id} value={r.id} disabled={!canAfford}>
+                                      {(lang === 'ar' ? r.name_ar : r.name_fr)} ({r.points_cost}{' '}
+                                      {t.loyalty.points} → -{formatDZD(r.discount_cents, lang, currency)})
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                            )}
+
+                            {(loyaltySettings.loyalty_point_value_cents ?? 0) > 0 ? (
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                disabled={selectedRewardId !== null}
+                                value={redeemPointsInput}
+                                onChange={(e) =>
+                                  setRedeemPointsInput(e.target.value.replace(/[^\d]/g, ''))
+                                }
+                                placeholder={t.loyalty.posPointsToUse}
+                                className="w-24 rounded-md border border-[#D8E3F1] bg-white px-2 py-0.5 font-mono text-[11px] text-slate-800 disabled:bg-slate-100"
+                              />
+                            ) : (
+                              loyaltyRewards.length === 0 && (
+                                <span className="text-[10px] text-amber-700">
+                                  {t.loyalty.posPointValueUnset}
+                                </span>
+                              )
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {loyaltyDiscountCents > 0 && (
+                      <div className="flex items-center justify-between border-t border-slate-200 pt-1 text-[11px]">
+                        <span className="text-slate-500">
+                          {t.loyalty.posSubtotal}:{' '}
+                          <span className="font-mono font-semibold text-slate-700">
+                            {formatDZD(cartTotalCents, lang, currency)}
+                          </span>
+                        </span>
+                        <span className="font-bold text-emerald-700">
+                          {t.loyalty.posDiscountApplied} (-{effectiveRedeemPoints} {t.loyalty.points}):{' '}
+                          <span className="font-mono">
+                            -{formatDZD(loyaltyDiscountCents, lang, currency)}
+                          </span>
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* Very Large, Prominent Green Grand Total Banner (Alone) */}
             <div className="rounded-xl bg-[#00875A] px-5 py-3.5 flex items-center justify-between gap-3 text-white shadow-sm">
               <span className="text-lg xl:text-xl font-black uppercase tracking-wide text-emerald-50">
                 {t.total}
               </span>
               <span className="font-mono text-3xl sm:text-4xl xl:text-[42px] font-black tracking-tight text-white tabular-nums leading-none">
-                {formatDZD(cartTotalCents, lang, currency)}
+                {formatDZD(payableTotalCents, lang, currency)}
               </span>
             </div>
 
@@ -1948,7 +2285,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                 type="button"
                 title={t.pos.sellWithPrint}
                 disabled={cart.length === 0 || !activeCashSession || submittingSale}
-                onClick={() => executeSale(true, cartTotalCents, false)}
+                onClick={() => executeSale(true, payableTotalCents, false)}
                 className="h-9 inline-flex items-center justify-center gap-1 rounded-lg bg-purple-700 px-2 py-1.5 text-xs font-bold text-white hover:bg-purple-800 active:scale-[0.99] disabled:opacity-45 transition-colors shadow-2xs whitespace-nowrap cursor-pointer"
               >
                 <Printer className="h-3.5 w-3.5 shrink-0" />
@@ -1963,7 +2300,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                 type="button"
                 title={t.pos.sellWithoutPrint}
                 disabled={cart.length === 0 || !activeCashSession || submittingSale}
-                onClick={() => executeSale(false, cartTotalCents, true)}
+                onClick={() => executeSale(false, payableTotalCents, true)}
                 className="h-9 inline-flex items-center justify-center gap-1 rounded-lg bg-[#174A83] px-2 py-1.5 text-xs font-bold text-white hover:bg-[#102D55] active:scale-[0.99] disabled:opacity-45 transition-colors shadow-2xs whitespace-nowrap cursor-pointer"
               >
                 <Banknote className="h-3.5 w-3.5 shrink-0" />

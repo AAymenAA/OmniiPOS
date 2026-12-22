@@ -137,6 +137,11 @@ export const ThermalReceiptModal: React.FC<ThermalReceiptModalProps> = ({
               <div className="mt-1 font-semibold">
                 {isReturn ? t.receipt.returnTitle : t.receipt.title}
               </div>
+              {sale?.status === 'voided' && (
+                <div className="mt-1 inline-block rounded border border-rose-600 px-2 py-0.5 text-[11px] font-bold text-rose-700">
+                  {t.loyalty.voidedBadge}
+                </div>
+              )}
             </div>
 
             <div className="space-y-1 border-b border-dashed border-slate-400 pb-2 mb-2 text-[11px]">
@@ -154,6 +159,20 @@ export const ThermalReceiptModal: React.FC<ThermalReceiptModalProps> = ({
                 <span>{t.receipt.cashier}:</span>
                 <span>{sale ? sale.cashier_name_snapshot : returnInvoice?.user_name_snapshot}</span>
               </div>
+              {(sale?.customer_name_snapshot || returnInvoice?.customer_name_snapshot) && (
+                <div className="flex justify-between">
+                  <span>{t.loyalty.receiptCustomer}:</span>
+                  <span className="font-semibold">
+                    {sale ? sale.customer_name_snapshot : returnInvoice?.customer_name_snapshot}
+                  </span>
+                </div>
+              )}
+              {sale?.customer_card_number_snapshot && (
+                <div className="flex justify-between">
+                  <span>{t.loyalty.receiptCard}:</span>
+                  <span className="font-mono" dir="ltr">{sale.customer_card_number_snapshot}</span>
+                </div>
+              )}
             </div>
 
             <div className="border-b border-dashed border-slate-400 pb-2 mb-2">
@@ -219,6 +238,22 @@ export const ThermalReceiptModal: React.FC<ThermalReceiptModalProps> = ({
             </div>
 
             <div className="space-y-1 text-[11px]">
+              {sale && Number(sale.loyalty_discount_cents || 0) > 0 && (
+                <>
+                  <div className="flex justify-between">
+                    <span>{t.loyalty.receiptSubtotal}:</span>
+                    <span className="tabular-nums">
+                      {formatDZD(Number(sale.subtotal_cents || sale.total_cents + Number(sale.loyalty_discount_cents || 0)), lang, currency)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-emerald-700 font-semibold">
+                    <span>{t.loyalty.receiptDiscount}:</span>
+                    <span className="tabular-nums">
+                      -{formatDZD(Number(sale.loyalty_discount_cents || 0), lang, currency)}
+                    </span>
+                  </div>
+                </>
+              )}
               <div className="flex justify-between text-sm font-bold">
                 <span>{t.total}:</span>
                 <span className="tabular-nums">
@@ -232,6 +267,40 @@ export const ThermalReceiptModal: React.FC<ThermalReceiptModalProps> = ({
                     <span>{t.receipt.cashOnly}</span>
                   </div>
                 </>
+              )}
+              {sale && sale.customer_id && (
+                <div className="mt-2 pt-2 border-t border-dashed border-slate-400 space-y-0.5 text-[11px]">
+                  {Number(sale.loyalty_points_redeemed || 0) > 0 && (
+                    <div className="flex justify-between">
+                      <span>{t.loyalty.receiptPointsRedeemed}:</span>
+                      <span className="font-semibold tabular-nums" dir="ltr">
+                        -{sale.loyalty_points_redeemed} {t.loyalty.points}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex justify-between">
+                    <span>{t.loyalty.receiptPointsEarned}:</span>
+                    <span className="font-semibold tabular-nums" dir="ltr">
+                      +{Number(sale.loyalty_points_earned || 0)} {t.loyalty.points}
+                    </span>
+                  </div>
+                  {sale.loyalty_points_balance_after !== null && sale.loyalty_points_balance_after !== undefined && (
+                    <div className="flex justify-between font-bold">
+                      <span>{t.loyalty.receiptPointsBalance}:</span>
+                      <span className="tabular-nums">
+                        {sale.loyalty_points_balance_after} {t.loyalty.points}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+              {returnInvoice && Number(returnInvoice.loyalty_points_reversed || 0) > 0 && (
+                <div className="mt-2 pt-2 border-t border-dashed border-slate-400 flex justify-between text-[11px] font-bold">
+                  <span>{t.loyalty.receiptPointsReversed}:</span>
+                  <span className="tabular-nums" dir="ltr">
+                    -{returnInvoice.loyalty_points_reversed} {t.loyalty.points}
+                  </span>
+                </div>
               )}
             </div>
 

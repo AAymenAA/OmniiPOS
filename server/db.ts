@@ -22,6 +22,12 @@ export const DEFAULT_SETTINGS: ApplicationSettings = {
   purchase_prefix: 'ACH',
   auto_backup_enabled: 'true',
   auto_backup_interval_hours: '24',
+  loyalty_enabled: 'true',
+  loyalty_earn_amount_dzd: '100',
+  loyalty_min_redeem_points: '0',
+  loyalty_point_value_cents: '0',
+  loyalty_allow_earn: 'true',
+  loyalty_allow_redeem: 'true',
   github_repo: 'AAymenAA/OmniiPOS',
   github_branch: 'main',
   github_installed_sha: '',
@@ -438,11 +444,90 @@ export function initializeSchema(db: DatabaseSync): void {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_box_tx_closing_unique
       ON cash_box_transactions(source_type, source_id)
       WHERE tx_type = 'cashier_closing_deposit' AND source_type = 'cash_session' AND source_id IS NOT NULL;
+
+    CREATE TABLE IF NOT EXISTS loyalty_customers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      full_name TEXT NOT NULL,
+      phone TEXT NOT NULL UNIQUE,
+      address TEXT,
+      card_number TEXT NOT NULL UNIQUE,
+      card_barcode TEXT NOT NULL UNIQUE,
+      points_balance INTEGER NOT NULL DEFAULT 0 CHECK(points_balance >= 0),
+      total_points_earned INTEGER NOT NULL DEFAULT 0 CHECK(total_points_earned >= 0),
+      total_points_redeemed INTEGER NOT NULL DEFAULT 0 CHECK(total_points_redeemed >= 0),
+      is_active INTEGER NOT NULL DEFAULT 1,
+      notes TEXT,
+      registered_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_loyalty_customers_phone ON loyalty_customers(phone);
+    CREATE INDEX IF NOT EXISTS idx_loyalty_customers_card_number ON loyalty_customers(card_number);
+    CREATE INDEX IF NOT EXISTS idx_loyalty_customers_barcode ON loyalty_customers(card_barcode);
+    CREATE INDEX IF NOT EXISTS idx_loyalty_customers_active_name ON loyalty_customers(is_active, full_name);
+
+    CREATE TABLE IF NOT EXISTS loyalty_rewards (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name_fr TEXT NOT NULL,
+      name_ar TEXT NOT NULL,
+      description TEXT,
+      points_cost INTEGER NOT NULL CHECK(points_cost > 0),
+      discount_cents INTEGER NOT NULL DEFAULT 0 CHECK(discount_cents >= 0),
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS loyalty_transactions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      customer_id INTEGER NOT NULL REFERENCES loyalty_customers(id) ON DELETE CASCADE,
+      tx_type TEXT NOT NULL CHECK(tx_type IN (
+        'earn',
+        'redeem',
+        'return_reversal',
+        'sale_void_reversal',
+        'sale_void_redeem_restore',
+        'manual_adjust',
+        'card_reissue'
+      )),
+      points_delta INTEGER NOT NULL,
+      balance_before INTEGER NOT NULL CHECK(balance_before >= 0),
+      balance_after INTEGER NOT NULL CHECK(balance_after >= 0),
+      eligible_amount_cents INTEGER NOT NULL DEFAULT 0,
+      discount_cents INTEGER NOT NULL DEFAULT 0,
+      sale_id INTEGER REFERENCES sales(id) ON DELETE SET NULL,
+      return_invoice_id INTEGER REFERENCES return_invoices(id) ON DELETE SET NULL,
+      reward_id INTEGER REFERENCES loyalty_rewards(id) ON DELETE SET NULL,
+      reference_label TEXT,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      user_name_snapshot TEXT NOT NULL,
+      notes TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_loyalty_tx_customer ON loyalty_transactions(customer_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_loyalty_tx_sale ON loyalty_transactions(sale_id);
+    CREATE INDEX IF NOT EXISTS idx_loyalty_tx_return ON loyalty_transactions(return_invoice_id);
+    CREATE INDEX IF NOT EXISTS idx_loyalty_tx_created ON loyalty_transactions(created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_loyalty_tx_sale_earn_unique
+      ON loyalty_transactions(sale_id) WHERE tx_type = 'earn' AND sale_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_loyalty_tx_sale_redeem_unique
+      ON loyalty_transactions(sale_id) WHERE tx_type = 'redeem' AND sale_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_loyalty_tx_sale_void_unique
+      ON loyalty_transactions(sale_id) WHERE tx_type = 'sale_void_reversal' AND sale_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_loyalty_tx_sale_void_restore_unique
+      ON loyalty_transactions(sale_id) WHERE tx_type = 'sale_void_redeem_restore' AND sale_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_loyalty_tx_return_unique
+      ON loyalty_transactions(return_invoice_id) WHERE tx_type = 'return_reversal' AND return_invoice_id IS NOT NULL;
   `);
 
   const productColumns = db.prepare('PRAGMA table_info(products)').all() as Array<{ name: string }>;
   if (!productColumns.some((col) => col.name === 'is_favorite')) {
     db.exec('ALTER TABLE products ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!productColumns.some((col) => col.name === 'loyalty_enabled')) {
+    db.exec('ALTER TABLE products ADD COLUMN loyalty_enabled INTEGER NOT NULL DEFAULT 1;');
   }
 
   const cashColumns = db.prepare('PRAGMA table_info(cash_sessions)').all() as Array<{ name: string }>;
@@ -484,6 +569,48 @@ export function initializeSchema(db: DatabaseSync): void {
   if (!saleColumns.some((col) => col.name === 'idempotency_key')) {
     db.exec('ALTER TABLE sales ADD COLUMN idempotency_key TEXT;');
   }
+  if (!saleColumns.some((col) => col.name === 'customer_id')) {
+    db.exec('ALTER TABLE sales ADD COLUMN customer_id INTEGER REFERENCES loyalty_customers(id) ON DELETE SET NULL;');
+  }
+  if (!saleColumns.some((col) => col.name === 'customer_name_snapshot')) {
+    db.exec('ALTER TABLE sales ADD COLUMN customer_name_snapshot TEXT;');
+  }
+  if (!saleColumns.some((col) => col.name === 'customer_card_number_snapshot')) {
+    db.exec('ALTER TABLE sales ADD COLUMN customer_card_number_snapshot TEXT;');
+  }
+  if (!saleColumns.some((col) => col.name === 'subtotal_cents')) {
+    db.exec('ALTER TABLE sales ADD COLUMN subtotal_cents INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!saleColumns.some((col) => col.name === 'loyalty_eligible_cents')) {
+    db.exec('ALTER TABLE sales ADD COLUMN loyalty_eligible_cents INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!saleColumns.some((col) => col.name === 'loyalty_points_earned')) {
+    db.exec('ALTER TABLE sales ADD COLUMN loyalty_points_earned INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!saleColumns.some((col) => col.name === 'loyalty_points_redeemed')) {
+    db.exec('ALTER TABLE sales ADD COLUMN loyalty_points_redeemed INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!saleColumns.some((col) => col.name === 'loyalty_discount_cents')) {
+    db.exec('ALTER TABLE sales ADD COLUMN loyalty_discount_cents INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!saleColumns.some((col) => col.name === 'loyalty_points_balance_after')) {
+    db.exec('ALTER TABLE sales ADD COLUMN loyalty_points_balance_after INTEGER;');
+  }
+  if (!saleColumns.some((col) => col.name === 'status')) {
+    db.exec("ALTER TABLE sales ADD COLUMN status TEXT NOT NULL DEFAULT 'completed' CHECK(status IN ('completed', 'voided'));");
+  }
+  if (!saleColumns.some((col) => col.name === 'voided_at')) {
+    db.exec('ALTER TABLE sales ADD COLUMN voided_at TEXT;');
+  }
+  if (!saleColumns.some((col) => col.name === 'voided_by_user_id')) {
+    db.exec('ALTER TABLE sales ADD COLUMN voided_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;');
+  }
+  if (!saleColumns.some((col) => col.name === 'voided_by_name_snapshot')) {
+    db.exec('ALTER TABLE sales ADD COLUMN voided_by_name_snapshot TEXT;');
+  }
+  if (!saleColumns.some((col) => col.name === 'void_reason')) {
+    db.exec('ALTER TABLE sales ADD COLUMN void_reason TEXT;');
+  }
 
   const returnColumns = db.prepare('PRAGMA table_info(return_invoices)').all() as Array<{ name: string }>;
   if (!returnColumns.some((col) => col.name === 'terminal_id')) {
@@ -491,6 +618,18 @@ export function initializeSchema(db: DatabaseSync): void {
   }
   if (!returnColumns.some((col) => col.name === 'terminal_name_snapshot')) {
     db.exec("ALTER TABLE return_invoices ADD COLUMN terminal_name_snapshot TEXT NOT NULL DEFAULT 'Caisse Principale';");
+  }
+  if (!returnColumns.some((col) => col.name === 'customer_id')) {
+    db.exec('ALTER TABLE return_invoices ADD COLUMN customer_id INTEGER REFERENCES loyalty_customers(id) ON DELETE SET NULL;');
+  }
+  if (!returnColumns.some((col) => col.name === 'customer_name_snapshot')) {
+    db.exec('ALTER TABLE return_invoices ADD COLUMN customer_name_snapshot TEXT;');
+  }
+  if (!returnColumns.some((col) => col.name === 'sale_id')) {
+    db.exec('ALTER TABLE return_invoices ADD COLUMN sale_id INTEGER REFERENCES sales(id) ON DELETE SET NULL;');
+  }
+  if (!returnColumns.some((col) => col.name === 'loyalty_points_reversed')) {
+    db.exec('ALTER TABLE return_invoices ADD COLUMN loyalty_points_reversed INTEGER NOT NULL DEFAULT 0;');
   }
 
   const terminalColumns = db.prepare('PRAGMA table_info(terminals)').all() as Array<{ name: string }>;
@@ -518,6 +657,18 @@ export function initializeSchema(db: DatabaseSync): void {
   ).run('AAymenAA/OmniiPOS');
 
   migrateProductForeignKeysNullable(db);
+
+  const saleItemColumns = db.prepare('PRAGMA table_info(sale_items)').all() as Array<{ name: string }>;
+  if (!saleItemColumns.some((col) => col.name === 'loyalty_enabled_snapshot')) {
+    db.exec('ALTER TABLE sale_items ADD COLUMN loyalty_enabled_snapshot INTEGER NOT NULL DEFAULT 1;');
+  }
+  const returnItemColumns = db.prepare('PRAGMA table_info(return_items)').all() as Array<{ name: string }>;
+  if (!returnItemColumns.some((col) => col.name === 'loyalty_enabled_snapshot')) {
+    db.exec('ALTER TABLE return_items ADD COLUMN loyalty_enabled_snapshot INTEGER NOT NULL DEFAULT 1;');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_sales_customer_id ON sales(customer_id);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_sales_status ON sales(status);');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_returns_customer_id ON return_invoices(customer_id);');
 }
 
 function tableNeedsNullableProductFk(db: DatabaseSync, tableName: string): boolean {

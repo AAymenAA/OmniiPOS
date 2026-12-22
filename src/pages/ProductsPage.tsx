@@ -203,6 +203,7 @@ export const ProductsPage: React.FC = () => {
         expiration_date: form.expiration_date || null,
         is_active: form.is_active,
         is_favorite: form.is_favorite,
+        loyalty_enabled: form.loyalty_enabled,
       };
 
       if (editing) {
@@ -635,6 +636,11 @@ export const ProductsPage: React.FC = () => {
                       {Boolean(p.is_favorite) && (
                         <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-400 shrink-0" />
                       )}
+                      {p.loyalty_enabled === 0 && (
+                        <span className="rounded bg-slate-100 border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                          {t.loyalty.excludedBadge}
+                        </span>
+                      )}
                     </div>
                     <div className="text-xs text-slate-500">
                       {lang === 'ar' ? p.name_fr : p.name_ar}
@@ -1003,6 +1009,33 @@ export const ProductsPage: React.FC = () => {
                   />
                   <span>{t.active}</span>
                 </label>
+              </div>
+
+              <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                <div className="text-xs font-semibold text-slate-800">{t.loyalty.productSectionTitle}</div>
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="loyalty_enabled"
+                      checked={form.loyalty_enabled}
+                      onChange={() => setForm({ ...form, loyalty_enabled: true })}
+                      className="accent-emerald-600"
+                    />
+                    <span>{t.loyalty.productEligible}</span>
+                  </label>
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="loyalty_enabled"
+                      checked={!form.loyalty_enabled}
+                      onChange={() => setForm({ ...form, loyalty_enabled: false })}
+                      className="accent-amber-600"
+                    />
+                    <span>{t.loyalty.productExcluded}</span>
+                  </label>
+                </div>
+                <p className="text-[11px] text-slate-500">{t.loyalty.productHint}</p>
               </div>
 
               {form.has_pack && (

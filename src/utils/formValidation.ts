@@ -21,6 +21,7 @@ export interface ProductFormState {
   expiration_date: string;
   is_active: boolean;
   is_favorite: boolean;
+  loyalty_enabled: boolean;
 }
 
 export function createEmptyProductForm(): ProductFormState {
@@ -43,6 +44,7 @@ export function createEmptyProductForm(): ProductFormState {
     expiration_date: '',
     is_active: true,
     is_favorite: false,
+    loyalty_enabled: true,
   };
 }
 
@@ -67,6 +69,7 @@ export function createEditProductForm(p: Product): ProductFormState {
     expiration_date: p.expiration_date || '',
     is_active: Boolean(p.is_active),
     is_favorite: Boolean(p.is_favorite),
+    loyalty_enabled: p.loyalty_enabled === 0 ? false : true,
   };
 }
 
