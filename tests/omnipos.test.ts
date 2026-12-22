@@ -3427,6 +3427,8 @@ test('OmniPOS WebSocket /ws real-time LAN sync & LAN CORS origin whitelist', asy
   assert.equal(isAllowedLanOrigin('http://10.0.0.15:3000'), true);
   assert.equal(isAllowedLanOrigin('http://172.16.4.10:3000'), true);
   assert.equal(isAllowedLanOrigin('http://169.254.12.34:3000'), true);
+  assert.equal(isAllowedLanOrigin('http://100.110.65.11:3000'), true);
+  assert.equal(isAllowedLanOrigin('http://100.128.0.1:3000'), false);
   assert.equal(isAllowedLanOrigin('http://caisse-serveur.local:3000'), true);
   assert.equal(isAllowedLanOrigin('http://localhost:3000'), true);
   assert.equal(isAllowedLanOrigin('https://evil.example.com'), false);
