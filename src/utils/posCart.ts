@@ -67,6 +67,191 @@ export function calculateTieredLinePricing(
   };
 }
 
+export function parseDiscountTimestampMs(raw?: string | null): number | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  // Support 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM:SS', 'YYYY-MM-DDTHH:MM', ISO UTC
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const [y, m, d] = trimmed.split('-').map(Number);
+    return new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+  }
+  const normalized = trimmed.replace(' ', 'T');
+  const parsed = new Date(normalized).getTime();
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function getProductDiscountStatus(
+  discount: {
+    is_active: number;
+    starts_at: string;
+    ends_at: string | null;
+    max_quantity: number | null;
+    used_quantity: number;
+  },
+  nowMs = Date.now()
+): 'active' | 'scheduled' | 'expired' | 'exhausted' | 'paused' {
+  if (Number(discount.is_active) !== 1) return 'paused';
+  if (
+    discount.max_quantity !== null &&
+    discount.max_quantity !== undefined &&
+    Number(discount.max_quantity) > 0 &&
+    Number(discount.used_quantity) + 1e-9 >= Number(discount.max_quantity)
+  ) {
+    return 'exhausted';
+  }
+  const startMs = parseDiscountTimestampMs(discount.starts_at);
+  if (startMs !== null && nowMs < startMs) return 'scheduled';
+  if (discount.ends_at) {
+    const endMs = parseDiscountTimestampMs(discount.ends_at);
+    if (endMs !== null && nowMs > endMs) return 'expired';
+  }
+  return 'active';
+}
+
+export function computeDiscountedUnitPriceCents(
+  normalUnitPriceCents: number,
+  discount: { discount_type: 'percentage' | 'fixed_amount'; discount_value: number }
+): { discountedUnitPriceCents: number; discountPerUnitCents: number } {
+  const base = Math.max(0, Math.round(Number(normalUnitPriceCents || 0)));
+  const val = Number(discount.discount_value || 0);
+  if (val <= 0 || base <= 0) {
+    return { discountedUnitPriceCents: base, discountPerUnitCents: 0 };
+  }
+  let discountPerUnit = 0;
+  if (discount.discount_type === 'percentage') {
+    const pct = Math.min(100, Math.max(0, val));
+    discountPerUnit = Math.round(base * (pct / 100));
+  } else {
+    discountPerUnit = Math.round(val);
+  }
+  discountPerUnit = Math.min(base, Math.max(0, discountPerUnit));
+  return {
+    discountedUnitPriceCents: Math.max(0, base - discountPerUnit),
+    discountPerUnitCents: discountPerUnit,
+  };
+}
+
+export function formatDiscountLabel(discount: {
+  discount_type: 'percentage' | 'fixed_amount';
+  discount_value: number;
+}, currency = 'DZD'): string {
+  if (discount.discount_type === 'percentage') {
+    const pct = Number(discount.discount_value || 0);
+    return `-${Number.isInteger(pct) ? pct : pct.toFixed(1).replace(/\.0$/, '')}%`;
+  }
+  const dzd = Number(discount.discount_value || 0) / 100;
+  return `-${Number.isInteger(dzd) ? dzd : dzd.toFixed(2).replace(/\.?0+$/, '')} ${currency}`;
+}
+
+export interface EffectiveLinePricing extends TieredLinePricing {
+  originalLineTotalCents: number;
+  effectiveUnitPriceCents: number;
+  discountAmountCents: number;
+  discountedQty: number;
+  regularQty: number;
+  remainingPromoQtyAfterLine: number | null;
+  discountId: number | null;
+  discountLabel: string | null;
+  hasActiveDiscount: boolean;
+}
+
+export function calculateEffectiveLinePricing(
+  product: Pick<
+    Product,
+    | 'has_pack'
+    | 'units_per_pack'
+    | 'unit_selling_price_cents'
+    | 'pack_selling_price_cents'
+    | 'active_discount'
+  >,
+  qty: number,
+  nowMs = Date.now(),
+  currency = 'DZD'
+): EffectiveLinePricing {
+  const base = calculateTieredLinePricing(product, qty);
+  const disc = product.active_discount;
+  if (!disc || base.qty <= 0 || getProductDiscountStatus(disc, nowMs) !== 'active') {
+    return {
+      ...base,
+      originalLineTotalCents: base.lineTotalCents,
+      effectiveUnitPriceCents: base.unitPriceCents,
+      discountAmountCents: 0,
+      discountedQty: 0,
+      regularQty: base.qty,
+      remainingPromoQtyAfterLine: null,
+      discountId: null,
+      discountLabel: null,
+      hasActiveDiscount: false,
+    };
+  }
+
+  const maxQty =
+    disc.max_quantity !== null && disc.max_quantity !== undefined && Number(disc.max_quantity) > 0
+      ? Number(disc.max_quantity)
+      : null;
+  const remainingBefore =
+    maxQty !== null ? Math.max(0, Math.round((maxQty - Number(disc.used_quantity || 0)) * 1000) / 1000) : null;
+  const eligibleQty =
+    remainingBefore !== null ? Math.min(base.qty, remainingBefore) : base.qty;
+  const regularQty = Math.max(0, Math.round((base.qty - eligibleQty) * 1000) / 1000);
+
+  if (eligibleQty <= 0) {
+    return {
+      ...base,
+      originalLineTotalCents: base.lineTotalCents,
+      effectiveUnitPriceCents: base.unitPriceCents,
+      discountAmountCents: 0,
+      discountedQty: 0,
+      regularQty: base.qty,
+      remainingPromoQtyAfterLine: 0,
+      discountId: null,
+      discountLabel: null,
+      hasActiveDiscount: false,
+    };
+  }
+
+  const { discountedUnitPriceCents } = computeDiscountedUnitPriceCents(base.unitPriceCents, disc);
+  const promoLineTotalCents =
+    Math.round(eligibleQty * discountedUnitPriceCents) +
+    Math.round(regularQty * base.unitPriceCents);
+
+  // Never charge MORE than tiered pack pricing when a product has both pack tier and promo
+  if (promoLineTotalCents >= base.lineTotalCents) {
+    return {
+      ...base,
+      originalLineTotalCents: base.lineTotalCents,
+      effectiveUnitPriceCents: base.unitPriceCents,
+      discountAmountCents: 0,
+      discountedQty: 0,
+      regularQty: base.qty,
+      remainingPromoQtyAfterLine: remainingBefore,
+      discountId: null,
+      discountLabel: null,
+      hasActiveDiscount: false,
+    };
+  }
+
+  const discountAmountCents = base.lineTotalCents - promoLineTotalCents;
+  return {
+    ...base,
+    lineTotalCents: promoLineTotalCents,
+    originalLineTotalCents: base.lineTotalCents,
+    effectiveUnitPriceCents: discountedUnitPriceCents,
+    discountAmountCents,
+    discountedQty: eligibleQty,
+    regularQty,
+    remainingPromoQtyAfterLine:
+      remainingBefore !== null
+        ? Math.max(0, Math.round((remainingBefore - eligibleQty) * 1000) / 1000)
+        : null,
+    discountId: disc.id,
+    discountLabel: formatDiscountLabel(disc, currency),
+    hasActiveDiscount: true,
+    hasPackPricing: false,
+  };
+}
+
 export interface ProductCategoryGroup {
   categoryKey: string;
   categoryId: number | null;

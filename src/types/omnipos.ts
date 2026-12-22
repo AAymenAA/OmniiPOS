@@ -71,6 +71,39 @@ export interface Product {
   is_active: number;
   is_favorite?: number;
   loyalty_enabled?: number;
+  active_discount?: ProductDiscountSummary | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type DiscountType = 'percentage' | 'fixed_amount';
+export type DiscountStatus = 'active' | 'scheduled' | 'expired' | 'exhausted' | 'paused';
+
+export interface ProductDiscountSummary {
+  id: number;
+  product_id: number;
+  name: string | null;
+  discount_type: DiscountType;
+  discount_value: number;
+  starts_at: string;
+  ends_at: string | null;
+  max_quantity: number | null;
+  used_quantity: number;
+  is_active: number;
+}
+
+export interface ProductDiscount extends ProductDiscountSummary {
+  product_name_fr?: string;
+  product_name_ar?: string;
+  unit_barcode?: string | null;
+  unit_selling_price_cents?: number;
+  stock_qty?: number;
+  discounted_unit_price_cents?: number;
+  remaining_quantity?: number | null;
+  status?: DiscountStatus;
+  notes: string | null;
+  created_by_user_id: number | null;
+  created_by_name_snapshot: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -218,6 +251,11 @@ export interface SaleItem {
   unit_cost_cents_snapshot: number;
   line_total_cents: number;
   loyalty_enabled_snapshot?: number;
+  discount_id?: number | null;
+  original_unit_price_cents?: number;
+  discounted_qty?: number;
+  discount_amount_cents?: number;
+  discount_label_snapshot?: string | null;
 }
 
 export interface SaleInvoice {
@@ -232,6 +270,7 @@ export interface SaleInvoice {
   customer_name_snapshot?: string | null;
   customer_card_number_snapshot?: string | null;
   subtotal_cents?: number;
+  promo_discount_cents?: number;
   loyalty_eligible_cents?: number;
   loyalty_points_earned?: number;
   loyalty_points_redeemed?: number;
@@ -945,6 +984,7 @@ export type RealtimeEventType =
   | 'sale:voided'
   | 'return:created'
   | 'product:changed'
+  | 'discount:changed'
   | 'purchase:changed'
   | 'expense:changed'
   | 'supplier:changed'

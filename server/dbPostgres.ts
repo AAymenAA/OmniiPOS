@@ -533,6 +533,27 @@ const PG_SCHEMA_SQL = `
 
   CREATE INDEX IF NOT EXISTS idx_salary_pay_user_period ON employee_salary_payments(user_id, period_month);
   CREATE INDEX IF NOT EXISTS idx_salary_pay_period ON employee_salary_payments(period_month, payment_date DESC);
+
+  CREATE TABLE IF NOT EXISTS product_discounts (
+    id SERIAL PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    name TEXT,
+    discount_type TEXT NOT NULL CHECK(discount_type IN ('percentage', 'fixed_amount')),
+    discount_value DOUBLE PRECISION NOT NULL CHECK(discount_value > 0),
+    starts_at TEXT NOT NULL,
+    ends_at TEXT,
+    max_quantity DOUBLE PRECISION,
+    used_quantity DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK(used_quantity >= 0),
+    is_active INTEGER NOT NULL DEFAULT 1,
+    notes TEXT,
+    created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_by_name_snapshot TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_product_discounts_product_active ON product_discounts(product_id, is_active);
+  CREATE INDEX IF NOT EXISTS idx_product_discounts_ends_at ON product_discounts(ends_at);
 `;
 
 export function getPostgresSchemaSql(): string {
@@ -611,7 +632,25 @@ export async function initializePostgresSchema(client: DbClient): Promise<void> 
     'ALTER TABLE sales ADD COLUMN IF NOT EXISTS void_reason TEXT;'
   );
   await client.exec(
+    'ALTER TABLE sales ADD COLUMN IF NOT EXISTS promo_discount_cents BIGINT NOT NULL DEFAULT 0;'
+  );
+  await client.exec(
     'ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS loyalty_enabled_snapshot INTEGER NOT NULL DEFAULT 1;'
+  );
+  await client.exec(
+    'ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS discount_id INTEGER REFERENCES product_discounts(id) ON DELETE SET NULL;'
+  );
+  await client.exec(
+    'ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS original_unit_price_cents BIGINT NOT NULL DEFAULT 0;'
+  );
+  await client.exec(
+    'ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS discounted_qty DOUBLE PRECISION NOT NULL DEFAULT 0;'
+  );
+  await client.exec(
+    'ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS discount_amount_cents BIGINT NOT NULL DEFAULT 0;'
+  );
+  await client.exec(
+    'ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS discount_label_snapshot TEXT;'
   );
   await client.exec(
     'ALTER TABLE return_invoices ADD COLUMN IF NOT EXISTS customer_id INTEGER REFERENCES loyalty_customers(id) ON DELETE SET NULL;'
@@ -758,6 +797,7 @@ export const OMNIPOS_TABLES_IN_ORDER = [
   'categories',
   'products',
   'product_barcodes',
+  'product_discounts',
   'suppliers',
   'loyalty_customers',
   'loyalty_rewards',
@@ -792,6 +832,7 @@ export const SERIAL_TABLES = [
   'categories',
   'products',
   'product_barcodes',
+  'product_discounts',
   'suppliers',
   'loyalty_customers',
   'loyalty_rewards',

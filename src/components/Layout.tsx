@@ -28,6 +28,7 @@ import {
   Settings,
   ShoppingCart,
   Sun,
+  Tag,
   Truck,
   UserCheck,
   Users,
@@ -46,6 +47,7 @@ export type NavPage =
   | 'pos'
   | 'invoices'
   | 'products'
+  | 'discounts'
   | 'inventory'
   | 'returns'
   | 'suppliers'
@@ -128,6 +130,7 @@ export const Layout: React.FC<LayoutProps> = ({ currentPage, onNavigate, childre
     { key: 'pos', label: t.nav.pos, icon: ShoppingCart, perm: 'pos.sell' },
     { key: 'invoices', label: t.nav.invoices, icon: Receipt, perm: 'invoices.view' },
     { key: 'products', label: t.nav.products, icon: Package, perm: 'products.view' },
+    { key: 'discounts', label: t.nav.discounts, icon: Tag, perm: 'products.view' },
     { key: 'inventory', label: t.nav.inventory, icon: Boxes, perm: 'inventory.view' },
     { key: 'returns', label: t.nav.returns, icon: RotateCcw, perm: 'returns.view' },
     { key: 'suppliers', label: t.nav.suppliers, icon: Truck, perm: 'suppliers.view' },

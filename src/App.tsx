@@ -5,6 +5,7 @@ import { AuthScreen } from './pages/AuthScreen';
 import { CashBoxesPage } from './pages/CashBoxesPage';
 import { CashRegisterPage } from './pages/CashRegisterPage';
 import { DashboardPage } from './pages/DashboardPage';
+import { DiscountsPage } from './pages/DiscountsPage';
 import { ExpensesPage } from './pages/ExpensesPage';
 import { InventoryPage } from './pages/InventoryPage';
 import { InvoicesPage } from './pages/InvoicesPage';
@@ -119,6 +120,8 @@ const OmniPOSRouter: React.FC = () => {
         return <InvoicesPage />;
       case 'products':
         return <ProductsPage />;
+      case 'discounts':
+        return <DiscountsPage />;
       case 'inventory':
         return <InventoryPage />;
       case 'returns':

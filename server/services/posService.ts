@@ -15,6 +15,8 @@ import type {
   CsvImportError,
   CsvImportResult,
   DashboardTerminalStat,
+  DiscountStatus,
+  DiscountType,
   EmployeeAttendanceRecord,
   EmployeeMonthlyReportResponse,
   EmployeePayrollAdjustment,
@@ -39,6 +41,8 @@ import type {
   PayrollPaymentSource,
   PayrollSettingsPayload,
   Product,
+  ProductDiscount,
+  ProductDiscountSummary,
   ProductRequest,
   StockMovement,
   StockMovementType,
@@ -47,7 +51,11 @@ import type {
   UserRole,
 } from '../../src/types/omnipos.ts';
 import { parseProductCsv } from '../../src/utils/csvProducts.ts';
-import { calculateTieredLinePricing } from '../../src/utils/posCart.ts';
+import {
+  calculateEffectiveLinePricing,
+  computeDiscountedUnitPriceCents,
+  getProductDiscountStatus,
+} from '../../src/utils/posCart.ts';
 import { createDatabase, createRawSqliteDatabase, verifyDatabaseIntegrity } from '../db.ts';
 import { createSqliteClient, type DbClient } from '../dbClient.ts';
 import {
@@ -1164,6 +1172,81 @@ function normalizeExtraBarcodes(input: string[] | string | null | undefined): st
   return result;
 }
 
+async function getActiveDiscountsByProductIds(
+  db: DbClient,
+  productIds: number[],
+  nowMs = Date.now()
+): Promise<Map<number, ProductDiscountSummary>> {
+  const result = new Map<number, ProductDiscountSummary>();
+  if (productIds.length === 0) return result;
+  const rows = await db.all<ProductDiscountSummary>(
+    `SELECT id, product_id, name, discount_type, discount_value, starts_at, ends_at,
+            max_quantity, used_quantity, is_active
+     FROM product_discounts
+     WHERE is_active = 1
+     ORDER BY id DESC`
+  );
+  const idSet = new Set(productIds);
+  for (const row of rows) {
+    if (!idSet.has(row.product_id) || result.has(row.product_id)) continue;
+    const normalized: ProductDiscountSummary = {
+      id: Number(row.id),
+      product_id: Number(row.product_id),
+      name: row.name ?? null,
+      discount_type: row.discount_type as DiscountType,
+      discount_value: Number(row.discount_value),
+      starts_at: String(row.starts_at),
+      ends_at: row.ends_at ?? null,
+      max_quantity:
+        row.max_quantity !== null && row.max_quantity !== undefined
+          ? Number(row.max_quantity)
+          : null,
+      used_quantity: Number(row.used_quantity || 0),
+      is_active: Number(row.is_active),
+    };
+    if (getProductDiscountStatus(normalized, nowMs) === 'active') {
+      result.set(row.product_id, normalized);
+    }
+  }
+  return result;
+}
+
+async function getActiveDiscountForProduct(
+  db: DbClient,
+  productId: number,
+  nowMs = Date.now()
+): Promise<ProductDiscountSummary | null> {
+  const rows = await db.all<ProductDiscountSummary>(
+    `SELECT id, product_id, name, discount_type, discount_value, starts_at, ends_at,
+            max_quantity, used_quantity, is_active
+     FROM product_discounts
+     WHERE product_id = ? AND is_active = 1
+     ORDER BY id DESC`,
+    productId
+  );
+  for (const row of rows) {
+    const normalized: ProductDiscountSummary = {
+      id: Number(row.id),
+      product_id: Number(row.product_id),
+      name: row.name ?? null,
+      discount_type: row.discount_type as DiscountType,
+      discount_value: Number(row.discount_value),
+      starts_at: String(row.starts_at),
+      ends_at: row.ends_at ?? null,
+      max_quantity:
+        row.max_quantity !== null && row.max_quantity !== undefined
+          ? Number(row.max_quantity)
+          : null,
+      used_quantity: Number(row.used_quantity || 0),
+      is_active: Number(row.is_active),
+    };
+    if (getProductDiscountStatus(normalized, nowMs) === 'active') {
+      return normalized;
+    }
+  }
+  return null;
+}
+
 async function attachExtraBarcodes(db: DbClient, products: Product[]): Promise<Product[]> {
   if (products.length === 0) return products;
   const rows = await db.all<{ product_id: number; barcode: string }>(
@@ -1178,9 +1261,14 @@ async function attachExtraBarcodes(db: DbClient, products: Product[]): Promise<P
     }
     list.push(r.barcode);
   }
+  const activeDiscounts = await getActiveDiscountsByProductIds(
+    db,
+    products.map((p) => p.id)
+  );
   return products.map((p) => ({
     ...p,
     extra_barcodes: map.get(p.id) ?? [],
+    active_discount: activeDiscounts.get(p.id) ?? null,
   }));
 }
 
@@ -1313,6 +1401,7 @@ export async function findProductByBarcode(
     product: {
       ...row,
       extra_barcodes: await getExtraBarcodesForProduct(db, row.id),
+      active_discount: await getActiveDiscountForProduct(db, row.id),
     },
     matchedAs,
   };
@@ -1330,6 +1419,7 @@ export async function getProductById(db: DbClient, productId: number): Promise<P
   return {
     ...row,
     extra_barcodes: await getExtraBarcodesForProduct(db, row.id),
+    active_discount: await getActiveDiscountForProduct(db, row.id),
   };
 }
 
@@ -2500,9 +2590,17 @@ export async function createSale(
         lineTotalCents: number;
         barcodeScanned: string | null;
         loyaltyEnabled: number;
+        discountId: number | null;
+        originalUnitPriceCents: number | null;
+        discountedQty: number;
+        discountAmountCents: number;
+        discountLabelSnapshot: string | null;
       }> = [];
 
+      const nowMs = Date.now();
+      const currency = settings.currency || 'DZD';
       let subtotalCents = 0;
+      let promoDiscountCents = 0;
       let eligibleCents = 0;
 
       for (const item of input.items) {
@@ -2535,15 +2633,81 @@ export async function createSale(
 
         let unitPrice = product.unit_selling_price_cents;
         let lineTotal = 0;
+        let discountId: number | null = null;
+        let originalUnitPriceCents = unitPrice;
+        let discountedQty = 0;
+        let discountAmountCents = 0;
+        let discountLabelSnapshot: string | null = null;
 
         if (item.is_pack) {
           const packUnits = Math.max(1, product.units_per_pack);
           unitPrice = Number(product.pack_selling_price_cents ?? product.unit_selling_price_cents * packUnits);
+          originalUnitPriceCents = unitPrice;
           lineTotal = Math.round(qty * unitPrice);
         } else {
-          const pricing = calculateTieredLinePricing(product, qty);
-          unitPrice = pricing.unitPriceCents;
+          const activeDiscount = await getActiveDiscountForProduct(tx, product.id, nowMs);
+          let pricing = calculateEffectiveLinePricing(
+            { ...product, active_discount: activeDiscount },
+            qty,
+            nowMs,
+            currency
+          );
+
+          if (pricing.discountId && pricing.discountedQty > 0) {
+            const consumeQty = roundQty(pricing.discountedQty);
+            const upd = await tx.run(
+              `UPDATE product_discounts
+               SET used_quantity = used_quantity + ?, updated_at = ${tx.nowExpr()}
+               WHERE id = ? AND is_active = 1
+                 AND (max_quantity IS NULL OR max_quantity <= 0 OR used_quantity + ? <= max_quantity + 1e-9)`,
+              consumeQty,
+              pricing.discountId,
+              consumeQty
+            );
+            if (upd.changes !== 1) {
+              // Concurrent LAN race or quota exhausted: re-read inside tx and apply whatever remains
+              const freshDiscount = await getActiveDiscountForProduct(tx, product.id, nowMs);
+              pricing = calculateEffectiveLinePricing(
+                { ...product, active_discount: freshDiscount },
+                qty,
+                nowMs,
+                currency
+              );
+              if (pricing.discountId && pricing.discountedQty > 0) {
+                const retryQty = roundQty(pricing.discountedQty);
+                const retryUpd = await tx.run(
+                  `UPDATE product_discounts
+                   SET used_quantity = used_quantity + ?, updated_at = ${tx.nowExpr()}
+                   WHERE id = ? AND is_active = 1
+                     AND (max_quantity IS NULL OR max_quantity <= 0 OR used_quantity + ? <= max_quantity + 1e-9)`,
+                  retryQty,
+                  pricing.discountId,
+                  retryQty
+                );
+                if (retryUpd.changes !== 1) {
+                  pricing = calculateEffectiveLinePricing(
+                    { ...product, active_discount: null },
+                    qty,
+                    nowMs,
+                    currency
+                  );
+                }
+              }
+            }
+          }
+
+          unitPrice = pricing.hasActiveDiscount
+            ? pricing.effectiveUnitPriceCents
+            : pricing.unitPriceCents;
           lineTotal = pricing.lineTotalCents;
+          if (pricing.hasActiveDiscount && pricing.discountId && pricing.discountAmountCents > 0) {
+            discountId = pricing.discountId;
+            originalUnitPriceCents = pricing.unitPriceCents;
+            discountedQty = roundQty(pricing.discountedQty);
+            discountAmountCents = pricing.discountAmountCents;
+            discountLabelSnapshot = pricing.discountLabel;
+            promoDiscountCents += discountAmountCents;
+          }
         }
 
         const lineLoyaltyEnabled = product.loyalty_enabled === 0 ? 0 : 1;
@@ -2563,6 +2727,11 @@ export async function createSale(
           lineTotalCents: lineTotal,
           barcodeScanned: item.barcode_scanned ?? null,
           loyaltyEnabled: lineLoyaltyEnabled,
+          discountId,
+          originalUnitPriceCents,
+          discountedQty,
+          discountAmountCents,
+          discountLabelSnapshot,
         });
       }
 
@@ -2699,10 +2868,10 @@ export async function createSale(
           invoice_number, user_id, cashier_name_snapshot, cash_session_id,
           terminal_id, terminal_name_snapshot,
           customer_id, customer_name_snapshot, customer_card_number_snapshot,
-          subtotal_cents, loyalty_eligible_cents, loyalty_points_earned,
+          subtotal_cents, promo_discount_cents, loyalty_eligible_cents, loyalty_points_earned,
           loyalty_points_redeemed, loyalty_discount_cents, loyalty_points_balance_after,
           status, total_cents, amount_received_cents, change_cents, payment_method, idempotency_key
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, 'cash', ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, 'cash', ?)`,
         invoiceNumber,
         actor.id,
         actor.full_name,
@@ -2713,6 +2882,7 @@ export async function createSale(
         customer ? customer.full_name : null,
         customer ? customer.card_number : null,
         subtotalCents,
+        promoDiscountCents,
         customer ? finalEligibleCents : 0,
         loyaltyPointsEarned,
         loyaltyPointsRedeemed,
@@ -2727,8 +2897,10 @@ export async function createSale(
       const insertItemSql = `INSERT INTO sale_items (
         sale_id, product_id, product_name_snapshot, barcode_scanned, is_pack,
         units_per_pack_snapshot, qty, base_units_deducted, unit_price_cents,
-        unit_cost_cents_snapshot, line_total_cents, loyalty_enabled_snapshot
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+        unit_cost_cents_snapshot, line_total_cents, loyalty_enabled_snapshot,
+        discount_id, original_unit_price_cents, discounted_qty,
+        discount_amount_cents, discount_label_snapshot
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
       const updateStockSql = `UPDATE products SET stock_qty = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`;
 
@@ -2759,7 +2931,12 @@ export async function createSale(
           line.unitPriceCents,
           line.product.purchase_price_cents,
           line.lineTotalCents,
-          line.loyaltyEnabled
+          line.loyaltyEnabled,
+          line.discountId,
+          line.originalUnitPriceCents,
+          line.discountedQty,
+          line.discountAmountCents,
+          line.discountLabelSnapshot
         );
 
         await tx.run(updateStockSql, newStock, line.product.id);
@@ -2956,9 +3133,26 @@ export async function voidSale(
       product_id: number | null;
       base_units_deducted: number;
       product_name_snapshot: string;
-    }>('SELECT product_id, base_units_deducted, product_name_snapshot FROM sale_items WHERE sale_id = ?', saleId);
+      discount_id: number | null;
+      discounted_qty: number | null;
+    }>(
+      'SELECT product_id, base_units_deducted, product_name_snapshot, discount_id, discounted_qty FROM sale_items WHERE sale_id = ?',
+      saleId
+    );
 
     for (const item of items) {
+      if (item.discount_id && Number(item.discounted_qty) > 0) {
+        const restoreDiscountQty = roundQty(Number(item.discounted_qty));
+        await tx.run(
+          `UPDATE product_discounts
+           SET used_quantity = CASE WHEN used_quantity - ? < 0 THEN 0 ELSE used_quantity - ? END,
+               updated_at = ${tx.nowExpr()}
+           WHERE id = ?`,
+          restoreDiscountQty,
+          restoreDiscountQty,
+          item.discount_id
+        );
+      }
       if (!item.product_id) continue;
       const product = await tx.get<{ stock_qty: number }>(
         'SELECT stock_qty FROM products WHERE id = ?',
@@ -8091,5 +8285,306 @@ export async function getEmployeeMonthlyReport(
   };
 }
 
+// ============================================================================
+// PRODUCT DISCOUNTS & PROMOTIONS
+// ============================================================================
 
+export interface ProductDiscountInput {
+  product_id: number;
+  name?: string | null;
+  discount_type: DiscountType;
+  discount_value: number;
+  starts_at: string;
+  ends_at?: string | null;
+  max_quantity?: number | null;
+  is_active?: boolean | number;
+  notes?: string | null;
+}
 
+function normalizeDiscountTimestamp(raw: unknown, fieldName: string): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) throw new AppError(400, `${fieldName} is required`);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    return s;
+  }
+  const normalized = s.replace(' ', 'T');
+  const parsed = new Date(normalized);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new AppError(400, `Invalid ${fieldName} timestamp`);
+  }
+  // Keep local datetime-local format YYYY-MM-DDTHH:mm if given without timezone, or preserve ISO
+  return normalized.length === 16 ? `${normalized}:00` : normalized;
+}
+
+function enrichDiscountRow(row: ProductDiscount, nowMs = Date.now()): ProductDiscount {
+  const normalUnitPrice = Number(row.unit_selling_price_cents ?? 0);
+  const discountType: DiscountType =
+    row.discount_type === 'fixed_amount' ? 'fixed_amount' : 'percentage';
+  const discountValue = Number(row.discount_value || 0);
+  const maxQuantity =
+    row.max_quantity !== null && row.max_quantity !== undefined && Number(row.max_quantity) > 0
+      ? Number(row.max_quantity)
+      : null;
+  const usedQuantity = Math.max(0, Number(row.used_quantity || 0));
+  const remainingQuantity =
+    maxQuantity !== null ? Math.max(0, Math.round((maxQuantity - usedQuantity) * 1000) / 1000) : null;
+  const normalized: ProductDiscount = {
+    ...row,
+    id: Number(row.id),
+    product_id: Number(row.product_id),
+    discount_type: discountType,
+    discount_value: discountValue,
+    max_quantity: maxQuantity,
+    used_quantity: usedQuantity,
+    remaining_quantity: remainingQuantity,
+    is_active: Number(row.is_active) === 1 ? 1 : 0,
+    unit_selling_price_cents: normalUnitPrice,
+    stock_qty: row.stock_qty !== undefined ? Number(row.stock_qty) : undefined,
+  };
+  const { discountedUnitPriceCents } = computeDiscountedUnitPriceCents(normalUnitPrice, normalized);
+  normalized.discounted_unit_price_cents = discountedUnitPriceCents;
+  normalized.status = getProductDiscountStatus(normalized, nowMs) as DiscountStatus;
+  return normalized;
+}
+
+async function getProductDiscountById(db: DbClient, id: number): Promise<ProductDiscount | null> {
+  const row = await db.get<ProductDiscount>(
+    `SELECT d.*, p.name_fr as product_name_fr, p.name_ar as product_name_ar,
+            p.unit_barcode, p.unit_selling_price_cents, p.stock_qty
+     FROM product_discounts d
+     JOIN products p ON p.id = d.product_id
+     WHERE d.id = ?`,
+    id
+  );
+  return row ? enrichDiscountRow(row) : null;
+}
+
+export async function listProductDiscounts(
+  db: DbClient,
+  filters?: { search?: string; status?: DiscountStatus | 'all'; productId?: number }
+): Promise<ProductDiscount[]> {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (filters?.productId && Number.isInteger(filters.productId) && filters.productId > 0) {
+    where.push('d.product_id = ?');
+    params.push(filters.productId);
+  }
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const rows = await db.all<ProductDiscount>(
+    `SELECT d.*, p.name_fr as product_name_fr, p.name_ar as product_name_ar,
+            p.unit_barcode, p.unit_selling_price_cents, p.stock_qty
+     FROM product_discounts d
+     JOIN products p ON p.id = d.product_id
+     ${whereSql}
+     ORDER BY d.id DESC`,
+    ...params
+  );
+  const nowMs = Date.now();
+  let enriched = rows.map((r) => enrichDiscountRow(r, nowMs));
+  if (filters?.status && filters.status !== 'all') {
+    enriched = enriched.filter((d) => d.status === filters.status);
+  }
+  if (filters?.search && filters.search.trim()) {
+    const q = filters.search.trim().toLowerCase();
+    enriched = enriched.filter((d) => {
+      return (
+        (d.name || '').toLowerCase().includes(q) ||
+        (d.product_name_fr || '').toLowerCase().includes(q) ||
+        (d.product_name_ar || '').toLowerCase().includes(q) ||
+        (d.unit_barcode || '').toLowerCase().includes(q) ||
+        (d.notes || '').toLowerCase().includes(q)
+      );
+    });
+  }
+  return enriched;
+}
+
+function validateDiscountFields(input: ProductDiscountInput, normalUnitPriceCents: number) {
+  const discountType: DiscountType =
+    input.discount_type === 'fixed_amount' ? 'fixed_amount' : input.discount_type === 'percentage' ? 'percentage' : (() => {
+      throw new AppError(400, 'Discount type must be percentage or fixed_amount');
+    })();
+  const discountValue = Number(input.discount_value);
+  if (!Number.isFinite(discountValue) || discountValue <= 0) {
+    throw new AppError(400, 'Discount value must be greater than 0');
+  }
+  if (discountType === 'percentage' && discountValue > 100) {
+    throw new AppError(400, 'Percentage discount cannot exceed 100%');
+  }
+  if (discountType === 'fixed_amount' && discountValue > normalUnitPriceCents) {
+    throw new AppError(400, 'Fixed discount amount cannot exceed product unit selling price');
+  }
+  const startsAt = normalizeDiscountTimestamp(input.starts_at, 'Start date');
+  const endsAt =
+    input.ends_at !== undefined && input.ends_at !== null && String(input.ends_at).trim() !== ''
+      ? normalizeDiscountTimestamp(input.ends_at, 'End date')
+      : null;
+  if (endsAt) {
+    const sMs = new Date(startsAt.length === 10 ? `${startsAt}T00:00:00` : startsAt).getTime();
+    const eMs = new Date(endsAt.length === 10 ? `${endsAt}T00:00:00` : endsAt).getTime();
+    if (eMs <= sMs) {
+      throw new AppError(400, 'End date must be after start date');
+    }
+  }
+  let maxQuantity: number | null = null;
+  if (input.max_quantity !== undefined && input.max_quantity !== null && String(input.max_quantity).trim() !== '') {
+    const mq = Number(input.max_quantity);
+    if (!Number.isFinite(mq) || mq < 0) {
+      throw new AppError(400, 'Max quantity must be 0 (unlimited) or a positive number');
+    }
+    maxQuantity = mq > 0 ? roundQty(mq) : null;
+  }
+  const cleanName = input.name?.trim().slice(0, 120) || null;
+  const cleanNotes = input.notes?.trim().slice(0, 400) || null;
+  const isActive = input.is_active === undefined ? 1 : input.is_active ? 1 : 0;
+
+  return {
+    discountType,
+    discountValue: discountType === 'fixed_amount' ? Math.round(discountValue) : Math.round(discountValue * 100) / 100,
+    startsAt,
+    endsAt,
+    maxQuantity,
+    cleanName,
+    cleanNotes,
+    isActive,
+  };
+}
+
+export async function createProductDiscount(
+  db: DbClient,
+  actor: User,
+  input: ProductDiscountInput
+): Promise<ProductDiscount> {
+  const productId = Number(input.product_id);
+  if (!Number.isInteger(productId) || productId <= 0) {
+    throw new AppError(400, 'Valid product is required');
+  }
+  const product = await db.get<Product>('SELECT * FROM products WHERE id = ?', productId);
+  if (!product) {
+    throw new AppError(404, 'Product not found');
+  }
+  const v = validateDiscountFields(input, Number(product.unit_selling_price_cents));
+
+  const id = await db.insertReturningId(
+    `INSERT INTO product_discounts (
+      product_id, name, discount_type, discount_value, starts_at, ends_at,
+      max_quantity, used_quantity, is_active, notes,
+      created_by_user_id, created_by_name_snapshot
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+    productId,
+    v.cleanName,
+    v.discountType,
+    v.discountValue,
+    v.startsAt,
+    v.endsAt,
+    v.maxQuantity,
+    v.isActive,
+    v.cleanNotes,
+    actor.id,
+    actor.full_name
+  );
+
+  await logAudit(db, actor, 'CREATE_PRODUCT_DISCOUNT', 'product_discount', id, {
+    productId,
+    discountType: v.discountType,
+    discountValue: v.discountValue,
+    startsAt: v.startsAt,
+    endsAt: v.endsAt,
+    maxQuantity: v.maxQuantity,
+  });
+
+  return (await getProductDiscountById(db, id))!;
+}
+
+export async function updateProductDiscount(
+  db: DbClient,
+  actor: User,
+  id: number,
+  input: Partial<ProductDiscountInput> & { reset_used_quantity?: boolean }
+): Promise<ProductDiscount> {
+  const existing = await db.get<ProductDiscount>('SELECT * FROM product_discounts WHERE id = ?', id);
+  if (!existing) throw new AppError(404, 'Discount not found');
+  const productId = input.product_id !== undefined ? Number(input.product_id) : Number(existing.product_id);
+  const product = await db.get<Product>('SELECT * FROM products WHERE id = ?', productId);
+  if (!product) throw new AppError(404, 'Product not found');
+
+  const merged: ProductDiscountInput = {
+    product_id: productId,
+    name: input.name !== undefined ? input.name : existing.name,
+    discount_type: input.discount_type ?? existing.discount_type,
+    discount_value: input.discount_value !== undefined ? input.discount_value : existing.discount_value,
+    starts_at: input.starts_at ?? existing.starts_at,
+    ends_at: input.ends_at !== undefined ? input.ends_at : existing.ends_at,
+    max_quantity: input.max_quantity !== undefined ? input.max_quantity : existing.max_quantity,
+    is_active: input.is_active !== undefined ? input.is_active : existing.is_active,
+    notes: input.notes !== undefined ? input.notes : existing.notes,
+  };
+  const v = validateDiscountFields(merged, Number(product.unit_selling_price_cents));
+  const usedQty = input.reset_used_quantity ? 0 : Number(existing.used_quantity || 0);
+
+  await db.run(
+    `UPDATE product_discounts
+     SET product_id = ?, name = ?, discount_type = ?, discount_value = ?,
+         starts_at = ?, ends_at = ?, max_quantity = ?, used_quantity = ?,
+         is_active = ?, notes = ?, updated_at = ${db.nowExpr()}
+     WHERE id = ?`,
+    productId,
+    v.cleanName,
+    v.discountType,
+    v.discountValue,
+    v.startsAt,
+    v.endsAt,
+    v.maxQuantity,
+    usedQty,
+    v.isActive,
+    v.cleanNotes,
+    id
+  );
+
+  await logAudit(db, actor, 'UPDATE_PRODUCT_DISCOUNT', 'product_discount', id, {
+    productId,
+    discountType: v.discountType,
+    discountValue: v.discountValue,
+    startsAt: v.startsAt,
+    endsAt: v.endsAt,
+    maxQuantity: v.maxQuantity,
+    resetUsedQuantity: Boolean(input.reset_used_quantity),
+  });
+
+  return (await getProductDiscountById(db, id))!;
+}
+
+export async function toggleProductDiscount(
+  db: DbClient,
+  actor: User,
+  id: number,
+  isActive?: boolean
+): Promise<ProductDiscount> {
+  const existing = await db.get<ProductDiscount>('SELECT * FROM product_discounts WHERE id = ?', id);
+  if (!existing) throw new AppError(404, 'Discount not found');
+  const nextActive = isActive !== undefined ? (isActive ? 1 : 0) : Number(existing.is_active) === 1 ? 0 : 1;
+  await db.run(
+    `UPDATE product_discounts SET is_active = ?, updated_at = ${db.nowExpr()} WHERE id = ?`,
+    nextActive,
+    id
+  );
+  await logAudit(db, actor, 'TOGGLE_PRODUCT_DISCOUNT', 'product_discount', id, {
+    isActive: nextActive,
+  });
+  return (await getProductDiscountById(db, id))!;
+}
+
+export async function deleteProductDiscount(
+  db: DbClient,
+  actor: User,
+  id: number
+): Promise<{ deleted: true; id: number }> {
+  const existing = await db.get<ProductDiscount>('SELECT * FROM product_discounts WHERE id = ?', id);
+  if (!existing) throw new AppError(404, 'Discount not found');
+  await db.run('DELETE FROM product_discounts WHERE id = ?', id);
+  await logAudit(db, actor, 'DELETE_PRODUCT_DISCOUNT', 'product_discount', id, {
+    productId: existing.product_id,
+    name: existing.name,
+  });
+  return { deleted: true, id };
+}

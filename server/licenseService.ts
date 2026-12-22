@@ -147,41 +147,62 @@ function defaultMonotonicMs(): number {
   return Number(elapsedNs / 1_000_000n);
 }
 
-function tryExecTrim(cmd: string, args: string[], timeoutMs = 1500): string {
-  try {
-    return execFileSync(cmd, args, {
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-  } catch {
-    return '';
+function isTransientFsError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: string }).code;
+  return (
+    code === 'EBUSY' ||
+    code === 'EPERM' ||
+    code === 'EACCES' ||
+    code === 'EAGAIN' ||
+    code === 'EMFILE' ||
+    code === 'ENFILE'
+  );
+}
+
+function tryExecTrim(cmd: string, args: string[], timeoutMs = 4000, retries = 0): string {
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return execFileSync(cmd, args, {
+        encoding: 'utf8',
+        timeout: attempt === 0 ? timeoutMs : Math.max(timeoutMs, 12000),
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {
+      if (attempt === retries) return '';
+    }
   }
+  return '';
 }
 
 function readWindowsHardwareSignals(): string[] {
   const signals: string[] = [];
 
   // 1) Windows Installation MachineGuid (persists across app reinstalls)
-  const regOut = tryExecTrim('reg', [
-    'query',
-    'HKLM\\SOFTWARE\\Microsoft\\Cryptography',
-    '/v',
-    'MachineGuid',
-  ]);
+  const regOut = tryExecTrim(
+    'reg',
+    ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'],
+    4000,
+    1
+  );
   const guidMatch = regOut.match(/MachineGuid\s+REG_SZ\s+([^\r\n]+)/i);
   if (guidMatch?.[1]?.trim()) {
     signals.push(`win-guid:${guidMatch[1].trim().toLowerCase()}`);
   }
 
-  // 2) Motherboard / BIOS System UUID
-  const psUuid = tryExecTrim('powershell', [
-    '-NoProfile',
-    '-NonInteractive',
-    '-Command',
-    '(Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID',
-  ]);
+  // 2) Motherboard / BIOS System UUID (give PowerShell/CIM generous timeout + retry so it never drops out on cold boot)
+  const psUuid = tryExecTrim(
+    'powershell',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      '(Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID',
+    ],
+    10000,
+    1
+  );
   const cleanUuid = psUuid.replace(/\s+/g, '').toUpperCase();
   if (cleanUuid && cleanUuid !== 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF') {
     signals.push(`win-uuid:${cleanUuid}`);
@@ -358,16 +379,19 @@ function readAnchorFile(
   deviceKeyId: string,
   dpapi: DpapiSealAdapter,
   allowUnprotectCache = true
-): { anchor: StoredLicenseAnchor | null; corrupted: boolean; present: boolean } {
+): { anchor: StoredLicenseAnchor | null; corrupted: boolean; present: boolean; transientError: boolean } {
   try {
     if (!fs.existsSync(filePath)) {
-      return { anchor: null, corrupted: false, present: false };
+      return { anchor: null, corrupted: false, present: false, transientError: false };
     }
     const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = parseAnchorJson(raw, publicKeyPem, fingerprint, deviceKeyId, dpapi, allowUnprotectCache);
     return { ...parsed, present: Boolean(raw && raw.trim()) };
-  } catch {
-    return { anchor: null, corrupted: true, present: true };
+  } catch (err) {
+    if (isTransientFsError(err)) {
+      return { anchor: null, corrupted: false, present: true, transientError: true };
+    }
+    return { anchor: null, corrupted: true, present: true, transientError: false };
   }
 }
 
@@ -376,26 +400,31 @@ function unprotectWithMemo(
   jsonText: string,
   entropy: string,
   allowUnprotectCache: boolean
-): string | null {
+): { value: string | null; transientError: boolean } {
+  const invokeUnprotect = () =>
+    dpapi.unprotectWithStatus
+      ? dpapi.unprotectWithStatus(jsonText, entropy)
+      : { value: dpapi.unprotect(jsonText, entropy), transientError: false };
+
   if (!allowUnprotectCache) {
-    return dpapi.unprotect(jsonText, entropy);
+    return invokeUnprotect();
   }
   const key = crypto.createHash('sha256').update(jsonText).update('|').update(entropy).digest('hex');
   const cached = dpapiUnprotectCache.get(key);
   if (cached !== undefined) {
-    return cached;
+    return { value: cached, transientError: false };
   }
-  const unwrapped = dpapi.unprotect(jsonText, entropy);
-  if (unwrapped !== null) {
+  const result = invokeUnprotect();
+  if (result.value !== null) {
     if (dpapiUnprotectCache.size >= UNPROTECT_CACHE_MAX_ENTRIES) {
       const oldestKey = dpapiUnprotectCache.keys().next().value;
       if (oldestKey !== undefined) {
         dpapiUnprotectCache.delete(oldestKey);
       }
     }
-    dpapiUnprotectCache.set(key, unwrapped);
+    dpapiUnprotectCache.set(key, result.value);
   }
-  return unwrapped;
+  return result;
 }
 
 function parseAnchorJson(
@@ -405,9 +434,9 @@ function parseAnchorJson(
   deviceKeyId: string,
   dpapi: DpapiSealAdapter,
   allowUnprotectCache = true
-): { anchor: StoredLicenseAnchor | null; corrupted: boolean } {
+): { anchor: StoredLicenseAnchor | null; corrupted: boolean; transientError: boolean } {
   if (!rawJson || !rawJson.trim()) {
-    return { anchor: null, corrupted: false };
+    return { anchor: null, corrupted: false, transientError: false };
   }
   try {
     let jsonText = rawJson.trim();
@@ -434,10 +463,14 @@ function parseAnchorJson(
     ) {
       const entropy = buildDpapiEntropy(fingerprint, deviceKeyId);
       const unwrapped = unprotectWithMemo(dpapi, jsonText, entropy, allowUnprotectCache);
-      if (!unwrapped) {
-        return { anchor: null, corrupted: true };
+      if (unwrapped.value === null) {
+        return {
+          anchor: null,
+          corrupted: !unwrapped.transientError,
+          transientError: unwrapped.transientError,
+        };
       }
-      envelopeObj = JSON.parse(unwrapped) as Partial<SignedAnchorEnvelope>;
+      envelopeObj = JSON.parse(unwrapped.value) as Partial<SignedAnchorEnvelope>;
     } else {
       envelopeObj = firstPass as Partial<SignedAnchorEnvelope>;
     }
@@ -448,7 +481,7 @@ function parseAnchorJson(
       !envelopeObj.data ||
       typeof envelopeObj.data !== 'object'
     ) {
-      return { anchor: null, corrupted: true };
+      return { anchor: null, corrupted: true, transientError: false };
     }
     const expected = computeAnchorHmac(
       envelopeObj.data as StoredLicenseAnchor,
@@ -459,21 +492,34 @@ function parseAnchorJson(
     const a = Buffer.from(envelopeObj.hmac, 'hex');
     const b = Buffer.from(expected, 'hex');
     if (a.length !== b.length || a.length === 0 || !crypto.timingSafeEqual(a, b)) {
-      return { anchor: null, corrupted: true };
+      return { anchor: null, corrupted: true, transientError: false };
     }
-    return { anchor: envelopeObj.data as StoredLicenseAnchor, corrupted: false };
+    return { anchor: envelopeObj.data as StoredLicenseAnchor, corrupted: false, transientError: false };
   } catch {
-    return { anchor: null, corrupted: true };
+    return { anchor: null, corrupted: true, transientError: false };
   }
 }
 
 function writeAnchorFile(filePath: string, sealedContent: string): void {
+  const tmp = `${filePath}.tmp.${process.pid}`;
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const tmp = `${filePath}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, sealedContent, { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, filePath);
+    try {
+      fs.renameSync(tmp, filePath);
+    } catch (renameErr) {
+      if (isTransientFsError(renameErr)) {
+        fs.renameSync(tmp, filePath);
+      } else {
+        throw renameErr;
+      }
+    }
   } catch {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+    } catch {
+      // ignore cleanup failure
+    }
     // ignore secondary/readonly filesystem errors
   }
 }
@@ -487,7 +533,7 @@ function getWindowsRegistryAdapter(options?: LicenseRuntimeOptions): RegistryAnc
   }
   return {
     read: () => {
-      const out = tryExecTrim('reg', ['query', WIN_REGISTRY_KEY, '/v', WIN_REGISTRY_VALUE]);
+      const out = tryExecTrim('reg', ['query', WIN_REGISTRY_KEY, '/v', WIN_REGISTRY_VALUE], 4000, 1);
       const match = out.match(new RegExp(`${WIN_REGISTRY_VALUE}\\s+REG_SZ\\s+([^\\r\\n]+)`, 'i'));
       return match?.[1]?.trim() || undefined;
     },
@@ -497,18 +543,25 @@ function getWindowsRegistryAdapter(options?: LicenseRuntimeOptions): RegistryAnc
       if (lastWrittenRegistryHashByKey.get(WIN_REGISTRY_KEY) === regHash) {
         return;
       }
-      tryExecTrim('reg', [
-        'add',
-        WIN_REGISTRY_KEY,
-        '/v',
-        WIN_REGISTRY_VALUE,
-        '/t',
-        'REG_SZ',
-        '/d',
-        encoded,
-        '/f',
-      ]);
-      lastWrittenRegistryHashByKey.set(WIN_REGISTRY_KEY, regHash);
+      const out = tryExecTrim(
+        'reg',
+        [
+          'add',
+          WIN_REGISTRY_KEY,
+          '/v',
+          WIN_REGISTRY_VALUE,
+          '/t',
+          'REG_SZ',
+          '/d',
+          encoded,
+          '/f',
+        ],
+        4000,
+        1
+      );
+      if (out) {
+        lastWrittenRegistryHashByKey.set(WIN_REGISTRY_KEY, regHash);
+      }
     },
   };
 }
@@ -794,7 +847,7 @@ async function loadAndReconcileAnchor(
       ? parseAnchorJson(regRaw, publicKeyPem, fingerprint, identity.deviceKeyId, dpapi, allowUnprotectCache)
       : null;
 
-    const candidates: Array<{ anchor: StoredLicenseAnchor | null; corrupted: boolean }> = [
+    const candidates: Array<{ anchor: StoredLicenseAnchor | null; corrupted: boolean; transientError: boolean }> = [
       appCandidate,
       dbCandidate,
     ];
@@ -811,6 +864,7 @@ async function loadAndReconcileAnchor(
       .map((c) => c.anchor)
       .filter((a): a is StoredLicenseAnchor => Boolean(a));
     const anyCorrupted = candidates.some((c) => c.corrupted);
+    const anyTransient = candidates.some((c) => c.transientError);
 
     const dirKey = getLicenseDir(dbPath);
     const prevMono = lastMonotonicSyncByDir.get(dirKey);
@@ -819,9 +873,16 @@ async function loadAndReconcileAnchor(
 
     let anchor: StoredLicenseAnchor;
     let stateChanged = false;
+    let blockUnsafeOverwrite = false;
 
     if (validAnchors.length === 0) {
-      stateChanged = true;
+      // If existing anchors could NOT be read because of corruption, fingerprint drift, DPAPI timeout,
+      // or CNG failure, NEVER overwrite them on disk/DB/Registry — keep them intact for recovery!
+      if (anyCorrupted || anyTransient || !identity.identityVerified) {
+        blockUnsafeOverwrite = true;
+      } else {
+        stateChanged = true;
+      }
       anchor = {
         version: 1,
         installationId: crypto.randomUUID(),
@@ -831,13 +892,13 @@ async function loadAndReconcileAnchor(
         trialExpiresAtMs: reconcileNowMs + TRIAL_DURATION_MS,
         lastSeenWallClockMs: reconcileNowMs,
         accumulatedActiveMs: 0,
-        clockTampered: anyCorrupted || !identity.identityVerified,
+        clockTampered: anyCorrupted || anyTransient || !identity.identityVerified,
         tamperReason: !identity.identityVerified
           ? 'DEVICE_IDENTITY_MISMATCH'
-          : anyCorrupted
+          : anyCorrupted || anyTransient
             ? 'LICENSE_FILE_TAMPERED'
             : null,
-        tamperDetectedAtMs: anyCorrupted || !identity.identityVerified ? reconcileNowMs : null,
+        tamperDetectedAtMs: anyCorrupted || anyTransient || !identity.identityVerified ? reconcileNowMs : null,
         activatedKey: null,
         activatedLicense: null,
         updatedAt: new Date(reconcileNowMs).toISOString(),
@@ -872,19 +933,32 @@ async function loadAndReconcileAnchor(
         updatedAt: refAnchor.updatedAt,
       };
 
-      // Re-verify stored activatedKey signature, hardware fingerprint, AND live TPM/CNG Device Public Key proof
+      // Re-verify stored activatedKey signature, hardware fingerprint, AND live TPM/CNG Device Public Key proof.
+      // IMPORTANT: Never destructively wipe activatedKey or persist DK-UNVERIFIED when identity verification
+      // failed transiently — block this check only and preserve the stored anchors.
       if (anchor.activatedKey) {
-        const check = verifyPermanentLicenseKey(anchor.activatedKey, options, identity);
-        if (!check.valid) {
-          anchor.activatedKey = null;
-          anchor.activatedLicense = null;
-          stateChanged = true;
-          if (check.reason === 'DEVICE_IDENTITY_MISMATCH') {
-            anchor.clockTampered = true;
-            anchor.tamperReason = 'DEVICE_IDENTITY_MISMATCH';
-            anchor.tamperDetectedAtMs = anchor.tamperDetectedAtMs || reconcileNowMs;
-          }
+        if (!identity.identityVerified) {
+          blockUnsafeOverwrite = true;
+          anchor.clockTampered = true;
+          anchor.tamperReason = 'DEVICE_IDENTITY_MISMATCH';
+          anchor.tamperDetectedAtMs = anchor.tamperDetectedAtMs || reconcileNowMs;
         } else {
+          const check = verifyPermanentLicenseKey(anchor.activatedKey, options, identity);
+          if (!check.valid) {
+            if (check.reason === 'FINGERPRINT_MISMATCH' || check.reason === 'DEVICE_IDENTITY_MISMATCH') {
+              // Do not wipe stored anchors automatically on mismatch; refuse activation for this check only.
+              blockUnsafeOverwrite = true;
+            } else {
+              stateChanged = true;
+            }
+            anchor.activatedKey = null;
+            anchor.activatedLicense = null;
+            if (check.reason === 'DEVICE_IDENTITY_MISMATCH') {
+              anchor.clockTampered = true;
+              anchor.tamperReason = 'DEVICE_IDENTITY_MISMATCH';
+              anchor.tamperDetectedAtMs = anchor.tamperDetectedAtMs || reconcileNowMs;
+            }
+          } else {
           const nextActivatedLicense: ActiveLicenseDetails = {
             licenseId: check.payload.id,
             customerName: check.payload.cust,
@@ -905,7 +979,15 @@ async function loadAndReconcileAnchor(
             stateChanged = true;
           }
           anchor.activatedLicense = nextActivatedLicense;
+          // If a valid Ed25519 + live-device-key permanent license is verified, heal transient secondary errors
+          // instead of flagging the installation as tampered.
+          if (!anyCorrupted && !tamperedAnchor) {
+            anchor.clockTampered = false;
+            anchor.tamperReason = null;
+            anchor.tamperDetectedAtMs = null;
+          }
         }
+      }
       }
 
       // Anti-clock-rollback check for unlicensed/trial installations
@@ -935,6 +1017,10 @@ async function loadAndReconcileAnchor(
       }
     }
 
+    if (!identity.identityVerified) {
+      blockUnsafeOverwrite = true;
+    }
+
     const lastPersist = lastPersistMetaByDbPath.get(dbCacheKey);
     const needTrialCheckpoint =
       !anchor.activatedLicense &&
@@ -943,7 +1029,10 @@ async function loadAndReconcileAnchor(
         reconcileMonoMs - lastPersist.monoMs >= TRIAL_CHECKPOINT_PERSIST_MS ||
         reconcileNowMs - lastPersist.wallMs >= TRIAL_CHECKPOINT_PERSIST_MS);
 
-    if (forceRefresh || stateChanged || anyAnchorMissing || anyCorrupted || needTrialCheckpoint) {
+    const shouldPersist =
+      !blockUnsafeOverwrite &&
+      (forceRefresh || stateChanged || anyAnchorMissing || anyCorrupted || needTrialCheckpoint);
+    if (shouldPersist) {
       anchor.updatedAt = new Date(reconcileNowMs).toISOString();
       await persistAnchor(db, dbPath, anchor, publicKeyPem, identity.deviceKeyId, dpapi, options);
       lastPersistMetaByDbPath.set(dbCacheKey, { wallMs: reconcileNowMs, monoMs: reconcileMonoMs });
@@ -958,7 +1047,7 @@ async function loadAndReconcileAnchor(
       syncedAtMs: reconcileNowMs,
       syncedMonoMs: reconcileMonoMs,
     };
-    if (useFastCache) {
+    if (useFastCache && !anyTransient && identity.identityVerified && !blockUnsafeOverwrite) {
       reconciledStateByDbPath.set(dbCacheKey, nextState);
     }
     return nextState;

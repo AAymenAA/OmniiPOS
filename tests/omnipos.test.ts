@@ -7058,4 +7058,470 @@ test('OmniPOS Employee Payroll Management: PG parity, settings, profiles, clock-
   );
 });
 
+test('OmniPOS License Recovery Resilience: transient DPAPI/CNG failures and temporary fingerprint drift never wipe an active permanent license', async (t) => {
+  const crypto = await import('node:crypto');
+  const {
+    activateLicenseKey,
+    clearLicenseMemoryCache,
+    getAppLicenseAnchorPath,
+    getLicenseStatus,
+    signPermanentLicenseKey,
+  } = await import('../server/licenseService.ts');
+
+  const { publicKey: vendorPub, privateKey: vendorPriv } = crypto.generateKeyPairSync('ed25519', {
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const ecPair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const ecSpkiB64 = ecPair.publicKey.export({ type: 'spki', format: 'der' }).toString('base64url');
+
+  const workingCng = {
+    getIdentityWithProof: (challengeBytes: Buffer) => ({
+      devicePublicKeySpkiB64: ecSpkiB64,
+      signatureIeeeP1363: crypto.sign('sha256', challengeBytes, {
+        key: ecPair.privateKey,
+        dsaEncoding: 'ieee-p1363',
+      }),
+      backend: 'windows-cng-tpm' as const,
+      tpmHardwareBacked: true,
+    }),
+  };
+  const failingCng = {
+    getIdentityWithProof: () => {
+      throw new Error('TPM_PROVIDER_TEMPORARILY_UNAVAILABLE');
+    },
+  };
+
+  let dpapiTransientDown = false;
+  const secretKey = crypto.createHash('sha256').update('resilience-dpapi-secret').digest();
+  const dpapiAdapter = {
+    protect: (plain: string, entropy: string) => {
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', secretKey, iv);
+      cipher.setAAD(Buffer.from(entropy, 'utf8'));
+      const data = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      return JSON.stringify({
+        v: 1,
+        mech: 'windows-dpapi',
+        data: Buffer.concat([iv, tag, data]).toString('base64'),
+      });
+    },
+    unprotect: (sealed: string, entropy: string) =>
+      dpapiAdapter.unprotectWithStatus(sealed, entropy).value,
+    unprotectWithStatus: (sealed: string, entropy: string) => {
+      if (dpapiTransientDown) {
+        return { value: null, transientError: true };
+      }
+      try {
+        const parsed = JSON.parse(sealed) as { v?: number; mech?: string; data?: string };
+        if (parsed.v !== 1 || parsed.mech !== 'windows-dpapi' || !parsed.data) {
+          return { value: null, transientError: false };
+        }
+        const buf = Buffer.from(parsed.data, 'base64');
+        const iv = buf.subarray(0, 12);
+        const tag = buf.subarray(12, 28);
+        const data = buf.subarray(28);
+        const decipher = crypto.createDecipheriv('aes-256-gcm', secretKey, iv);
+        decipher.setAAD(Buffer.from(entropy, 'utf8'));
+        decipher.setAuthTag(tag);
+        const plain = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8');
+        return { value: plain, transientError: false };
+      } catch {
+        return { value: null, transientError: false };
+      }
+    },
+  };
+
+  let regVal: string | undefined;
+  const registryAdapter = {
+    read: () => regVal,
+    write: (s: string) => {
+      regVal = s;
+    },
+  };
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-license-resilience-'));
+  const dbPath = path.join(tmpRoot, 'omnipos.db');
+  const osAnchorPath = path.join(tmpRoot, 'os-persist', 'omnipos-license-state.lic');
+  const db = createDatabase(dbPath);
+  t.after(async () => {
+    clearLicenseMemoryCache();
+    try {
+      await db.close();
+    } catch {
+      // ignore
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const baseOpts = {
+    machineIdOverride: 'STABLE-WIN-MACHINE-01',
+    publicKeyPemOverride: vendorPub,
+    osAnchorPath,
+    registryAdapter,
+    deviceCryptoAdapter: workingCng,
+    dpapiAdapter,
+  };
+
+  // 1) Activate permanent v2 license
+  const pre = await getLicenseStatus(db, dbPath, 'POS-MAIN', baseOpts);
+  const key = signPermanentLicenseKey(vendorPriv, {
+    serverRegistrationCode: pre.serverRegistrationCode,
+    maxDevices: 4,
+    customerName: 'Resilience Test Store',
+  });
+  const act = await activateLicenseKey(db, dbPath, key.activationKey, 'POS-MAIN', baseOpts);
+  assert.equal(act.isLicensed, true);
+  assert.equal(act.mode, 'licensed');
+
+  const savedAppAnchor = fs.readFileSync(getAppLicenseAnchorPath(dbPath), 'utf8');
+  const savedOsAnchor = fs.readFileSync(osAnchorPath, 'utf8');
+  const savedReg = regVal;
+
+  // 2) Simulate app restart with transient DPAPI timeout -> MUST block that call, MUST NOT overwrite anchors!
+  clearLicenseMemoryCache();
+  dpapiTransientDown = true;
+  const duringDpapiOutage = await getLicenseStatus(db, dbPath, 'POS-MAIN', baseOpts);
+  assert.equal(duringDpapiOutage.isLicensed, false);
+  assert.equal(fs.readFileSync(getAppLicenseAnchorPath(dbPath), 'utf8'), savedAppAnchor);
+  assert.equal(fs.readFileSync(osAnchorPath, 'utf8'), savedOsAnchor);
+  assert.equal(regVal, savedReg);
+
+  // Recover DPAPI -> permanent license MUST still be active!
+  dpapiTransientDown = false;
+  const afterDpapiRecover = await getLicenseStatus(db, dbPath, 'POS-MAIN', baseOpts);
+  assert.equal(afterDpapiRecover.isLicensed, true);
+  assert.equal(afterDpapiRecover.mode, 'licensed');
+  assert.equal(afterDpapiRecover.clockTampered, false);
+
+  // 3) Simulate app restart with transient Windows CNG failure -> MUST block that call, MUST NOT overwrite with DK-UNVERIFIED!
+  clearLicenseMemoryCache();
+  const duringCngOutage = await getLicenseStatus(db, dbPath, 'POS-MAIN', {
+    ...baseOpts,
+    deviceCryptoAdapter: failingCng,
+  });
+  assert.equal(duringCngOutage.isLicensed, false);
+  assert.equal(duringCngOutage.blockReason, 'DEVICE_IDENTITY_MISMATCH');
+  assert.equal(fs.readFileSync(getAppLicenseAnchorPath(dbPath), 'utf8'), savedAppAnchor);
+
+  // Recover CNG -> permanent license MUST still be active!
+  const afterCngRecover = await getLicenseStatus(db, dbPath, 'POS-MAIN', baseOpts);
+  assert.equal(afterCngRecover.isLicensed, true);
+  assert.equal(afterCngRecover.mode, 'licensed');
+
+  // 4) Simulate temporary hardware fingerprint shift (e.g. transient WMI/NIC change) -> MUST NOT wipe anchors!
+  clearLicenseMemoryCache();
+  const duringFpShift = await getLicenseStatus(db, dbPath, 'POS-MAIN', {
+    ...baseOpts,
+    machineIdOverride: 'TEMP-SHIFTED-MACHINE-FP',
+  });
+  assert.equal(duringFpShift.isLicensed, false);
+  assert.equal(fs.readFileSync(getAppLicenseAnchorPath(dbPath), 'utf8'), savedAppAnchor);
+  assert.equal(fs.readFileSync(osAnchorPath, 'utf8'), savedOsAnchor);
+  assert.equal(regVal, savedReg);
+
+  // Return to real fingerprint -> permanent license MUST immediately recover!
+  const afterFpRecover = await getLicenseStatus(db, dbPath, 'POS-MAIN', baseOpts);
+  assert.equal(afterFpRecover.isLicensed, true);
+  assert.equal(afterFpRecover.mode, 'licensed');
+
+  // 5) Secondary anchor transient read error does NOT flag valid permanent license as tampered
+  let transientCalls = 0;
+  const healthyPlusOneTransient = await getLicenseStatus(db, dbPath, 'POS-MAIN', {
+    ...baseOpts,
+    dpapiAdapter: {
+      ...dpapiAdapter,
+      unprotectWithStatus: (sealed, entropy) => {
+        if (transientCalls === 0) {
+          transientCalls += 1;
+          return { value: null, transientError: true };
+        }
+        return dpapiAdapter.unprotectWithStatus(sealed, entropy);
+      },
+    },
+  });
+  assert.equal(healthyPlusOneTransient.isLicensed, true);
+  assert.equal(healthyPlusOneTransient.mode, 'licensed');
+});
+
+test('OmniPOS Product Discounts & Promotions: percentage/fixed, duration, quantity cap split, auto-revert, void restore, loyalty parity, pack guard, PG schema parity, and RBAC', async (t) => {
+  const express = (await import('express')).default;
+  const http = await import('node:http');
+  const { PosCache } = await import('../server/cache/posCache.ts');
+  const { createApiRouter } = await import('../server/routes.ts');
+  const { createAuthToken } = await import('../server/security.ts');
+  const { OMNIPOS_TABLES_IN_ORDER, SERIAL_TABLES } = await import('../server/dbPostgres.ts');
+  const { calculateEffectiveLinePricing } = await import('../src/utils/posCart.ts');
+
+  // 1) Dual DB schema parity checks
+  assert.equal(OMNIPOS_TABLES_IN_ORDER.includes('product_discounts'), true);
+  assert.equal(SERIAL_TABLES.includes('product_discounts'), true);
+  const pgSource = fs.readFileSync(path.join(process.cwd(), 'server', 'dbPostgres.ts'), 'utf8');
+  assert.match(pgSource, /CREATE TABLE IF NOT EXISTS product_discounts/);
+  assert.match(pgSource, /promo_discount_cents/);
+  assert.match(pgSource, /discounted_qty/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'omnipos-discounts-'));
+  const dbPath = path.join(tmpDir, 'discounts.db');
+  const backupDir = path.join(tmpDir, 'backups');
+  const cache = new PosCache();
+  const db = createDatabase(dbPath);
+
+  const app = express();
+  app.use(express.json());
+  const httpServer = http.createServer(app);
+  app.use('/api', createApiRouter({ db, dbPath, backupDir, cache, port: 3000 }));
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const port = (httpServer.address() as { port: number }).port;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+    await cache.close();
+    await db.close().catch(() => {});
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+
+  const admin = await svc.bootstrapAdmin(db, {
+    username: 'discadmin',
+    full_name: 'Discount Admin',
+    password: 'AdminPassword123',
+    seed_catalog: false,
+  });
+  const cashier = await svc.createUser(db, admin, {
+    username: 'disccashier',
+    full_name: 'Discount Cashier',
+    password: 'CashierPassword123',
+    role: 'cashier',
+  });
+  const adminToken = createAuthToken(admin);
+  const cashierToken = createAuthToken(cashier);
+
+  await svc.openCashSession(db, admin, { opening_cash_cents: 50000 });
+
+  // Create test products
+  const milk = await svc.createProduct(db, admin, {
+    name_fr: 'Lait Promo',
+    name_ar: 'حليب عرض',
+    unit_barcode: 'DISC-MILK-01',
+    purchase_price_cents: 6000,
+    unit_selling_price_cents: 10000, // 100 DA
+    initial_stock_qty: 100,
+    loyalty_enabled: 1,
+  });
+  const juice = await svc.createProduct(db, admin, {
+    name_fr: 'Jus Promo',
+    name_ar: 'عصير عرض',
+    unit_barcode: 'DISC-JUICE-01',
+    purchase_price_cents: 10000,
+    unit_selling_price_cents: 20000, // 200 DA
+    has_pack: 1,
+    units_per_pack: 6,
+    pack_selling_price_cents: 96000, // 160 DA / unit in pack of 6
+    initial_stock_qty: 100,
+    loyalty_enabled: 1,
+  });
+
+  // Loyalty customer
+  const customer = await svc.createLoyaltyCustomer(db, admin, {
+    full_name: 'Client Promo',
+    phone: '0555112233',
+  });
+
+  const now = new Date();
+  const isoLocal = (d: Date) => {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:00`;
+  };
+  const yesterday = new Date(now.getTime() - 86400000);
+  const tomorrow = new Date(now.getTime() + 86400000);
+  const twoDaysLater = new Date(now.getTime() + 2 * 86400000);
+  const twoDaysAgo = new Date(now.getTime() - 2 * 86400000);
+
+  // 2) Create 20% discount on Milk capped at 3 units
+  const milkDisc = await svc.createProductDiscount(db, admin, {
+    product_id: milk.id,
+    name: 'Milk -20%',
+    discount_type: 'percentage',
+    discount_value: 20,
+    starts_at: isoLocal(yesterday),
+    ends_at: isoLocal(tomorrow),
+    max_quantity: 3,
+    is_active: true,
+  });
+  assert.equal(milkDisc.status, 'active');
+  assert.equal(milkDisc.discounted_unit_price_cents, 8000); // 80 DA
+  assert.equal(milkDisc.remaining_quantity, 3);
+
+  // Verify listProducts attaches active_discount
+  const prodList = await svc.listProducts(db, false);
+  const milkRow = prodList.find((p) => p.id === milk.id);
+  assert.ok(milkRow?.active_discount);
+  assert.equal(milkRow.active_discount.id, milkDisc.id);
+
+  // 3) Partial quota split: remaining = 3, customer buys 5 -> 3 @ 80 DA + 2 @ 100 DA = 440 DA
+  //    Loyalty points earned on eligible post-discount amount: floor(44000 / 10000) = 4 pts
+  const splitSale = (await svc.createSale(db, admin, {
+    items: [{ product_id: milk.id, qty: 5, is_pack: false }],
+    amount_received_cents: 50000,
+    customer_id: customer.id,
+  })) as unknown as {
+    id: number;
+    subtotal_cents: number;
+    promo_discount_cents: number;
+    total_cents: number;
+    loyalty_points_earned: number;
+    items: Array<{
+      discounted_qty: number;
+      discount_amount_cents: number;
+      original_unit_price_cents: number;
+      unit_price_cents: number;
+    }>;
+  };
+  assert.equal(splitSale.total_cents, 44000);
+  assert.equal(splitSale.promo_discount_cents, 6000); // 3 * 20 DA saved
+  assert.equal(splitSale.loyalty_points_earned, 4); // Earned on 440 DA, not 500 DA!
+  assert.equal(splitSale.items[0].discounted_qty, 3);
+  assert.equal(splitSale.items[0].discount_amount_cents, 6000);
+  assert.equal(splitSale.items[0].original_unit_price_cents, 10000);
+  assert.equal(splitSale.items[0].unit_price_cents, 8000);
+
+  // Quota is now exhausted -> status 'exhausted', product reverts to normal price
+  const afterExhaust = await svc.listProductDiscounts(db, { productId: milk.id });
+  assert.equal(afterExhaust[0].used_quantity, 3);
+  assert.equal(afterExhaust[0].remaining_quantity, 0);
+  assert.equal(afterExhaust[0].status, 'exhausted');
+
+  const normalSale = (await svc.createSale(db, admin, {
+    items: [{ product_id: milk.id, qty: 2, is_pack: false }],
+    amount_received_cents: 25000,
+  })) as unknown as { total_cents: number; promo_discount_cents: number };
+  assert.equal(normalSale.total_cents, 20000); // Back to 100 DA x 2
+  assert.equal(normalSale.promo_discount_cents, 0);
+
+  // 4) Voiding the splitSale restores used_quantity back to 0 atomically
+  await svc.voidSale(db, admin, splitSale.id, 'Customer cancelled');
+  const afterVoid = await svc.listProductDiscounts(db, { productId: milk.id });
+  assert.equal(afterVoid[0].used_quantity, 0);
+  assert.equal(afterVoid[0].remaining_quantity, 3);
+  assert.equal(afterVoid[0].status, 'active');
+
+  // 5) Pause & resume
+  const paused = await svc.toggleProductDiscount(db, admin, milkDisc.id, false);
+  assert.equal(paused.status, 'paused');
+  const pausedSale = (await svc.createSale(db, admin, {
+    items: [{ product_id: milk.id, qty: 1, is_pack: false }],
+    amount_received_cents: 10000,
+  })) as unknown as { total_cents: number; promo_discount_cents: number };
+  assert.equal(pausedSale.total_cents, 10000);
+  assert.equal(pausedSale.promo_discount_cents, 0);
+
+  const resumed = await svc.toggleProductDiscount(db, admin, milkDisc.id, true);
+  assert.equal(resumed.status, 'active');
+
+  // 6) Expired and scheduled discounts automatically revert to normal price
+  const expiredDisc = await svc.createProductDiscount(db, admin, {
+    product_id: juice.id,
+    name: 'Expired Juice',
+    discount_type: 'fixed_amount',
+    discount_value: 5000, // -50 DA
+    starts_at: isoLocal(twoDaysAgo),
+    ends_at: isoLocal(yesterday),
+  });
+  assert.equal(expiredDisc.status, 'expired');
+
+  const scheduledDisc = await svc.createProductDiscount(db, admin, {
+    product_id: juice.id,
+    name: 'Future Juice',
+    discount_type: 'fixed_amount',
+    discount_value: 5000,
+    starts_at: isoLocal(tomorrow),
+    ends_at: isoLocal(twoDaysLater),
+  });
+  assert.equal(scheduledDisc.status, 'scheduled');
+
+  const juiceNormalSale = (await svc.createSale(db, admin, {
+    items: [{ product_id: juice.id, qty: 1, is_pack: false }],
+    amount_received_cents: 20000,
+  })) as unknown as { total_cents: number; promo_discount_cents: number };
+  assert.equal(juiceNormalSale.total_cents, 20000);
+  assert.equal(juiceNormalSale.promo_discount_cents, 0);
+
+  // 7) Pack-tier better-price guard: Juice pack of 6 costs 960 DA (160/u).
+  //    A tiny -10 DA/u promo (190/u = 1140 DA for 6) must NOT override cheaper pack tier!
+  const tinyPromoPricing = calculateEffectiveLinePricing(
+    {
+      ...juice,
+      active_discount: {
+        id: 999,
+        product_id: juice.id,
+        name: 'Tiny',
+        discount_type: 'fixed_amount',
+        discount_value: 1000, // 10 DA off -> 190 DA/u
+        starts_at: isoLocal(yesterday),
+        ends_at: isoLocal(tomorrow),
+        max_quantity: null,
+        used_quantity: 0,
+        is_active: 1,
+      },
+    },
+    6,
+    now.getTime(),
+    'DZD'
+  );
+  assert.equal(tinyPromoPricing.lineTotalCents, 96000);
+  assert.equal(tinyPromoPricing.hasActiveDiscount, false);
+
+  // 8) HTTP API RBAC: cashier can GET /discounts, gets 403 on write operations; admin succeeds
+  const apiReq = async (token: string, method: string, urlPath: string, body?: unknown) => {
+    const res = await fetch(`http://127.0.0.1:${port}/api${urlPath}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, data: await res.json() };
+  };
+
+  assert.equal((await apiReq(cashierToken, 'GET', '/discounts')).status, 200);
+  assert.equal(
+    (
+      await apiReq(cashierToken, 'POST', '/discounts', {
+        product_id: juice.id,
+        discount_type: 'percentage',
+        discount_value: 10,
+        starts_at: isoLocal(yesterday),
+      })
+    ).status,
+    403
+  );
+  assert.equal(
+    (await apiReq(cashierToken, 'PUT', `/discounts/${milkDisc.id}`, { discount_value: 15 })).status,
+    403
+  );
+  assert.equal(
+    (await apiReq(cashierToken, 'PATCH', `/discounts/${milkDisc.id}/toggle`, { is_active: false }))
+      .status,
+    403
+  );
+  assert.equal((await apiReq(cashierToken, 'DELETE', `/discounts/${milkDisc.id}`)).status, 403);
+
+  const adminCreated = (await apiReq(adminToken, 'POST', '/discounts', {
+    product_id: juice.id,
+    name: 'API Fixed -30 DA',
+    discount_type: 'fixed_amount',
+    discount_value: 3000,
+    starts_at: isoLocal(yesterday),
+    ends_at: isoLocal(tomorrow),
+    max_quantity: 5,
+  })) as { status: number; data: { id: number; discounted_unit_price_cents: number } };
+  assert.equal(adminCreated.status, 201);
+  assert.equal(adminCreated.data.discounted_unit_price_cents, 17000);
+  assert.equal((await apiReq(adminToken, 'DELETE', `/discounts/${adminCreated.data.id}`)).status, 200);
+});
+
+
+
 

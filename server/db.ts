@@ -598,6 +598,27 @@ export function initializeSchema(db: DatabaseSync): void {
 
     CREATE INDEX IF NOT EXISTS idx_salary_pay_user_period ON employee_salary_payments(user_id, period_month);
     CREATE INDEX IF NOT EXISTS idx_salary_pay_period ON employee_salary_payments(period_month, payment_date DESC);
+
+    CREATE TABLE IF NOT EXISTS product_discounts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      name TEXT,
+      discount_type TEXT NOT NULL CHECK(discount_type IN ('percentage', 'fixed_amount')),
+      discount_value REAL NOT NULL CHECK(discount_value > 0),
+      starts_at TEXT NOT NULL,
+      ends_at TEXT,
+      max_quantity REAL,
+      used_quantity REAL NOT NULL DEFAULT 0 CHECK(used_quantity >= 0),
+      is_active INTEGER NOT NULL DEFAULT 1,
+      notes TEXT,
+      created_by_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_by_name_snapshot TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_product_discounts_product_active ON product_discounts(product_id, is_active);
+    CREATE INDEX IF NOT EXISTS idx_product_discounts_ends_at ON product_discounts(ends_at);
   `);
 
   const productColumns = db.prepare('PRAGMA table_info(products)').all() as Array<{ name: string }>;
@@ -739,6 +760,24 @@ export function initializeSchema(db: DatabaseSync): void {
   const saleItemColumns = db.prepare('PRAGMA table_info(sale_items)').all() as Array<{ name: string }>;
   if (!saleItemColumns.some((col) => col.name === 'loyalty_enabled_snapshot')) {
     db.exec('ALTER TABLE sale_items ADD COLUMN loyalty_enabled_snapshot INTEGER NOT NULL DEFAULT 1;');
+  }
+  if (!saleItemColumns.some((col) => col.name === 'discount_id')) {
+    db.exec('ALTER TABLE sale_items ADD COLUMN discount_id INTEGER REFERENCES product_discounts(id) ON DELETE SET NULL;');
+  }
+  if (!saleItemColumns.some((col) => col.name === 'original_unit_price_cents')) {
+    db.exec('ALTER TABLE sale_items ADD COLUMN original_unit_price_cents INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!saleItemColumns.some((col) => col.name === 'discounted_qty')) {
+    db.exec('ALTER TABLE sale_items ADD COLUMN discounted_qty REAL NOT NULL DEFAULT 0;');
+  }
+  if (!saleItemColumns.some((col) => col.name === 'discount_amount_cents')) {
+    db.exec('ALTER TABLE sale_items ADD COLUMN discount_amount_cents INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!saleItemColumns.some((col) => col.name === 'discount_label_snapshot')) {
+    db.exec('ALTER TABLE sale_items ADD COLUMN discount_label_snapshot TEXT;');
+  }
+  if (!saleColumns.some((col) => col.name === 'promo_discount_cents')) {
+    db.exec('ALTER TABLE sales ADD COLUMN promo_discount_cents INTEGER NOT NULL DEFAULT 0;');
   }
   const returnItemColumns = db.prepare('PRAGMA table_info(return_items)').all() as Array<{ name: string }>;
   if (!returnItemColumns.some((col) => col.name === 'loyalty_enabled_snapshot')) {

@@ -19,9 +19,15 @@ export interface DeviceCryptoAdapter {
   };
 }
 
+export interface DpapiUnprotectResult {
+  value: string | null;
+  transientError: boolean;
+}
+
 export interface DpapiSealAdapter {
   protect: (plainUtf8: string, entropy: string) => string;
   unprotect: (sealedEnvelopeJson: string, entropy: string) => string | null;
+  unprotectWithStatus?: (sealedEnvelopeJson: string, entropy: string) => DpapiUnprotectResult;
 }
 
 export interface VerifiedDeviceIdentity {
@@ -155,19 +161,51 @@ export function parseServerRegistrationCode(input: string): {
   return null;
 }
 
-function runWindowsPowershell(script: string, extraEnv: Record<string, string>, timeoutMs = 8000): string {
+function isTransientProcessError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; signal?: string | null; killed?: boolean; stderr?: string; message?: string };
+  if (e.killed || e.signal === 'SIGTERM' || e.signal === 'SIGKILL') return true;
+  if (
+    e.code === 'ETIMEDOUT' ||
+    e.code === 'EAGAIN' ||
+    e.code === 'EBUSY' ||
+    e.code === 'EMFILE' ||
+    e.code === 'ENFILE'
+  ) {
+    return true;
+  }
+  const msg = `${e.stderr || ''}\n${e.message || ''}`;
+  if (/CryptographicException|Bad Data|Key not valid for use in specified state|padding is invalid|invalid/i.test(msg)) {
+    return false;
+  }
+  return /timed out|ETIMEDOUT|spawn .* EAGAIN|busy|temporarily unavailable/i.test(msg);
+}
+
+function runWindowsPowershell(script: string, extraEnv: Record<string, string>, timeoutMs = 15000): string {
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
-  return execFileSync(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-    {
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      windowsHide: true,
-      env: { ...process.env, ...extraEnv },
-      stdio: ['ignore', 'pipe', 'pipe'],
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+        {
+          encoding: 'utf8',
+          timeout: attempt === 0 ? timeoutMs : Math.max(timeoutMs, 20000),
+          windowsHide: true,
+          env: { ...process.env, ...extraEnv },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
+      ).trim();
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0 && isTransientProcessError(err)) {
+        continue;
+      }
+      throw err;
     }
-  ).trim();
+  }
+  throw lastErr;
 }
 
 function createWindowsCngAdapter(): DeviceCryptoAdapter {
@@ -180,10 +218,15 @@ $keyName = '${WIN_CNG_KEY_NAME}'
 $tpmProvider = [System.Security.Cryptography.CngProvider]::new('Microsoft Platform Crypto Provider')
 $swProvider  = [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider
 
-function Open-OrCreateKey([System.Security.Cryptography.CngProvider]$prov) {
-  if ([System.Security.Cryptography.CngKey]::Exists($keyName, $prov)) {
-    return [System.Security.Cryptography.CngKey]::Open($keyName, $prov)
+function Test-KeyExistsSafe([System.Security.Cryptography.CngProvider]$prov) {
+  try {
+    return [System.Security.Cryptography.CngKey]::Exists($keyName, $prov)
+  } catch {
+    return $null
   }
+}
+
+function Create-DeviceKey([System.Security.Cryptography.CngProvider]$prov) {
   $p = [System.Security.Cryptography.CngKeyCreationParameters]::new()
   $p.Provider = $prov
   $p.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::None
@@ -191,15 +234,38 @@ function Open-OrCreateKey([System.Security.Cryptography.CngProvider]$prov) {
   return [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::ECDsaP256, $keyName, $p)
 }
 
-$backend = 'windows-cng-tpm'
-$tpm = '1'
+$backend = $null
+$tpm = '0'
 $cngKey = $null
-try {
-  $cngKey = Open-OrCreateKey $tpmProvider
-} catch {
-  $backend = 'windows-cng-software'
-  $tpm = '0'
-  $cngKey = Open-OrCreateKey $swProvider
+
+# 1) Always prefer an ALREADY-EXISTING key in TPM or software storage so transient provider glitches
+#    never silently create a competing identity key that invalidates the saved license.
+$tpmExists = Test-KeyExistsSafe $tpmProvider
+if ($tpmExists -eq $true) {
+  $cngKey = [System.Security.Cryptography.CngKey]::Open($keyName, $tpmProvider)
+  $backend = 'windows-cng-tpm'
+  $tpm = '1'
+} else {
+  $swExists = Test-KeyExistsSafe $swProvider
+  if ($swExists -eq $true) {
+    $cngKey = [System.Security.Cryptography.CngKey]::Open($keyName, $swProvider)
+    $backend = 'windows-cng-software'
+    $tpm = '0'
+  } elseif ($tpmExists -eq $null) {
+    # TPM probe failed transiently and no software key exists: throw so caller treats it as transient.
+    throw 'TPM_PROVIDER_TEMPORARILY_UNAVAILABLE'
+  } else {
+    # 2) Key exists in neither provider: create once (prefer TPM, fall back to software KSP).
+    try {
+      $cngKey = Create-DeviceKey $tpmProvider
+      $backend = 'windows-cng-tpm'
+      $tpm = '1'
+    } catch {
+      $cngKey = Create-DeviceKey $swProvider
+      $backend = 'windows-cng-software'
+      $tpm = '0'
+    }
+  }
 }
 
 $eccBlob = $cngKey.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
@@ -359,6 +425,45 @@ function createLocalSealedEcdsaAdapter(
 }
 
 export function createWindowsDpapiAdapter(): DpapiSealAdapter {
+  const unprotectWithStatus = (sealedEnvelopeJson: string, entropy: string): DpapiUnprotectResult => {
+    let parsed: { v?: number; mech?: string; data?: string };
+    try {
+      parsed = JSON.parse(sealedEnvelopeJson) as {
+        v?: number;
+        mech?: string;
+        data?: string;
+      };
+    } catch {
+      return { value: null, transientError: false };
+    }
+    if (!parsed || parsed.v !== 1 || parsed.mech !== 'windows-dpapi' || !parsed.data) {
+      return { value: null, transientError: false };
+    }
+    try {
+      const psScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Security
+$protectedBytes = [Convert]::FromBase64String($env:OMNIPOS_DPAPI_DATA)
+$entropyBytes = [Text.Encoding]::UTF8.GetBytes($env:OMNIPOS_DPAPI_ENTROPY)
+$plain = [System.Security.Cryptography.ProtectedData]::Unprotect(
+  $protectedBytes,
+  $entropyBytes,
+  [System.Security.Cryptography.DataProtectionScope]::LocalMachine
+)
+Write-Output ([Convert]::ToBase64String($plain))
+`;
+      const out = runWindowsPowershell(psScript, {
+        OMNIPOS_DPAPI_DATA: parsed.data,
+        OMNIPOS_DPAPI_ENTROPY: entropy,
+      });
+      return out
+        ? { value: Buffer.from(out, 'base64').toString('utf8'), transientError: false }
+        : { value: null, transientError: true };
+    } catch (err) {
+      return { value: null, transientError: isTransientProcessError(err) };
+    }
+  };
+
   return {
     protect: (plainUtf8: string, entropy: string) => {
       const psScript = `
@@ -382,37 +487,9 @@ Write-Output ([Convert]::ToBase64String($protected))
       }
       return JSON.stringify({ v: 1, mech: 'windows-dpapi', data: out });
     },
-    unprotect: (sealedEnvelopeJson: string, entropy: string) => {
-      try {
-        const parsed = JSON.parse(sealedEnvelopeJson) as {
-          v?: number;
-          mech?: string;
-          data?: string;
-        };
-        if (!parsed || parsed.v !== 1 || parsed.mech !== 'windows-dpapi' || !parsed.data) {
-          return null;
-        }
-        const psScript = `
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Security
-$protectedBytes = [Convert]::FromBase64String($env:OMNIPOS_DPAPI_DATA)
-$entropyBytes = [Text.Encoding]::UTF8.GetBytes($env:OMNIPOS_DPAPI_ENTROPY)
-$plain = [System.Security.Cryptography.ProtectedData]::Unprotect(
-  $protectedBytes,
-  $entropyBytes,
-  [System.Security.Cryptography.DataProtectionScope]::LocalMachine
-)
-Write-Output ([Convert]::ToBase64String($plain))
-`;
-        const out = runWindowsPowershell(psScript, {
-          OMNIPOS_DPAPI_DATA: parsed.data,
-          OMNIPOS_DPAPI_ENTROPY: entropy,
-        });
-        return out ? Buffer.from(out, 'base64').toString('utf8') : null;
-      } catch {
-        return null;
-      }
-    },
+    unprotect: (sealedEnvelopeJson: string, entropy: string) =>
+      unprotectWithStatus(sealedEnvelopeJson, entropy).value,
+    unprotectWithStatus,
   };
 }
 

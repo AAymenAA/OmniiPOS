@@ -56,9 +56,12 @@ import {
   sanitizeTypedNumericValue,
 } from '../utils/keypad';
 import {
-  calculateTieredLinePricing,
+  calculateEffectiveLinePricing,
+  computeDiscountedUnitPriceCents,
+  formatDiscountLabel,
   getActiveCartStorageKey,
   getPosCatalogPrefsStorageKey,
+  getProductDiscountStatus,
   groupProductsByCategory,
   loadActiveCart,
   loadPosCatalogPrefs,
@@ -246,6 +249,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const [loyaltyLookupLoading, setLoyaltyLookupLoading] = useState(false);
   const [redeemPointsInput, setRedeemPointsInput] = useState('');
   const [selectedRewardId, setSelectedRewardId] = useState<number | null>(null);
+  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const qtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
@@ -487,8 +491,13 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     void loadLoyaltyMeta();
   }, [loadLoyaltyMeta]);
 
+  useEffect(() => {
+    const id = window.setInterval(() => setNowTick(Date.now()), 30000);
+    return () => window.clearInterval(id);
+  }, []);
+
   useRealtimeEvent(
-    ['product:changed', 'sale:created', 'sale:voided', 'return:created', 'purchase:changed', 'database:restored'],
+    ['product:changed', 'discount:changed', 'sale:created', 'sale:voided', 'return:created', 'purchase:changed', 'database:restored'],
     () => {
       void loadProducts();
     },
@@ -900,19 +909,28 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   const cartTotalCents = useMemo(
     () =>
       cart.reduce(
-        (sum, l) => sum + calculateTieredLinePricing(l.product, l.qty).lineTotalCents,
+        (sum, l) => sum + calculateEffectiveLinePricing(l.product, l.qty, nowTick, currency).lineTotalCents,
         0
       ),
-    [cart]
+    [cart, nowTick, currency]
+  );
+
+  const cartPromoSavingsCents = useMemo(
+    () =>
+      cart.reduce(
+        (sum, l) => sum + calculateEffectiveLinePricing(l.product, l.qty, nowTick, currency).discountAmountCents,
+        0
+      ),
+    [cart, nowTick, currency]
   );
 
   const eligibleSubtotalCents = useMemo(
     () =>
       cart.reduce((sum, l) => {
         if (l.product.loyalty_enabled === 0) return sum;
-        return sum + calculateTieredLinePricing(l.product, l.qty).lineTotalCents;
+        return sum + calculateEffectiveLinePricing(l.product, l.qty, nowTick, currency).lineTotalCents;
       }, 0),
-    [cart]
+    [cart, nowTick, currency]
   );
 
   const selectedReward = useMemo(
@@ -1741,7 +1759,16 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                     </div>
                   ) : viewMode === 'grid' ? (
                     <div className="grid grid-cols-2 sm:grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-2 content-start">
-                      {pagedCategoryProducts.map((p) => (
+                      {pagedCategoryProducts.map((p) => {
+                        const disc = p.active_discount;
+                        const discActive = Boolean(disc && getProductDiscountStatus(disc, nowTick) === 'active');
+                        const discPrice = discActive && disc
+                          ? computeDiscountedUnitPriceCents(p.unit_selling_price_cents, disc).discountedUnitPriceCents
+                          : p.unit_selling_price_cents;
+                        const remPromo = discActive && disc && disc.max_quantity && disc.max_quantity > 0
+                          ? Math.max(0, Math.round((disc.max_quantity - disc.used_quantity) * 1000) / 1000)
+                          : null;
+                        return (
                         <button
                           key={p.id}
                           type="button"
@@ -1773,15 +1800,44 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                               )}
                             </div>
                           </div>
-                          <div className="mt-2 font-mono text-base font-extrabold text-[#174A83] tabular-nums">
-                            {formatDZD(p.unit_selling_price_cents, lang, currency)}
+                          <div className="mt-2 font-mono tabular-nums">
+                            {discActive && disc ? (
+                              <div className="flex flex-col">
+                                <span className="text-[11px] font-semibold text-emerald-700">
+                                  {formatDiscountLabel(disc, currency)}
+                                  {remPromo !== null ? ` · ${formatQty(remPromo)} ${t.discounts.posPromoRemaining}` : ''}
+                                </span>
+                                <div className="flex items-baseline gap-1.5 flex-wrap">
+                                  <span className="text-base font-extrabold text-[#174A83]">
+                                    {formatDZD(discPrice, lang, currency)}
+                                  </span>
+                                  <span className="text-[11px] text-slate-400 line-through">
+                                    {formatDZD(p.unit_selling_price_cents, lang, currency)}
+                                  </span>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="text-base font-extrabold text-[#174A83]">
+                                {formatDZD(p.unit_selling_price_cents, lang, currency)}
+                              </div>
+                            )}
                           </div>
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 xl:grid-cols-2 gap-2 content-start">
-                      {pagedCategoryProducts.map((p) => (
+                      {pagedCategoryProducts.map((p) => {
+                        const disc = p.active_discount;
+                        const discActive = Boolean(disc && getProductDiscountStatus(disc, nowTick) === 'active');
+                        const discPrice = discActive && disc
+                          ? computeDiscountedUnitPriceCents(p.unit_selling_price_cents, disc).discountedUnitPriceCents
+                          : p.unit_selling_price_cents;
+                        const remPromo = discActive && disc && disc.max_quantity && disc.max_quantity > 0
+                          ? Math.max(0, Math.round((disc.max_quantity - disc.used_quantity) * 1000) / 1000)
+                          : null;
+                        return (
                         <button
                           key={p.id}
                           type="button"
@@ -1811,13 +1867,34 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                                     .join(' · ')}
                                 </span>
                               )}
+                              {discActive && disc && (
+                                <span className="font-semibold text-emerald-700">
+                                  {' · '}
+                                  {formatDiscountLabel(disc, currency)}
+                                  {remPromo !== null ? ` (${formatQty(remPromo)} ${t.discounts.posPromoRemaining})` : ''}
+                                </span>
+                              )}
                             </span>
                           </span>
-                          <span className="font-mono text-sm font-extrabold text-[#174A83] tabular-nums shrink-0">
-                            {formatDZD(p.unit_selling_price_cents, lang, currency)}
+                          <span className="font-mono tabular-nums shrink-0 text-end">
+                            {discActive ? (
+                              <>
+                                <span className="block text-sm font-extrabold text-[#174A83]">
+                                  {formatDZD(discPrice, lang, currency)}
+                                </span>
+                                <span className="block text-[10px] text-slate-400 line-through">
+                                  {formatDZD(p.unit_selling_price_cents, lang, currency)}
+                                </span>
+                              </>
+                            ) : (
+                              <span className="text-sm font-extrabold text-[#174A83]">
+                                {formatDZD(p.unit_selling_price_cents, lang, currency)}
+                              </span>
+                            )}
                           </span>
                         </button>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1971,7 +2048,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               </div>
             ) : (
               cart.map((line) => {
-                const pricing = calculateTieredLinePricing(line.product, line.qty);
+                const pricing = calculateEffectiveLinePricing(line.product, line.qty, nowTick, currency);
                 const isRowSelected =
                   effectiveKeypadTarget.type === 'qty' && effectiveKeypadTarget.key === line.key;
                 const displayQty =
@@ -1997,7 +2074,15 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                       <div className="text-base xl:text-[17px] font-extrabold text-[#102D55] leading-snug line-clamp-2">
                         {lang === 'ar' ? line.product.name_ar : line.product.name_fr}
                       </div>
-                      {pricing.hasPackPricing && (
+                      {pricing.hasActiveDiscount && (
+                        <div className="mt-0.5 text-xs text-emerald-700 font-bold truncate tabular-nums">
+                          {pricing.discountLabel}
+                          {pricing.regularQty > 0
+                            ? ` · ${formatQty(pricing.discountedQty)} ${t.discounts.posPromoSplit} + ${formatQty(pricing.regularQty)} ${t.discounts.posRegularPrice}`
+                            : ` · -${formatDZD(pricing.discountAmountCents, lang, currency)}`}
+                        </div>
+                      )}
+                      {!pricing.hasActiveDiscount && pricing.hasPackPricing && (
                         <div className="mt-0.5 text-xs text-[#00875A] font-bold truncate tabular-nums">
                           {pricing.packsCount} {t.pos.packBadge} (×{pricing.unitsPerPack})
                           {pricing.remainderUnits > 0 && ` + ${formatQty(pricing.remainderUnits)}`}
@@ -2090,8 +2175,21 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                       </button>
                     </div>
 
-                    <div className="text-end font-mono text-sm xl:text-base font-bold text-[#174A83] tabular-nums truncate">
-                      {formatDZD(pricing.unitPriceCents, lang, currency)}
+                    <div className="text-end font-mono tabular-nums truncate">
+                      {pricing.hasActiveDiscount ? (
+                        <>
+                          <div className="text-sm xl:text-base font-bold text-[#174A83]">
+                            {formatDZD(pricing.effectiveUnitPriceCents, lang, currency)}
+                          </div>
+                          <div className="text-[10px] text-slate-400 line-through">
+                            {formatDZD(pricing.unitPriceCents, lang, currency)}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="text-sm xl:text-base font-bold text-[#174A83]">
+                          {formatDZD(pricing.unitPriceCents, lang, currency)}
+                        </div>
+                      )}
                     </div>
 
                     <div className="text-end font-mono text-base xl:text-lg font-black text-[#102D55] tabular-nums truncate">
@@ -2268,6 +2366,15 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               </div>
             )}
 
+            {cartPromoSavingsCents > 0 && (
+              <div className="flex items-center justify-between px-1 text-xs font-bold text-emerald-700">
+                <span>{t.discounts.posPromoSavings}</span>
+                <span className="font-mono tabular-nums">
+                  -{formatDZD(cartPromoSavingsCents, lang, currency)}
+                </span>
+              </div>
+            )}
+
             {/* Very Large, Prominent Green Grand Total Banner (Alone) */}
             <div className="rounded-xl bg-[#00875A] px-5 py-3.5 flex items-center justify-between gap-3 text-white shadow-sm">
               <span className="text-lg xl:text-xl font-black uppercase tracking-wide text-emerald-50">
@@ -2410,7 +2517,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
 
                       <div className="rounded-lg border border-slate-200 bg-white divide-y divide-slate-100 max-h-40 overflow-y-auto">
                         {inv.items.map((line) => {
-                          const pricing = calculateTieredLinePricing(line.product, line.qty);
+                          const pricing = calculateEffectiveLinePricing(line.product, line.qty, nowTick, currency);
                           return (
                             <div
                               key={line.key}

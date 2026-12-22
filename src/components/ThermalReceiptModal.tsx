@@ -181,7 +181,10 @@ export const ThermalReceiptModal: React.FC<ThermalReceiptModalProps> = ({
                 <span>{t.total}</span>
               </div>
               {sale?.items?.map((item) => {
+                const itemDiscountCents = Number(item.discount_amount_cents || 0);
+                const hasPromoDiscount = itemDiscountCents > 0;
                 const isTieredPack =
+                  !hasPromoDiscount &&
                   !item.is_pack &&
                   item.units_per_pack_snapshot >= 2 &&
                   item.qty >= item.units_per_pack_snapshot &&
@@ -196,27 +199,45 @@ export const ThermalReceiptModal: React.FC<ThermalReceiptModalProps> = ({
                   isTieredPack && packs > 0
                     ? Math.round((item.line_total_cents - Math.round(remUnits * item.unit_price_cents)) / packs)
                     : 0;
+                const discountedQty = Number(item.discounted_qty || 0);
+                const regularQty = Math.max(0, Math.round((item.qty - discountedQty) * 1000) / 1000);
+                const origUnitCents = Number(item.original_unit_price_cents || item.unit_price_cents);
 
                 return (
                   <div key={item.id} className="py-1 border-b border-dotted border-slate-200 last:border-0">
                     <div className="font-medium truncate">
                       {item.product_name_snapshot}{' '}
                       {item.is_pack ? `(${t.pos.packBadge} x${item.units_per_pack_snapshot})` : ''}
+                      {hasPromoDiscount && item.discount_label_snapshot ? ` (${item.discount_label_snapshot})` : ''}
                     </div>
                     <div className="flex justify-between text-[11px] text-slate-700">
                       <span className="tabular-nums">
-                        {isTieredPack
-                          ? `${formatQty(item.qty)} (${packs} ${t.pos.packBadge} × ${formatDZD(packPrice, lang, currency)}${
-                              remUnits > 0
-                                ? ` + ${formatQty(remUnits)} × ${formatDZD(item.unit_price_cents, lang, currency)}`
+                        {hasPromoDiscount
+                          ? `${formatQty(discountedQty)} × ${formatDZD(item.unit_price_cents, lang, currency)}${
+                              regularQty > 0
+                                ? ` + ${formatQty(regularQty)} × ${formatDZD(origUnitCents, lang, currency)}`
                                 : ''
-                            })`
-                          : `${formatQty(item.qty)} × ${formatDZD(item.unit_price_cents, lang, currency)}`}
+                            }`
+                          : isTieredPack
+                            ? `${formatQty(item.qty)} (${packs} ${t.pos.packBadge} × ${formatDZD(packPrice, lang, currency)}${
+                                remUnits > 0
+                                  ? ` + ${formatQty(remUnits)} × ${formatDZD(item.unit_price_cents, lang, currency)}`
+                                  : ''
+                              })`
+                            : `${formatQty(item.qty)} × ${formatDZD(item.unit_price_cents, lang, currency)}`}
                       </span>
                       <span className="font-semibold tabular-nums">
                         {formatDZD(item.line_total_cents, lang, currency)}
                       </span>
                     </div>
+                    {hasPromoDiscount && (
+                      <div className="flex justify-between text-[10px] text-emerald-700 tabular-nums">
+                        <span>
+                          {t.discounts.receiptNormalUnit}: {formatDZD(origUnitCents, lang, currency)}
+                        </span>
+                        <span>-{formatDZD(itemDiscountCents, lang, currency)}</span>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -238,6 +259,14 @@ export const ThermalReceiptModal: React.FC<ThermalReceiptModalProps> = ({
             </div>
 
             <div className="space-y-1 text-[11px]">
+              {sale && Number(sale.promo_discount_cents || 0) > 0 && (
+                <div className="flex justify-between text-emerald-700 font-semibold">
+                  <span>{t.discounts.receiptPromoDiscount}:</span>
+                  <span className="tabular-nums">
+                    -{formatDZD(Number(sale.promo_discount_cents || 0), lang, currency)}
+                  </span>
+                </div>
+              )}
               {sale && Number(sale.loyalty_discount_cents || 0) > 0 && (
                 <>
                   <div className="flex justify-between">

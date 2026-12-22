@@ -1,5 +1,5 @@
 import type { Product } from '../types/omnipos';
-import { calculateTieredLinePricing, type PosCartLine } from './posCart';
+import { calculateEffectiveLinePricing, type PosCartLine } from './posCart';
 
 export interface HeldInvoice {
   id: string;
@@ -66,7 +66,7 @@ export function summarizeHeldInvoice(invoice: HeldInvoice): {
   let totalCents = 0;
   for (const line of invoice.items) {
     units += line.qty;
-    totalCents += calculateTieredLinePricing(line.product, line.qty).lineTotalCents;
+    totalCents += calculateEffectiveLinePricing(line.product, line.qty).lineTotalCents;
   }
   return {
     linesCount: invoice.items.length,

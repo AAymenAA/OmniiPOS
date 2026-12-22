@@ -1244,6 +1244,97 @@ export function createApiRouter(ctx: DbContext) {
     })
   );
 
+  // Product Discounts & Promotions
+  router.get(
+    '/discounts',
+    requireAuth,
+    requirePermission('products.view'),
+    asyncHandler(async (req, res) => {
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const status = typeof req.query.status === 'string' ? (req.query.status as 'all' | 'active' | 'scheduled' | 'expired' | 'exhausted' | 'paused') : undefined;
+      const productId = req.query.productId ? Number.parseInt(String(req.query.productId), 10) : undefined;
+      res.json(
+        await svc.listProductDiscounts(ctx.db, {
+          search,
+          status,
+          productId: productId && Number.isInteger(productId) ? productId : undefined,
+        })
+      );
+    })
+  );
+
+  router.post(
+    '/discounts',
+    requireAuth,
+    requirePermission('products.manage'),
+    asyncHandler(async (req, res) => {
+      const created = await svc.createProductDiscount(ctx.db, req.currentUser!, req.body || {});
+      await cache.onProductDeleted();
+      ctx.realtime?.broadcast('discount:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: created.id,
+      });
+      res.status(201).json(created);
+    })
+  );
+
+  router.put(
+    '/discounts/:id',
+    requireAuth,
+    requirePermission('products.manage'),
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid discount ID');
+      const updated = await svc.updateProductDiscount(ctx.db, req.currentUser!, id, req.body || {});
+      await cache.onProductDeleted();
+      ctx.realtime?.broadcast('discount:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: updated.id,
+      });
+      res.json(updated);
+    })
+  );
+
+  router.patch(
+    '/discounts/:id/toggle',
+    requireAuth,
+    requirePermission('products.manage'),
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid discount ID');
+      const isActive =
+        req.body && typeof req.body.is_active === 'boolean' ? req.body.is_active : undefined;
+      const updated = await svc.toggleProductDiscount(ctx.db, req.currentUser!, id, isActive);
+      await cache.onProductDeleted();
+      ctx.realtime?.broadcast('discount:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: updated.id,
+      });
+      res.json(updated);
+    })
+  );
+
+  router.delete(
+    '/discounts/:id',
+    requireAuth,
+    requirePermission('products.manage'),
+    asyncHandler(async (req, res) => {
+      const id = Number.parseInt(req.params.id, 10);
+      if (Number.isNaN(id)) throw new AppError(400, 'Invalid discount ID');
+      const result = await svc.deleteProductDiscount(ctx.db, req.currentUser!, id);
+      await cache.onProductDeleted();
+      ctx.realtime?.broadcast('discount:changed', {
+        terminalId: req.terminalContext?.terminalId,
+        actorName: req.currentUser!.full_name,
+        entityId: id,
+      });
+      res.json(result);
+    })
+  );
+
   // Inventory
   router.get(
     '/inventory/stock',
@@ -1578,6 +1669,14 @@ export function createApiRouter(ctx: DbContext) {
             entityId: (sale as { customer_id?: number }).customer_id,
           });
         }
+        if (Number((sale as { promo_discount_cents?: number }).promo_discount_cents || 0) > 0) {
+          await cache.onProductDeleted();
+          ctx.realtime?.broadcast('discount:changed', {
+            terminalId: req.terminalContext?.terminalId,
+            actorName: req.currentUser!.full_name,
+            entityId: (sale as { id?: number }).id,
+          });
+        }
       }
       res.status(isDeduplicated ? 200 : 201).json(sale);
     })
@@ -1605,6 +1704,14 @@ export function createApiRouter(ctx: DbContext) {
           terminalId: req.terminalContext?.terminalId,
           actorName: req.currentUser!.full_name,
           entityId: (voided as { customer_id?: number }).customer_id,
+        });
+      }
+      if (Number((voided as { promo_discount_cents?: number }).promo_discount_cents || 0) > 0) {
+        await cache.onProductDeleted();
+        ctx.realtime?.broadcast('discount:changed', {
+          terminalId: req.terminalContext?.terminalId,
+          actorName: req.currentUser!.full_name,
+          entityId: id,
         });
       }
       res.json(voided);
