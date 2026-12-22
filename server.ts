@@ -35,11 +35,40 @@ export function isAllowedLanOrigin(origin: string, extraAllowedHosts?: Set<strin
     if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
     if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
     if (/^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+    if (/^169\.254\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
     if (extraAllowedHosts && extraAllowedHosts.has(host)) return true;
     return host.endsWith('.local');
   } catch {
     return false;
   }
+}
+
+export function createLanCorsMiddleware(dbPath: string): express.RequestHandler {
+  return (req, res, next) => {
+    const origin = req.headers.origin;
+    const configuredHosts = getConfiguredOriginHosts(dbPath);
+    if (origin && isAllowedLanOrigin(origin, configuredHosts)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader(
+        'Vary',
+        'Origin, Access-Control-Request-Headers, Access-Control-Request-Private-Network'
+      );
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type, Authorization, Accept-Language, X-Terminal-Id, X-Terminal-Name, X-Backup-Filename, X-Idempotency-Key'
+      );
+      res.setHeader('Access-Control-Max-Age', '86400');
+      if (req.headers['access-control-request-private-network'] === 'true') {
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  };
 }
 
 async function openInitialDatabase(): Promise<{ db: DbClient; startupError: string | null }> {
@@ -85,24 +114,7 @@ export async function startServer() {
   });
 
   // Allow Electron client terminals and LAN browsers to call this local server
-  app.use('/api', (req, res, next) => {
-    const origin = req.headers.origin;
-    const configuredHosts = getConfiguredOriginHosts(DB_PATH);
-    if (origin && isAllowedLanOrigin(origin, configuredHosts)) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-      res.setHeader(
-        'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, Accept-Language, X-Terminal-Id, X-Terminal-Name, X-Backup-Filename, X-Idempotency-Key'
-      );
-      if (req.method === 'OPTIONS') {
-        res.status(204).end();
-        return;
-      }
-    }
-    next();
-  });
+  app.use('/api', createLanCorsMiddleware(DB_PATH));
 
   app.use(express.json({ limit: '25mb' }));
 

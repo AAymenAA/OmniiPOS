@@ -30,7 +30,7 @@ export function normalizeServerUrl(raw: unknown): string {
   if (!/^https?:\/\//i.test(value)) {
     value = `http://${value}`;
   }
-  value = value.replace(/\/+$/, '');
+  value = value.split('#')[0].split('?')[0].replace(/\/+$/, '');
   if (value.toLowerCase().endsWith('/api')) {
     value = value.slice(0, -4);
   }

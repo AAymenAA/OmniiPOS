@@ -3420,12 +3420,13 @@ test('OmniPOS WebSocket /ws real-time LAN sync & LAN CORS origin whitelist', asy
   const { createRealtimeHub } = await import('../server/realtime.ts');
   const { createApiRouter } = await import('../server/routes.ts');
   const { createAuthToken } = await import('../server/security.ts');
-  const { isAllowedLanOrigin } = await import('../server.ts');
+  const { createLanCorsMiddleware, isAllowedLanOrigin } = await import('../server.ts');
 
   // 1) LAN CORS origin checks
   assert.equal(isAllowedLanOrigin('http://192.168.1.50:3000'), true);
   assert.equal(isAllowedLanOrigin('http://10.0.0.15:3000'), true);
   assert.equal(isAllowedLanOrigin('http://172.16.4.10:3000'), true);
+  assert.equal(isAllowedLanOrigin('http://169.254.12.34:3000'), true);
   assert.equal(isAllowedLanOrigin('http://caisse-serveur.local:3000'), true);
   assert.equal(isAllowedLanOrigin('http://localhost:3000'), true);
   assert.equal(isAllowedLanOrigin('https://evil.example.com'), false);
@@ -3437,6 +3438,7 @@ test('OmniPOS WebSocket /ws real-time LAN sync & LAN CORS origin whitelist', asy
   const cache = new PosCache();
   const db = createDatabase(dbPath);
   const app = express();
+  app.use('/api', createLanCorsMiddleware(dbPath));
   app.use(express.json());
   const server = http.createServer(app);
   const realtime = createRealtimeHub(server);
@@ -3444,6 +3446,21 @@ test('OmniPOS WebSocket /ws real-time LAN sync & LAN CORS origin whitelist', asy
 
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;
+
+  // Verify LAN CORS preflight (including Private Network Access & PATCH)
+  const preflightRes = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
+    method: 'OPTIONS',
+    headers: {
+      Origin: 'http://127.0.0.1:54321',
+      'Access-Control-Request-Method': 'POST',
+      'Access-Control-Request-Headers': 'content-type,accept-language,x-terminal-id,x-terminal-name',
+      'Access-Control-Request-Private-Network': 'true',
+    },
+  });
+  assert.equal(preflightRes.status, 204);
+  assert.equal(preflightRes.headers.get('access-control-allow-origin'), 'http://127.0.0.1:54321');
+  assert.equal(preflightRes.headers.get('access-control-allow-private-network'), 'true');
+  assert.match(preflightRes.headers.get('access-control-allow-methods') || '', /\bPATCH\b/);
 
   const sockets: InstanceType<typeof WebSocket>[] = [];
   t.after(async () => {

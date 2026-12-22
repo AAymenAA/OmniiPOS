@@ -119,6 +119,21 @@ async function parseErrorResponse(
   return { message, code };
 }
 
+function buildNetworkError(baseUrl: string, err: unknown): unknown {
+  if (
+    err instanceof TypeError ||
+    (err instanceof Error && /failed to fetch|networkerror|load failed/i.test(err.message))
+  ) {
+    const target = baseUrl || (typeof window !== 'undefined' ? window.location.origin : 'server');
+    const message =
+      currentLanguage === 'ar'
+        ? `تعذر الاتصال بجهاز السيرفر (${target}). تأكد من تشغيل برنامج OmniPOS على السيرفر، وصحة عنوان IP والمنفذ، والسماح بالمنفذ في جدار الحماية (Windows Firewall).`
+        : `Impossible de joindre le serveur (${target}). Vérifiez qu’OmniPOS est lancé sur le serveur, que l’adresse IP/port est correcte et que le pare-feu Windows autorise le port.`;
+    return new ApiError(0, message, 'NETWORK_ERROR');
+  }
+  return err;
+}
+
 export async function refreshSessionSingleFlight(): Promise<RefreshedSessionPayload | null> {
   if (activeRefreshPromise) {
     return activeRefreshPromise;
@@ -232,12 +247,22 @@ async function executeAuthenticatedFetch(
 
   const tokenUsed = authTokenInMemory;
   const initialReq = buildRequest(tokenUsed);
-  let response = await fetch(initialReq.url, initialReq.init);
+  const targetBase = getApiBaseUrl();
+  let response: Response;
+  try {
+    response = await fetch(initialReq.url, initialReq.init);
+  } catch (err) {
+    throw buildNetworkError(targetBase, err);
+  }
 
   if (response.status === 401 && allowRefresh) {
     if (authTokenInMemory && tokenUsed && authTokenInMemory !== tokenUsed) {
       const retryReq = buildRequest(authTokenInMemory);
-      response = await fetch(retryReq.url, retryReq.init);
+      try {
+        response = await fetch(retryReq.url, retryReq.init);
+      } catch (err) {
+        throw buildNetworkError(targetBase, err);
+      }
       return response;
     }
 
@@ -248,7 +273,11 @@ async function executeAuthenticatedFetch(
     }
 
     const retryReq = buildRequest(refreshed.token);
-    response = await fetch(retryReq.url, retryReq.init);
+    try {
+      response = await fetch(retryReq.url, retryReq.init);
+    } catch (err) {
+      throw buildNetworkError(targetBase, err);
+    }
   }
 
   return response;
@@ -305,10 +334,15 @@ export async function companyAdminRequest<T>(
   }
 
   const baseUrl = explicitBaseUrl !== undefined ? explicitBaseUrl : getApiBaseUrl();
-  const response = await fetch(`${baseUrl}/api/company-admin${path}`, {
-    ...options,
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}/api/company-admin${path}`, {
+      ...options,
+      headers,
+    });
+  } catch (err) {
+    throw buildNetworkError(baseUrl, err);
+  }
 
   if (!response.ok) {
     if (response.status === 401 && !isPublicCompanyAdminPath(path)) {
