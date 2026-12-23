@@ -248,7 +248,7 @@ export const ReportsPage: React.FC = () => {
       'Cash_Sessions'
     );
     XLSX.writeFile(wb, `OmniPOS_Report_${startDate}_to_${endDate}.xlsx`);
-    notify('success', 'Excel exported');
+    notify('success', t.excelExported);
   };
 
   return (

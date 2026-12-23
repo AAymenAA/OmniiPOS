@@ -87,9 +87,138 @@ export const ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
   ],
 };
 
+export const ALL_PERMISSION_KEYS: readonly PermissionKey[] = ROLE_PERMISSIONS.admin;
+const VALID_PERMISSION_SET = new Set<string>(ALL_PERMISSION_KEYS);
+
+export function parseCustomPermissions(raw: unknown): PermissionKey[] | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  let list: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      list = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(list)) return null;
+  const dedup = new Set<PermissionKey>();
+  for (const item of list) {
+    if (typeof item === 'string' && VALID_PERMISSION_SET.has(item)) {
+      dedup.add(item as PermissionKey);
+    }
+  }
+  return Array.from(dedup);
+}
+
+export function sanitizeCustomPermissions(input: unknown): PermissionKey[] | null {
+  if (input === null || input === undefined) return null;
+  if (!Array.isArray(input)) {
+    throw new BackupValidationError('Custom permissions must be an array', 'INVALID_PERMISSIONS');
+  }
+  const dedup = new Set<PermissionKey>();
+  for (const item of input) {
+    if (typeof item !== 'string' || !VALID_PERMISSION_SET.has(item)) {
+      throw new BackupValidationError(`Unknown permission key: ${String(item)}`, 'INVALID_PERMISSIONS');
+    }
+    dedup.add(item as PermissionKey);
+  }
+  return Array.from(dedup);
+}
+
+export function resolveUserPermissions(
+  userOrRole: Pick<User, 'role' | 'custom_permissions'> | UserRole
+): PermissionKey[] {
+  if (typeof userOrRole === 'string') {
+    return [...(ROLE_PERMISSIONS[userOrRole] || [])];
+  }
+  if (Array.isArray(userOrRole.custom_permissions)) {
+    const dedup = new Set<PermissionKey>();
+    for (const p of userOrRole.custom_permissions) {
+      if (VALID_PERMISSION_SET.has(p)) dedup.add(p);
+    }
+    return Array.from(dedup);
+  }
+  return [...(ROLE_PERMISSIONS[userOrRole.role] || [])];
+}
+
+export function hasUserPermission(
+  user: Pick<User, 'role' | 'custom_permissions'>,
+  permission: PermissionKey
+): boolean {
+  return resolveUserPermissions(user).includes(permission);
+}
+
 export function hasPermission(role: UserRole, permission: PermissionKey): boolean {
   const perms = ROLE_PERMISSIONS[role];
   return Array.isArray(perms) && perms.includes(permission);
+}
+
+export class BackupValidationError extends Error {
+  status: number;
+  code: string;
+  constructor(message: string, code = 'INVALID_BACKUP_FILENAME', status = 400) {
+    super(message);
+    this.name = 'BackupValidationError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export class LoginRateLimiter {
+  private readonly maxAttempts: number;
+  private readonly windowMs: number;
+  private readonly maxEntries: number;
+  private readonly buckets = new Map<string, { count: number; resetAt: number }>();
+
+  constructor(options?: { maxAttempts?: number; windowMs?: number; maxEntries?: number }) {
+    this.maxAttempts = options?.maxAttempts ?? 10;
+    this.windowMs = options?.windowMs ?? 5 * 60 * 1000;
+    this.maxEntries = options?.maxEntries ?? 2000;
+  }
+
+  private prune(now: number): void {
+    if (this.buckets.size < this.maxEntries) return;
+    for (const [k, v] of this.buckets.entries()) {
+      if (v.resetAt <= now) {
+        this.buckets.delete(k);
+      }
+    }
+    if (this.buckets.size >= this.maxEntries) {
+      const oldestKey = this.buckets.keys().next().value;
+      if (oldestKey !== undefined) this.buckets.delete(oldestKey);
+    }
+  }
+
+  check(key: string): { allowed: boolean; retryAfterSec: number } {
+    const now = Date.now();
+    const bucket = this.buckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      if (bucket) this.buckets.delete(key);
+      return { allowed: true, retryAfterSec: 0 };
+    }
+    if (bucket.count >= this.maxAttempts) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)),
+      };
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  recordFailure(key: string): void {
+    const now = Date.now();
+    this.prune(now);
+    const existing = this.buckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      this.buckets.set(key, { count: 1, resetAt: now + this.windowMs });
+    } else {
+      existing.count += 1;
+    }
+  }
+
+  reset(key: string): void {
+    this.buckets.delete(key);
+  }
 }
 
 export function hashPassword(password: string): string {
@@ -269,12 +398,12 @@ export function resolveSafeBackupPath(baseDir: string, filename: string): string
     (lower.endsWith('.db') && cleanName.length > 3) ||
     (lower.endsWith('.json') && cleanName.length > 5);
   if (!cleanName || !isAllowedExt) {
-    throw new Error('Invalid backup filename');
+    throw new BackupValidationError('Invalid backup filename', 'INVALID_BACKUP_FILENAME', 400);
   }
   const resolvedBase = path.resolve(baseDir);
   const resolvedTarget = path.resolve(resolvedBase, cleanName);
   if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
-    throw new Error('Path traversal rejected');
+    throw new BackupValidationError('Path traversal rejected', 'INVALID_BACKUP_FILENAME', 400);
   }
   return resolvedTarget;
 }

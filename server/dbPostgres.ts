@@ -15,6 +15,7 @@ const PG_SCHEMA_SQL = `
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('admin', 'manager', 'cashier', 'inventory_manager')),
     is_active INTEGER NOT NULL DEFAULT 1,
+    custom_permissions TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   );
@@ -564,6 +565,9 @@ export async function initializePostgresSchema(client: DbClient): Promise<void> 
   await client.exec(PG_SCHEMA_SQL);
   await client.exec(
     "ALTER TABLE terminals ADD COLUMN IF NOT EXISTS device_role TEXT NOT NULL DEFAULT 'client';"
+  );
+  await client.exec(
+    'ALTER TABLE users ADD COLUMN IF NOT EXISTS custom_permissions TEXT;'
   );
   await client.exec(
     'ALTER TABLE sales ADD COLUMN IF NOT EXISTS idempotency_key TEXT;'

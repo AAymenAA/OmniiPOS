@@ -726,8 +726,8 @@ export const SettingsPage: React.FC = () => {
               <div
                 className={`rounded-xl border p-4 space-y-3 ${
                   updateResult.updateAvailable
-                    ? 'border-amber-300 bg-amber-50/70'
-                    : 'border-emerald-200 bg-emerald-50/60'
+                    ? 'border-amber-300 dark:border-amber-500/40 bg-amber-50/70 dark:bg-amber-950/35'
+                    : 'border-emerald-200 dark:border-emerald-500/40 bg-emerald-50/60 dark:bg-emerald-950/35'
                 }`}
               >
                 <div className="flex flex-wrap items-center justify-between gap-3">

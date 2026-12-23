@@ -23,10 +23,15 @@ import {
   isCompanyAdminAccountValid,
 } from './companyAdminAuth.ts';
 import {
+  ALL_PERMISSION_KEYS,
+  BackupValidationError,
   createAuthToken,
   createCompanyAdminToken,
-  hasPermission,
+  hasUserPermission,
+  LoginRateLimiter,
+  parseCustomPermissions,
   resolveSafeBackupPath,
+  resolveUserPermissions,
   ROLE_PERMISSIONS,
   verifyAuthToken,
   verifyCompanyAdminToken,
@@ -109,6 +114,13 @@ const asyncHandler = (
 export function createApiRouter(ctx: DbContext) {
   const router = express.Router();
   const cache = ctx.cache ?? new PosCache();
+  const loginLimiter = new LoginRateLimiter({ maxAttempts: 10, windowMs: 5 * 60 * 1000 });
+  const companyAdminLimiter = new LoginRateLimiter({ maxAttempts: 10, windowMs: 5 * 60 * 1000 });
+
+  const getLoginLimitKey = (req: express.Request, username: string): string => {
+    const ip = req.terminalContext?.ipAddress || req.socket?.remoteAddress || 'unknown';
+    return `${ip}:${username.trim().toLowerCase()}`;
+  };
 
   const attachTerminal: express.RequestHandler = (req, _res, next) => {
     req.terminalContext = parseTerminalFromRequest(req);
@@ -128,18 +140,21 @@ export function createApiRouter(ctx: DbContext) {
       res.status(401).json({ error: 'Invalid or expired session token', code: 'INVALID_TOKEN' });
       return;
     }
-    const user = await ctx.db.get<User>(
-      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+    const userRow = await ctx.db.get<Omit<User, 'custom_permissions'> & { custom_permissions?: string | null }>(
+      'SELECT id, username, full_name, role, is_active, custom_permissions, created_at, updated_at FROM users WHERE id = ?',
       payload.userId
     );
-    if (!user || !user.is_active) {
+    if (!userRow || !userRow.is_active) {
       res.status(401).json({ error: 'Account unavailable or deactivated', code: 'USER_INACTIVE' });
       return;
     }
-    req.currentUser = user;
+    req.currentUser = {
+      ...userRow,
+      custom_permissions: parseCustomPermissions(userRow.custom_permissions),
+    };
     const termCtx = req.terminalContext ?? svc.DEFAULT_TERMINAL;
     await assertLicenseAllowsOperation(ctx.db, ctx.dbPath, termCtx.terminalId, ctx.licenseOptions);
-    const terminal = await svc.upsertTerminalActivity(ctx.db, termCtx, user, termCtx.ipAddress);
+    const terminal = await svc.upsertTerminalActivity(ctx.db, termCtx, req.currentUser, termCtx.ipAddress);
     if (terminal.is_active === 0) {
       res.status(403).json({ error: 'This POS terminal is deactivated', code: 'TERMINAL_DISABLED' });
       return;
@@ -173,7 +188,7 @@ export function createApiRouter(ctx: DbContext) {
         res.status(401).json({ error: 'Authentication required' });
         return;
       }
-      if (!hasPermission(req.currentUser.role, perm)) {
+      if (!hasUserPermission(req.currentUser, perm)) {
         res.status(403).json({ error: 'Permission denied', code: 'FORBIDDEN', required: perm });
         return;
       }
@@ -354,7 +369,18 @@ export function createApiRouter(ctx: DbContext) {
     };
   };
 
-  router.get('/health', (req, res) => {
+  // Public minimal liveness check (no internal IPs, memory, cache, or terminal telemetry)
+  router.get('/health', (_req, res) => {
+    res.json({
+      ok: true,
+      app: 'OmniPOS',
+      timestamp: new Date().toISOString(),
+      dbEngine: ctx.db.dialect,
+    });
+  });
+
+  // Admin-only detailed system diagnostics
+  router.get('/system/health', requireAuth, requireAdmin, (req, res) => {
     const serverConfig = readServerConfig(ctx.dbPath);
     const snapshot = ctx.monitor?.collectSnapshot();
     res.json({
@@ -472,10 +498,18 @@ export function createApiRouter(ctx: DbContext) {
       if (typeof username !== 'string' || typeof password !== 'string') {
         throw new AppError(400, 'Username and password are required');
       }
+      const limitKey = getLoginLimitKey(req, username);
+      const limitCheck = companyAdminLimiter.check(limitKey);
+      if (!limitCheck.allowed) {
+        res.setHeader('Retry-After', String(limitCheck.retryAfterSec));
+        throw new AppError(429, 'Too many failed login attempts. Please try again later.', 'RATE_LIMITED');
+      }
       const authed = authenticateCompanyAdmin(ctx.dbPath, username, password);
       if (!authed) {
+        companyAdminLimiter.recordFailure(limitKey);
         throw new AppError(401, 'Invalid Company Admin credentials', 'INVALID_CREDENTIALS');
       }
+      companyAdminLimiter.reset(limitKey);
       const token = createCompanyAdminToken(authed.username);
       res.json({
         token,
@@ -924,7 +958,7 @@ export function createApiRouter(ctx: DbContext) {
         user: admin,
         token,
         refreshToken,
-        permissions: ROLE_PERMISSIONS[admin.role],
+        permissions: resolveUserPermissions(admin),
         settings: await cache.getSettings(() => svc.getSettings(ctx.db)),
       });
     })
@@ -937,9 +971,24 @@ export function createApiRouter(ctx: DbContext) {
       if (typeof username !== 'string' || typeof password !== 'string') {
         throw new AppError(400, 'Username and password are required');
       }
+      const limitKey = getLoginLimitKey(req, username);
+      const limitCheck = loginLimiter.check(limitKey);
+      if (!limitCheck.allowed) {
+        res.setHeader('Retry-After', String(limitCheck.retryAfterSec));
+        throw new AppError(429, 'Too many failed login attempts. Please try again later.', 'RATE_LIMITED');
+      }
       const termCtx = req.terminalContext ?? svc.DEFAULT_TERMINAL;
       await assertLicenseAllowsOperation(ctx.db, ctx.dbPath, termCtx.terminalId, ctx.licenseOptions);
-      const user = await svc.authenticateUser(ctx.db, username, password);
+      let user: User;
+      try {
+        user = await svc.authenticateUser(ctx.db, username, password);
+      } catch (err) {
+        if (err instanceof AppError && err.code === 'INVALID_CREDENTIALS') {
+          loginLimiter.recordFailure(limitKey);
+        }
+        throw err;
+      }
+      loginLimiter.reset(limitKey);
       const terminal = await svc.upsertTerminalActivity(ctx.db, termCtx, user, termCtx.ipAddress);
       if (terminal.is_active === 0) {
         throw new AppError(403, 'This POS terminal is deactivated', 'TERMINAL_DISABLED');
@@ -954,7 +1003,7 @@ export function createApiRouter(ctx: DbContext) {
         user,
         token,
         refreshToken,
-        permissions: ROLE_PERMISSIONS[user.role],
+        permissions: resolveUserPermissions(user),
         settings: await cache.getSettings(() => svc.getSettings(ctx.db)),
       });
     })
@@ -975,7 +1024,7 @@ export function createApiRouter(ctx: DbContext) {
         user: rotated.user,
         token,
         refreshToken: rotated.refreshToken,
-        permissions: ROLE_PERMISSIONS[rotated.user.role],
+        permissions: resolveUserPermissions(rotated.user),
         settings: await cache.getSettings(() => svc.getSettings(ctx.db)),
       });
     })
@@ -999,7 +1048,7 @@ export function createApiRouter(ctx: DbContext) {
       const user = req.currentUser!;
       res.json({
         user,
-        permissions: ROLE_PERMISSIONS[user.role],
+        permissions: resolveUserPermissions(user),
         settings: await cache.getSettings(() => svc.getSettings(ctx.db)),
       });
     })
@@ -1081,7 +1130,11 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requirePermission('users.manage'),
     asyncHandler(async (_req, res) => {
-      res.json({ users: await svc.listUsers(ctx.db), rolePermissions: ROLE_PERMISSIONS });
+      res.json({
+        users: await svc.listUsers(ctx.db),
+        rolePermissions: ROLE_PERMISSIONS,
+        allPermissions: ALL_PERMISSION_KEYS,
+      });
     })
   );
 
@@ -1220,7 +1273,7 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     requirePermission('products.manage'),
     asyncHandler(async (req, res) => {
-      const canEditPrice = hasPermission(req.currentUser!.role, 'products.edit_price');
+      const canEditPrice = hasUserPermission(req.currentUser!, 'products.edit_price');
       const result = await svc.importProductsFromCsv(ctx.db, req.currentUser!, req.body || {}, canEditPrice);
       await cache.onProductsBulkImported();
       ctx.realtime?.broadcast('product:changed', {
@@ -1238,7 +1291,7 @@ export function createApiRouter(ctx: DbContext) {
     asyncHandler(async (req, res) => {
       const id = Number.parseInt(req.params.id, 10);
       if (Number.isNaN(id)) throw new AppError(400, 'Invalid product ID');
-      const canEditPrice = hasPermission(req.currentUser!.role, 'products.edit_price');
+      const canEditPrice = hasUserPermission(req.currentUser!, 'products.edit_price');
       const updated = await svc.updateProduct(ctx.db, req.currentUser!, id, req.body || {}, canEditPrice);
       await cache.onProductUpdated(updated);
       ctx.realtime?.broadcast('product:changed', {
@@ -2221,7 +2274,7 @@ export function createApiRouter(ctx: DbContext) {
     requireAuth,
     asyncHandler(async (req, res) => {
       if (
-        !hasPermission(req.currentUser!.role, 'pos.sell') &&
+        !hasUserPermission(req.currentUser!, 'pos.sell') &&
         req.currentUser!.role !== 'admin' &&
         req.currentUser!.role !== 'manager'
       ) {
@@ -2734,9 +2787,17 @@ export function createApiRouter(ctx: DbContext) {
     })
   );
 
+  // JSON 404 catch-all for unknown /api/* routes
+  router.use((req, res) => {
+    res.status(404).json({
+      error: `API endpoint not found: ${req.method} ${req.path}`,
+      code: 'NOT_FOUND',
+    });
+  });
+
   // Centralized error handler
   router.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    if (err instanceof AppError) {
+    if (err instanceof AppError || err instanceof BackupValidationError) {
       res.status(err.status).json({ error: err.message, code: err.code });
       return;
     }
@@ -2747,8 +2808,7 @@ export function createApiRouter(ctx: DbContext) {
       terminalId: req.terminalContext?.terminalId,
       error: err,
     });
-    const message = err instanceof Error ? err.message : 'Internal server error';
-    res.status(500).json({ error: message, code: 'INTERNAL_ERROR' });
+    res.status(500).json({ error: 'Internal server error', code: 'INTERNAL_ERROR' });
   });
 
   return router;

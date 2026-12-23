@@ -73,6 +73,7 @@ export function initializeSchema(db: DatabaseSync): void {
       password_hash TEXT NOT NULL,
       role TEXT NOT NULL CHECK(role IN ('admin', 'manager', 'cashier', 'inventory_manager')),
       is_active INTEGER NOT NULL DEFAULT 1,
+      custom_permissions TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -620,6 +621,11 @@ export function initializeSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_product_discounts_product_active ON product_discounts(product_id, is_active);
     CREATE INDEX IF NOT EXISTS idx_product_discounts_ends_at ON product_discounts(ends_at);
   `);
+
+  const userColumns = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!userColumns.some((col) => col.name === 'custom_permissions')) {
+    db.exec('ALTER TABLE users ADD COLUMN custom_permissions TEXT;');
+  }
 
   const productColumns = db.prepare('PRAGMA table_info(products)').all() as Array<{ name: string }>;
   if (!productColumns.some((col) => col.name === 'is_favorite')) {

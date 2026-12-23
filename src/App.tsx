@@ -1,29 +1,53 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Layout, type NavPage } from './components/Layout';
 import { AuthScreen } from './pages/AuthScreen';
-import { CashBoxesPage } from './pages/CashBoxesPage';
-import { CashRegisterPage } from './pages/CashRegisterPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { DiscountsPage } from './pages/DiscountsPage';
-import { ExpensesPage } from './pages/ExpensesPage';
-import { InventoryPage } from './pages/InventoryPage';
-import { InvoicesPage } from './pages/InvoicesPage';
-import { LoyaltyPage } from './pages/LoyaltyPage';
-import { PayrollPage } from './pages/PayrollPage';
-import { PosPage } from './pages/PosPage';
-import { ProductsPage } from './pages/ProductsPage';
-import { PurchasesPage } from './pages/PurchasesPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { ReturnsPage } from './pages/ReturnsPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { SuppliersPage } from './pages/SuppliersPage';
-import { UsersPage } from './pages/UsersPage';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { TourProvider } from './tours/TourProvider';
 import { GuidedTourOverlay } from './components/GuidedTourOverlay';
 import { LoginUpdateModal } from './components/LoginUpdateModal';
-import { AboutPage } from './pages/AboutPage';
-import { CompanyAdminPortal } from './pages/CompanyAdminPortal';
+import type { PermissionKey } from './types/omnipos';
+
+const AboutPage = React.lazy(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
+const CashBoxesPage = React.lazy(() => import('./pages/CashBoxesPage').then((m) => ({ default: m.CashBoxesPage })));
+const CashRegisterPage = React.lazy(() => import('./pages/CashRegisterPage').then((m) => ({ default: m.CashRegisterPage })));
+const CompanyAdminPortal = React.lazy(() => import('./pages/CompanyAdminPortal').then((m) => ({ default: m.CompanyAdminPortal })));
+const DashboardPage = React.lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
+const DiscountsPage = React.lazy(() => import('./pages/DiscountsPage').then((m) => ({ default: m.DiscountsPage })));
+const ExpensesPage = React.lazy(() => import('./pages/ExpensesPage').then((m) => ({ default: m.ExpensesPage })));
+const InventoryPage = React.lazy(() => import('./pages/InventoryPage').then((m) => ({ default: m.InventoryPage })));
+const InvoicesPage = React.lazy(() => import('./pages/InvoicesPage').then((m) => ({ default: m.InvoicesPage })));
+const LoyaltyPage = React.lazy(() => import('./pages/LoyaltyPage').then((m) => ({ default: m.LoyaltyPage })));
+const PayrollPage = React.lazy(() => import('./pages/PayrollPage').then((m) => ({ default: m.PayrollPage })));
+const PosPage = React.lazy(() => import('./pages/PosPage').then((m) => ({ default: m.PosPage })));
+const ProductsPage = React.lazy(() => import('./pages/ProductsPage').then((m) => ({ default: m.ProductsPage })));
+const PurchasesPage = React.lazy(() => import('./pages/PurchasesPage').then((m) => ({ default: m.PurchasesPage })));
+const ReportsPage = React.lazy(() => import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })));
+const ReturnsPage = React.lazy(() => import('./pages/ReturnsPage').then((m) => ({ default: m.ReturnsPage })));
+const SettingsPage = React.lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const SuppliersPage = React.lazy(() => import('./pages/SuppliersPage').then((m) => ({ default: m.SuppliersPage })));
+const UsersPage = React.lazy(() => import('./pages/UsersPage').then((m) => ({ default: m.UsersPage })));
+
+const PAGE_ACCESS_RULES: Record<NavPage, { perm?: PermissionKey; adminOnly?: boolean }> = {
+  dashboard: { perm: 'dashboard.view' },
+  pos: { perm: 'pos.sell' },
+  invoices: { perm: 'invoices.view' },
+  returns: { perm: 'returns.view' },
+  loyalty: { perm: 'pos.sell' },
+  products: { perm: 'products.view' },
+  discounts: { perm: 'products.view' },
+  inventory: { perm: 'inventory.view' },
+  suppliers: { perm: 'suppliers.view' },
+  purchases: { perm: 'purchases.view' },
+  cashRegister: { perm: 'cash.manage' },
+  cashBoxes: { adminOnly: true },
+  expenses: { perm: 'expenses.view' },
+  payroll: { adminOnly: true },
+  reports: { perm: 'reports.view' },
+  users: { perm: 'users.manage' },
+  settings: { perm: 'settings.manage' },
+  about: {},
+};
 
 function isCompanyAdminUrl(): boolean {
   if (typeof window === 'undefined') return false;
@@ -32,6 +56,12 @@ function isCompanyAdminUrl(): boolean {
     window.location.pathname.replace(/\/+$/, '') === '/company-admin'
   );
 }
+
+const PageLoader: React.FC<{ label: string }> = ({ label }) => (
+  <div className="min-h-[240px] flex items-center justify-center text-sm text-slate-500 dark:text-slate-400">
+    {label}
+  </div>
+);
 
 const OmniPOSRouter: React.FC = () => {
   const { user, authLoading, hasPerm, t } = useApp();
@@ -72,11 +102,23 @@ const OmniPOSRouter: React.FC = () => {
     setCompanyAdminMode(false);
   }, []);
 
+  const canAccessPage = React.useCallback(
+    (target: NavPage): boolean => {
+      const rule = PAGE_ACCESS_RULES[target];
+      if (!rule) return true;
+      if (rule.adminOnly && user?.role !== 'admin') return false;
+      if (rule.perm && !hasPerm(rule.perm)) return false;
+      return true;
+    },
+    [hasPerm, user?.role]
+  );
+
   const resolveLandingPage = React.useCallback((): NavPage => {
     if (hasPerm('dashboard.view')) return 'dashboard';
     if (hasPerm('pos.sell')) return 'pos';
     if (hasPerm('inventory.view')) return 'inventory';
     if (hasPerm('products.view')) return 'products';
+    if (hasPerm('invoices.view')) return 'invoices';
     if (hasPerm('reports.view')) return 'reports';
     return 'about';
   }, [hasPerm]);
@@ -90,16 +132,22 @@ const OmniPOSRouter: React.FC = () => {
     if (lastUserIdRef.current !== user.id) {
       lastUserIdRef.current = user.id;
       setPage(resolveLandingPage());
+    } else if (!canAccessPage(page)) {
+      setPage(resolveLandingPage());
     }
-  }, [user, resolveLandingPage]);
+  }, [user, resolveLandingPage, canAccessPage, page]);
 
   if (companyAdminMode) {
-    return <CompanyAdminPortal onExit={exitCompanyAdmin} />;
+    return (
+      <Suspense fallback={<PageLoader label={t.loading} />}>
+        <CompanyAdminPortal onExit={exitCompanyAdmin} />
+      </Suspense>
+    );
   }
 
   if (authLoading) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-sm text-slate-500">
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0b1120] text-sm text-slate-500 dark:text-slate-400">
         {t.loading}
       </div>
     );
@@ -109,8 +157,9 @@ const OmniPOSRouter: React.FC = () => {
     return <AuthScreen onOpenCompanyAdmin={openCompanyAdmin} />;
   }
 
+  const effectivePage = canAccessPage(page) ? page : resolveLandingPage();
+
   const renderPage = () => {
-    const effectivePage = page === 'dashboard' && !hasPerm('dashboard.view') ? resolveLandingPage() : page;
     switch (effectivePage) {
       case 'dashboard':
         return <DashboardPage onNavigate={setPage} />;
@@ -149,14 +198,16 @@ const OmniPOSRouter: React.FC = () => {
       case 'about':
         return <AboutPage />;
       default:
-        return <PosPage onNavigate={setPage} />;
+        return <AboutPage />;
     }
   };
 
   return (
-    <TourProvider currentPage={page} onNavigate={setPage}>
-      <Layout currentPage={page} onNavigate={setPage}>
-        {renderPage()}
+    <TourProvider currentPage={effectivePage} onNavigate={setPage}>
+      <Layout currentPage={effectivePage} onNavigate={setPage}>
+        <Suspense fallback={<PageLoader label={t.loading} />}>
+          {renderPage()}
+        </Suspense>
       </Layout>
       <GuidedTourOverlay />
       <LoginUpdateModal />
@@ -166,8 +217,10 @@ const OmniPOSRouter: React.FC = () => {
 
 export default function App() {
   return (
-    <AppProvider>
-      <OmniPOSRouter />
-    </AppProvider>
+    <ErrorBoundary>
+      <AppProvider>
+        <OmniPOSRouter />
+      </AppProvider>
+    </ErrorBoundary>
   );
 }

@@ -1058,7 +1058,7 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
                   }}
                   className={`text-start rounded-xl border p-3.5 transition-all cursor-pointer ${
                     localMode === 'server'
-                      ? 'border-emerald-600 bg-emerald-50/70 ring-2 ring-emerald-500/20'
+                      ? 'border-emerald-600 dark:border-emerald-500/60 bg-emerald-50/70 dark:bg-emerald-950/35 ring-2 ring-emerald-500/20'
                       : 'border-slate-200 bg-white hover:bg-slate-50'
                   }`}
                 >
@@ -1077,7 +1077,7 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
                   }}
                   className={`text-start rounded-xl border p-3.5 transition-all cursor-pointer ${
                     localMode === 'client'
-                      ? 'border-sky-600 bg-sky-50/70 ring-2 ring-sky-500/20'
+                      ? 'border-sky-600 dark:border-sky-500/60 bg-sky-50/70 dark:bg-sky-950/35 ring-2 ring-sky-500/20'
                       : 'border-slate-200 bg-white hover:bg-slate-50'
                   }`}
                 >
@@ -1344,7 +1344,7 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
                   {overview.onlineClients.map((client, idx) => (
                     <div
                       key={`${client.terminalId}-${client.userId}-${idx}`}
-                      className="rounded-lg border border-emerald-200 bg-emerald-50/40 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
+                      className="rounded-lg border border-emerald-200 dark:border-emerald-500/40 bg-emerald-50/40 dark:bg-emerald-950/30 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
                     >
                       <div className="min-w-0">
                         <div className="font-bold text-slate-900 truncate">{client.terminalName}</div>
@@ -1705,7 +1705,7 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
                   )}
 
                   {overview.license.isLicensed && overview.license.license ? (
-                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 space-y-3">
+                    <div className="rounded-xl border border-emerald-200 dark:border-emerald-500/40 bg-emerald-50/50 dark:bg-emerald-950/30 p-4 space-y-3">
                       <div className="text-xs font-bold text-emerald-900">
                         {ca.license.activeLicenseDetailsTitle}
                       </div>
@@ -2128,7 +2128,7 @@ export const CompanyAdminPortal: React.FC<CompanyAdminPortalProps> = ({ onExit }
                 <p className="text-xs text-slate-500 mt-0.5">{ca.storeAdminsDesc}</p>
               </div>
 
-              <div className="rounded-lg border border-sky-200 bg-sky-50/70 px-3.5 py-2.5 text-xs text-sky-900">
+              <div className="rounded-lg border border-sky-200 dark:border-sky-500/40 bg-sky-50/70 dark:bg-sky-950/35 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200">
                 {ca.storeAdminsEncryptionNote}
               </div>
 

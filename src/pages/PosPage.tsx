@@ -1059,7 +1059,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       }
       const effectiveReceived = customReceivedCents ?? payableTotalCents;
       if (effectiveReceived < payableTotalCents) {
-        notify('error', 'Amount received is less than total');
+        notify('error', t.pos.insufficientPayment);
         return;
       }
 

@@ -4815,13 +4815,35 @@ test('OmniPOS long-running stability: rotating logger redaction, resource monito
   assert.equal(healthRes.status, 200);
   const healthJson = (await healthRes.json()) as {
     ok: boolean;
+    dbEngine?: string;
+    cache?: unknown;
+    resources?: unknown;
+    onlineTerminals?: unknown;
+  };
+  assert.equal(healthJson.ok, true);
+  assert.equal(healthJson.dbEngine, 'sqlite');
+  assert.equal(healthJson.cache, undefined);
+  assert.equal(healthJson.resources, undefined);
+  assert.equal(healthJson.onlineTerminals, undefined);
+
+  const unauthSysRes = await fetch(`http://127.0.0.1:${port}/api/system/health`);
+  assert.equal(unauthSysRes.status, 401);
+
+  const { createAuthToken } = await import('../server/security.ts');
+  const adminToken = createAuthToken(admin);
+  const sysHealthRes = await fetch(`http://127.0.0.1:${port}/api/system/health`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(sysHealthRes.status, 200);
+  const sysHealthJson = (await sysHealthRes.json()) as {
+    ok: boolean;
     cache?: { memoryEntries?: number };
     resources?: { memory?: { rssMb: number }; database?: { dialect: string } };
   };
-  assert.equal(healthJson.ok, true);
-  assert.equal(typeof healthJson.cache?.memoryEntries, 'number');
-  assert.ok((healthJson.resources?.memory?.rssMb ?? 0) > 0);
-  assert.equal(healthJson.resources?.database?.dialect, 'sqlite');
+  assert.equal(sysHealthJson.ok, true);
+  assert.equal(typeof sysHealthJson.cache?.memoryEntries, 'number');
+  assert.ok((sysHealthJson.resources?.memory?.rssMb ?? 0) > 0);
+  assert.equal(sysHealthJson.resources?.database?.dialect, 'sqlite');
 
   // Closing DB ensures subsequent queries fail safely with controlled error
   await db.close();

@@ -116,14 +116,14 @@ export const InvoicesPage: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filtered.map((s) => (
-                <tr key={s.id} className={s.status === 'voided' ? 'bg-rose-50/40 text-slate-500' : 'hover:bg-slate-50'}>
-                  <td className="px-4 py-3 font-mono font-semibold text-slate-900">
+                <tr key={s.id} className={s.status === 'voided' ? 'bg-rose-50/40 dark:bg-rose-950/25 text-slate-500 dark:text-slate-400' : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'}>
+                  <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">
                     <div className="flex items-center gap-2">
-                      <span className={s.status === 'voided' ? 'line-through text-slate-500' : ''}>
+                      <span className={s.status === 'voided' ? 'line-through text-slate-500 dark:text-slate-400' : ''}>
                         {s.invoice_number}
                       </span>
                       {s.status === 'voided' && (
-                        <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">
+                        <span className="rounded bg-rose-100 dark:bg-rose-950/60 px-1.5 py-0.5 text-[10px] font-bold text-rose-700 dark:text-rose-300">
                           {t.loyalty.voidedBadge}
                         </span>
                       )}

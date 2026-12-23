@@ -429,9 +429,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onOpenCompanyAdmin }) =>
             <>
               {/* Active 10-Day Trial Banner + Optional Early Offline Activation */}
               {licenseStatus?.isTrial && (
-                <div className="mb-4 rounded-xl border border-sky-200 bg-sky-50/95 p-3 text-xs text-slate-900 space-y-2.5">
+                <div className="mb-4 rounded-xl border border-sky-200 dark:border-sky-500/40 bg-sky-50/95 dark:bg-sky-950/50 p-3 text-xs text-slate-900 dark:text-slate-100 space-y-2.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 font-bold text-sky-900">
+                    <div className="flex items-center gap-2 font-bold text-sky-900 dark:text-sky-200">
                       <Clock className="h-4 w-4 text-sky-600 shrink-0" />
                       <span>
                         {ca.license.storeTrialBanner.replace(

@@ -83,6 +83,7 @@ interface AppContextValue {
   hasPerm: (perm: PermissionKey) => boolean;
   refreshActiveSession: () => Promise<void>;
   refreshSettings: () => Promise<void>;
+  refreshCurrentUser: () => Promise<void>;
   notify: (type: 'success' | 'error' | 'info', message: string) => void;
   confirmAction: (opts: ConfirmOptions) => void;
   markSetupComplete: () => void;
@@ -258,6 +259,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try {
       const s = await apiRequest<ApplicationSettings>('/settings');
       setSettings(s);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const refreshCurrentUser = useCallback(async () => {
+    try {
+      const me = await apiRequest<{
+        user: User;
+        permissions: PermissionKey[];
+        settings: ApplicationSettings;
+      }>('/auth/me');
+      setUser(me.user);
+      setPermissions(me.permissions);
+      setSettings(me.settings);
     } catch {
       // ignore
     }
@@ -568,6 +584,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         hasPerm,
         refreshActiveSession,
         refreshSettings,
+        refreshCurrentUser,
         notify,
         confirmAction,
         markSetupComplete,

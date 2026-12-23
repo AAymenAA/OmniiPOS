@@ -467,9 +467,9 @@ export const CashBoxesPage: React.FC = () => {
 
       {tab === 'boxes' ? (
         boxes.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-300 bg-white py-14 text-center space-y-3">
-            <Landmark className="h-10 w-10 text-slate-300 mx-auto" />
-            <p className="text-sm text-slate-500">{t.cashBoxes.noBoxesYet}</p>
+          <div className="rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-[#162032] py-14 text-center space-y-3">
+            <Landmark className="h-10 w-10 text-slate-300 dark:text-slate-600 mx-auto" />
+            <p className="text-sm text-slate-500 dark:text-slate-400">{t.cashBoxes.noBoxesYet}</p>
             <button
               type="button"
               onClick={openCreateModal}

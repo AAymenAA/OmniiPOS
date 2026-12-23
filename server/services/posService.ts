@@ -33,6 +33,7 @@ import type {
   LoyaltyTransaction,
   NetworkAddressEntry,
   PaginatedInventoryStock,
+  PermissionKey,
   PaginatedProducts,
   PaginatedStockMovements,
   PayrollAdjustmentType,
@@ -67,12 +68,15 @@ import {
   TIMESTAMP_COLUMNS,
 } from '../dbPostgres.ts';
 import {
+  BackupValidationError,
   generateOpaqueRefreshToken,
   getRefreshTokenTtlMs,
   hashPassword,
   hashRefreshToken,
-  hasPermission,
+  hasUserPermission,
+  parseCustomPermissions,
   resolveSafeBackupPath,
+  sanitizeCustomPermissions,
   verifyPassword,
   type RefreshTokenRow,
 } from '../security.ts';
@@ -602,10 +606,11 @@ export async function bootstrapAdmin(
       passwordHash
     );
 
-    const admin = (await tx.get<User>(
-      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+    const adminRow = (await tx.get<User & { custom_permissions?: string | null }>(
+      'SELECT id, username, full_name, role, is_active, custom_permissions, created_at, updated_at FROM users WHERE id = ?',
       userId
     ))!;
+    const admin = mapSafeUser(adminRow);
 
     if (input.store_name?.trim()) {
       await tx.run(
@@ -807,8 +812,33 @@ export async function seedStarterGroceryCatalog(db: DbClient, actor: User): Prom
   );
 }
 
+type RawUserRow = Omit<User, 'custom_permissions'> & {
+  custom_permissions?: string | PermissionKey[] | null;
+  password_hash?: string;
+};
+
+export function mapSafeUser(row: RawUserRow): User {
+  const { password_hash: _ignored, custom_permissions, ...rest } = row;
+  return {
+    ...rest,
+    custom_permissions: parseCustomPermissions(custom_permissions),
+  };
+}
+
+function normalizeCustomPermissionsInput(input: unknown): PermissionKey[] | null | undefined {
+  if (input === undefined) return undefined;
+  try {
+    return sanitizeCustomPermissions(input);
+  } catch (err) {
+    if (err instanceof BackupValidationError) {
+      throw new AppError(400, err.message, err.code);
+    }
+    throw err;
+  }
+}
+
 export async function authenticateUser(db: DbClient, username: string, password: string): Promise<User> {
-  const row = await db.get<User & { password_hash: string }>(
+  const row = await db.get<RawUserRow & { password_hash: string }>(
     'SELECT * FROM users WHERE LOWER(username) = LOWER(?)',
     username.trim()
   );
@@ -820,21 +850,28 @@ export async function authenticateUser(db: DbClient, username: string, password:
     throw new AppError(403, 'User account is deactivated', 'USER_INACTIVE');
   }
 
-  const { password_hash: _ignored, ...safeUser } = row;
+  const safeUser = mapSafeUser(row);
   await logAudit(db, safeUser, 'LOGIN', 'user', safeUser.id);
   return safeUser;
 }
 
 export async function listUsers(db: DbClient): Promise<User[]> {
-  return db.all<User>(
-    'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users ORDER BY id ASC'
+  const rows = await db.all<RawUserRow>(
+    'SELECT id, username, full_name, role, is_active, custom_permissions, created_at, updated_at FROM users ORDER BY id ASC'
   );
+  return rows.map(mapSafeUser);
 }
 
 export async function createUser(
   db: DbClient,
   actor: User,
-  input: { username: string; full_name: string; password: string; role: UserRole }
+  input: {
+    username: string;
+    full_name: string;
+    password: string;
+    role: UserRole;
+    custom_permissions?: PermissionKey[] | null;
+  }
 ): Promise<User> {
   const username = input.username.trim();
   const fullName = input.full_name.trim();
@@ -846,24 +883,33 @@ export async function createUser(
   if (!['admin', 'manager', 'cashier', 'inventory_manager'].includes(input.role)) {
     throw new AppError(400, 'Invalid user role');
   }
+  const normalizedPerms = normalizeCustomPermissionsInput(input.custom_permissions);
+  const permsJson =
+    normalizedPerms === undefined || normalizedPerms === null ? null : JSON.stringify(normalizedPerms);
 
   return db.transaction(async (tx) => {
     const dup = await tx.get('SELECT id FROM users WHERE LOWER(username) = LOWER(?)', username);
     if (dup) throw new AppError(409, 'Username already exists');
 
     const id = await tx.insertReturningId(
-      `INSERT INTO users (username, full_name, password_hash, role, is_active)
-       VALUES (?, ?, ?, ?, 1)`,
+      `INSERT INTO users (username, full_name, password_hash, role, is_active, custom_permissions)
+       VALUES (?, ?, ?, ?, 1, ?)`,
       username,
       fullName,
       hashPassword(input.password),
-      input.role
+      input.role,
+      permsJson
     );
-    await logAudit(tx, actor, 'CREATE_USER', 'user', id, { username, role: input.role });
-    return (await tx.get<User>(
-      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+    await logAudit(tx, actor, 'CREATE_USER', 'user', id, {
+      username,
+      role: input.role,
+      custom_permissions_count: normalizedPerms ? normalizedPerms.length : null,
+    });
+    const created = (await tx.get<RawUserRow>(
+      'SELECT id, username, full_name, role, is_active, custom_permissions, created_at, updated_at FROM users WHERE id = ?',
       id
     ))!;
+    return mapSafeUser(created);
   });
 }
 
@@ -871,48 +917,82 @@ export async function updateUser(
   db: DbClient,
   actor: User,
   userId: number,
-  input: { full_name?: string; role?: UserRole; is_active?: number; password?: string }
+  input: {
+    full_name?: string;
+    role?: UserRole;
+    is_active?: number | boolean;
+    password?: string;
+    custom_permissions?: PermissionKey[] | null;
+  }
 ): Promise<User> {
+  const normalizedPerms = normalizeCustomPermissionsInput(input.custom_permissions);
+
   return db.transaction(async (tx) => {
-    const existing = await tx.get<User>('SELECT * FROM users WHERE id = ?', userId);
+    const existing = await tx.get<RawUserRow>('SELECT * FROM users WHERE id = ?', userId);
     if (!existing) throw new AppError(404, 'User not found');
 
-    if (
+    const nextFullName = input.full_name?.trim() || existing.full_name;
+    const nextRole = input.role || existing.role;
+    if (!['admin', 'manager', 'cashier', 'inventory_manager'].includes(nextRole)) {
+      throw new AppError(400, 'Invalid user role');
+    }
+    const nextActive =
+      input.is_active !== undefined
+        ? input.is_active === false || input.is_active === 0 || input.is_active === null
+          ? 0
+          : 1
+        : existing.is_active;
+
+    const existingPerms = parseCustomPermissions(existing.custom_permissions);
+    const nextPerms = normalizedPerms !== undefined ? normalizedPerms : existingPerms;
+    const nextPermsJson = nextPerms === null ? null : JSON.stringify(nextPerms);
+
+    const removingAdminStatus =
       existing.role === 'admin' &&
       existing.is_active === 1 &&
-      ((input.role && input.role !== 'admin') || input.is_active === 0)
-    ) {
+      (nextRole !== 'admin' || nextActive === 0);
+
+    const removingUsersManage =
+      existing.role === 'admin' &&
+      existing.is_active === 1 &&
+      nextPerms !== null &&
+      !nextPerms.includes('users.manage');
+
+    if (removingAdminStatus || removingUsersManage) {
       const activeAdmins = await tx.get<{ cnt: number }>(
         "SELECT COUNT(*) as cnt FROM users WHERE role = 'admin' AND is_active = 1 AND id != ?",
         userId
       );
       if (Number(activeAdmins?.cnt || 0) === 0) {
-        throw new AppError(400, 'Cannot deactivate or demote the last active administrator');
+        throw new AppError(
+          400,
+          removingUsersManage && !removingAdminStatus
+            ? 'Cannot remove user management permission from the last active administrator'
+            : 'Cannot deactivate or demote the last active administrator'
+        );
       }
     }
-
-    const nextFullName = input.full_name?.trim() || existing.full_name;
-    const nextRole = input.role || existing.role;
-    const nextActive = input.is_active !== undefined ? (input.is_active ? 1 : 0) : existing.is_active;
 
     if (input.password && input.password.trim().length > 0) {
       if (input.password.length < 6) {
         throw new AppError(400, 'Password must be at least 6 characters');
       }
       await tx.run(
-        `UPDATE users SET full_name = ?, role = ?, is_active = ?, password_hash = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
+        `UPDATE users SET full_name = ?, role = ?, is_active = ?, custom_permissions = ?, password_hash = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
         nextFullName,
         nextRole,
         nextActive,
+        nextPermsJson,
         hashPassword(input.password),
         userId
       );
     } else {
       await tx.run(
-        `UPDATE users SET full_name = ?, role = ?, is_active = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
+        `UPDATE users SET full_name = ?, role = ?, is_active = ?, custom_permissions = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
         nextFullName,
         nextRole,
         nextActive,
+        nextPermsJson,
         userId
       );
     }
@@ -926,12 +1006,15 @@ export async function updateUser(
       role: nextRole,
       is_active: nextActive,
       password_reset: !!input.password,
+      custom_permissions_updated: normalizedPerms !== undefined,
+      custom_permissions_count: nextPerms ? nextPerms.length : null,
     });
 
-    return (await tx.get<User>(
-      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+    const updated = (await tx.get<RawUserRow>(
+      'SELECT id, username, full_name, role, is_active, custom_permissions, created_at, updated_at FROM users WHERE id = ?',
       userId
     ))!;
+    return mapSafeUser(updated);
   });
 }
 
@@ -1055,10 +1138,11 @@ export async function rotateRefreshToken(
       throw new AppError(401, 'Refresh token expired', 'REFRESH_TOKEN_EXPIRED');
     }
 
-    const user = await tx.get<User>(
-      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+    const userRow = await tx.get<RawUserRow>(
+      'SELECT id, username, full_name, role, is_active, custom_permissions, created_at, updated_at FROM users WHERE id = ?',
       row.user_id
     );
+    const user = userRow ? mapSafeUser(userRow) : undefined;
     if (!user || !user.is_active) {
       await tx.run(
         `UPDATE refresh_tokens SET revoked_at = ${tx.nowExpr()} WHERE user_id = ? AND revoked_at IS NULL`,
@@ -1543,10 +1627,22 @@ export interface ProductInput {
 }
 
 export async function createProduct(db: DbClient, actor: User, input: ProductInput): Promise<Product> {
-  const nameFr = input.name_fr.trim();
-  const nameAr = (input.name_ar || input.name_fr).trim();
+  const nameFr = typeof input.name_fr === 'string' ? input.name_fr.trim() : '';
+  const nameAr = (typeof input.name_ar === 'string' && input.name_ar.trim() ? input.name_ar : nameFr).trim();
   if (!nameFr) throw new AppError(400, 'Product name is required');
-  if (input.purchase_price_cents < 0 || input.unit_selling_price_cents < 0) {
+  const purchasePriceCents = Number(input.purchase_price_cents);
+  const unitSellingPriceCents = Number(input.unit_selling_price_cents);
+  if (
+    input.purchase_price_cents === undefined ||
+    input.purchase_price_cents === null ||
+    !Number.isFinite(purchasePriceCents) ||
+    input.unit_selling_price_cents === undefined ||
+    input.unit_selling_price_cents === null ||
+    !Number.isFinite(unitSellingPriceCents)
+  ) {
+    throw new AppError(400, 'Valid purchase and selling prices are required', 'INVALID_PRICE');
+  }
+  if (purchasePriceCents < 0 || unitSellingPriceCents < 0) {
     throw new AppError(400, 'Prices cannot be negative');
   }
 
@@ -1582,8 +1678,8 @@ export async function createProduct(db: DbClient, actor: User, input: ProductInp
       input.category_id ?? null,
       input.description?.trim() || null,
       unitBarcode,
-      Math.round(input.purchase_price_cents),
-      Math.round(input.unit_selling_price_cents),
+      Math.round(purchasePriceCents),
+      Math.round(unitSellingPriceCents),
       hasPack,
       packBarcode,
       packSellingPrice,
@@ -1661,19 +1757,26 @@ export async function updateProduct(
       ? Math.max(2, Math.floor(Number(input.units_per_pack ?? existing.units_per_pack ?? 2)))
       : 1;
     const purchasePrice =
-      input.purchase_price_cents !== undefined ? Math.round(input.purchase_price_cents) : existing.purchase_price_cents;
+      input.purchase_price_cents !== undefined ? Math.round(Number(input.purchase_price_cents)) : existing.purchase_price_cents;
     const unitSellingPrice =
       input.unit_selling_price_cents !== undefined
-        ? Math.round(input.unit_selling_price_cents)
+        ? Math.round(Number(input.unit_selling_price_cents))
         : existing.unit_selling_price_cents;
     const packSellingPrice = hasPack
       ? input.pack_selling_price_cents !== undefined
         ? input.pack_selling_price_cents !== null
-          ? Math.round(input.pack_selling_price_cents)
+          ? Math.round(Number(input.pack_selling_price_cents))
           : null
         : existing.pack_selling_price_cents
       : null;
 
+    if (
+      !Number.isFinite(purchasePrice) ||
+      !Number.isFinite(unitSellingPrice) ||
+      (packSellingPrice !== null && !Number.isFinite(packSellingPrice))
+    ) {
+      throw new AppError(400, 'Prices must be valid numbers', 'INVALID_PRICE');
+    }
     if (purchasePrice < 0 || unitSellingPrice < 0 || (packSellingPrice !== null && packSellingPrice < 0)) {
       throw new AppError(400, 'Prices cannot be negative');
     }
@@ -2504,7 +2607,7 @@ export async function closeCashSession(
   sessionId: number,
   input: { actual_cash_cents: number; notes?: string; destination_cash_box_id?: number | null }
 ): Promise<CashSession> {
-  if (!hasPermission(actor.role, 'cash.close')) {
+  if (!hasUserPermission(actor, 'cash.close')) {
     throw new AppError(403, 'Only an administrator can close cash register sessions', 'FORBIDDEN');
   }
   const actualCash = Math.round(Number(input.actual_cash_cents));

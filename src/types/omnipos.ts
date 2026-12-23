@@ -36,6 +36,7 @@ export interface User {
   full_name: string;
   role: UserRole;
   is_active: number;
+  custom_permissions?: PermissionKey[] | null;
   created_at: string;
   updated_at: string;
 }
