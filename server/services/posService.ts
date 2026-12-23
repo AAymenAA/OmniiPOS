@@ -33,6 +33,7 @@ import type {
   LoyaltyTransaction,
   NetworkAddressEntry,
   PaginatedInventoryStock,
+  PaginatedProducts,
   PaginatedStockMovements,
   PayrollAdjustmentType,
   PayrollOverviewResponse,
@@ -1249,9 +1250,17 @@ async function getActiveDiscountForProduct(
 
 async function attachExtraBarcodes(db: DbClient, products: Product[]): Promise<Product[]> {
   if (products.length === 0) return products;
-  const rows = await db.all<{ product_id: number; barcode: string }>(
-    'SELECT product_id, barcode FROM product_barcodes ORDER BY id ASC'
-  );
+  const rows =
+    products.length <= 250
+      ? await db.all<{ product_id: number; barcode: string }>(
+          `SELECT product_id, barcode FROM product_barcodes WHERE product_id IN (${products
+            .map(() => '?')
+            .join(',')}) ORDER BY id ASC`,
+          ...products.map((p) => p.id)
+        )
+      : await db.all<{ product_id: number; barcode: string }>(
+          'SELECT product_id, barcode FROM product_barcodes ORDER BY id ASC'
+        );
   const map = new Map<number, string[]>();
   for (const r of rows) {
     let list = map.get(r.product_id);
@@ -1365,6 +1374,94 @@ export async function listProducts(db: DbClient, includeInactive = true): Promis
      ORDER BY p.id DESC`
   );
   return attachExtraBarcodes(db, rows);
+}
+
+export async function listProductsPage(
+  db: DbClient,
+  options: {
+    includeInactive?: boolean;
+    search?: string;
+    barcode?: string;
+    categoryId?: number | null;
+    favoritesOnly?: boolean;
+    page?: number;
+    pageSize?: number;
+  } = {}
+): Promise<PaginatedProducts> {
+  const includeInactive = options.includeInactive !== false;
+  const pageSize = Math.min(200, Math.max(1, Math.floor(Number(options.pageSize) || 20)));
+  const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
+
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (!includeInactive) {
+    clauses.push('p.is_active = 1');
+  }
+
+  if (options.favoritesOnly) {
+    clauses.push('p.is_favorite = 1');
+  } else if (options.categoryId !== null && options.categoryId !== undefined && Number.isFinite(options.categoryId)) {
+    clauses.push('p.category_id = ?');
+    params.push(Math.floor(options.categoryId));
+  }
+
+  const rawBarcode = (options.barcode || '').trim().toLowerCase();
+  if (rawBarcode) {
+    const barcodePattern = `%${escapeLikePattern(rawBarcode)}%`;
+    clauses.push(
+      `(${db.ilikeExpr('p.unit_barcode')} OR ${db.ilikeExpr('p.pack_barcode')} OR EXISTS (SELECT 1 FROM product_barcodes pb WHERE pb.product_id = p.id AND ${db.ilikeExpr('pb.barcode')}))`
+    );
+    params.push(barcodePattern, barcodePattern, barcodePattern);
+  }
+
+  const rawSearch = (options.search || '').trim().toLowerCase();
+  if (rawSearch) {
+    const searchPattern = `%${escapeLikePattern(rawSearch)}%`;
+    clauses.push(
+      `(${db.ilikeExpr('p.name_fr')} OR ${db.ilikeExpr('p.name_ar')} OR ${db.ilikeExpr('p.unit_barcode')} OR ${db.ilikeExpr('p.pack_barcode')} OR ${db.ilikeExpr('p.description')} OR EXISTS (SELECT 1 FROM product_barcodes pb WHERE pb.product_id = p.id AND ${db.ilikeExpr('pb.barcode')}))`
+    );
+    params.push(searchPattern, searchPattern, searchPattern, searchPattern, searchPattern, searchPattern);
+  }
+
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const countRow = await db.get<{ total: number }>(
+    `SELECT COUNT(*) AS total FROM products p ${whereSql}`,
+    ...params
+  );
+  const total = Number(countRow?.total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(requestedPage, totalPages);
+  const offset = (page - 1) * pageSize;
+
+  const orderParams: Array<string | number> = [];
+  let orderSql = 'ORDER BY p.id DESC';
+  if (rawBarcode) {
+    orderSql = `ORDER BY CASE WHEN LOWER(COALESCE(p.unit_barcode, '')) = ? OR LOWER(COALESCE(p.pack_barcode, '')) = ? OR EXISTS (SELECT 1 FROM product_barcodes pb WHERE pb.product_id = p.id AND LOWER(pb.barcode) = ?) THEN 0 ELSE 1 END, p.id DESC`;
+    orderParams.push(rawBarcode, rawBarcode, rawBarcode);
+  }
+
+  const rows = await db.all<Product>(
+    `SELECT p.*, c.name_fr as category_name_fr, c.name_ar as category_name_ar
+     FROM products p
+     LEFT JOIN categories c ON c.id = p.category_id
+     ${whereSql}
+     ${orderSql}
+     LIMIT ? OFFSET ?`,
+    ...params,
+    ...orderParams,
+    pageSize,
+    offset
+  );
+
+  const items = await attachExtraBarcodes(db, rows);
+  return {
+    items,
+    total,
+    page,
+    pageSize,
+    totalPages,
+  };
 }
 
 export async function findProductByBarcode(

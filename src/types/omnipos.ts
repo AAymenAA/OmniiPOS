@@ -177,6 +177,14 @@ export interface PaginatedStockMovements {
   totalPages: number;
 }
 
+export interface PaginatedProducts {
+  items: Product[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
 export interface Supplier {
   id: number;
   name: string;

@@ -641,7 +641,7 @@ export const LoyaltyPage: React.FC = () => {
                                   setReissueReason('');
                                 }}
                                 title={t.loyalty.reissueCard}
-                                className="rounded-lg p-1.5 text-indigo-600 hover:bg-indigo-50"
+                                className="rounded-lg p-1.5 text-[#174A83] dark:text-sky-400 hover:bg-blue-50 dark:hover:bg-slate-800 transition-colors"
                               >
                                 <RefreshCw className="h-3.5 w-3.5" />
                               </button>
@@ -1051,7 +1051,7 @@ export const LoyaltyPage: React.FC = () => {
               <button
                 type="submit"
                 disabled={saving}
-                className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+                className="rounded-lg bg-[#174A83] px-4 py-2 text-xs font-semibold text-white hover:bg-[#102D55] transition-colors"
               >
                 {t.loyalty.reissueCard}
               </button>

@@ -1,10 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Barcode,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
   Download,
   Edit2,
   FileSpreadsheet,
@@ -17,10 +15,11 @@ import {
   X,
 } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
+import { Pagination } from '../components/Pagination';
 import { useApp } from '../context/AppContext';
 import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { ApiError, apiRequest } from '../services/api';
-import type { Category, CsvImportResult, Product } from '../types/omnipos';
+import type { Category, CsvImportResult, PaginatedProducts, Product } from '../types/omnipos';
 import { generateSampleCsvTemplate, parseProductCsv, type ParsedCsvResult } from '../utils/csvProducts';
 import {
   formatDZD,
@@ -37,11 +36,8 @@ import {
 import {
   productHasExactBarcode,
   productMatchesBarcode,
-  resolveBarcodeLookupTransition,
   shouldTreatTextSearchEnterAsBarcode,
 } from '../utils/productSearch';
-
-const PAGE_SIZE = 100;
 
 export const ProductsPage: React.FC = () => {
   const { lang, t, settings, hasPerm, notify, confirmAction } = useApp();
@@ -52,10 +48,16 @@ export const ProductsPage: React.FC = () => {
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [barcodeSearch, setBarcodeSearch] = useState('');
+  const [debouncedBarcode, setDebouncedBarcode] = useState('');
   const [committedBarcode, setCommittedBarcode] = useState('');
   const [catFilter, setCatFilter] = useState<string>('all');
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [showCatModal, setShowCatModal] = useState(false);
   const [showCsvModal, setShowCsvModal] = useState(false);
@@ -96,25 +98,94 @@ export const ProductsPage: React.FC = () => {
     };
   }, []);
 
-  const loadData = useCallback(async () => {
-    const reqId = ++productsReqSeqRef.current;
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch((prev) => {
+        if (prev !== search) setPage(1);
+        return search;
+      });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedBarcode((prev) => {
+        if (prev !== barcodeSearch) setPage(1);
+        return barcodeSearch;
+      });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [barcodeSearch]);
+
+  const activeBarcodeQuery = committedBarcode.trim() || debouncedBarcode.trim();
+
+  const loadCategories = useCallback(async () => {
     try {
-      const [prods, cats] = await Promise.all([
-        apiRequest<Product[]>('/products'),
-        apiRequest<Category[]>('/categories'),
-      ]);
-      if (!mountedRef.current || reqId !== productsReqSeqRef.current) return;
-      setProducts(prods);
+      const cats = await apiRequest<Category[]>('/categories');
+      if (!mountedRef.current) return;
       setCategories(cats);
     } catch (err) {
-      if (!mountedRef.current || reqId !== productsReqSeqRef.current) return;
-      notify('error', err instanceof Error ? err.message : 'Failed to load products');
+      if (!mountedRef.current) return;
+      notify('error', err instanceof Error ? err.message : 'Failed to load categories');
     }
   }, [notify]);
 
+  const loadProductsPage = useCallback(
+    async (
+      pageToLoad: number,
+      sizeToLoad: number,
+      queryText: string,
+      barcodeText: string,
+      categoryValue: string
+    ) => {
+      const reqId = ++productsReqSeqRef.current;
+      setLoading(true);
+      try {
+        const params = new URLSearchParams({
+          paginated: 'true',
+          page: String(pageToLoad),
+          pageSize: String(sizeToLoad),
+        });
+        if (queryText.trim()) params.set('search', queryText.trim());
+        if (barcodeText.trim()) params.set('barcode', barcodeText.trim());
+        if (categoryValue === 'favorites') {
+          params.set('favoritesOnly', 'true');
+        } else if (categoryValue !== 'all') {
+          params.set('categoryId', categoryValue);
+        }
+        const res = await apiRequest<PaginatedProducts>(`/products?${params.toString()}`);
+        if (!mountedRef.current || reqId !== productsReqSeqRef.current) return;
+        setProducts(res.items);
+        setTotal(res.total);
+        setTotalPages(res.totalPages);
+        if (res.page !== pageToLoad) setPage(res.page);
+      } catch (err) {
+        if (!mountedRef.current || reqId !== productsReqSeqRef.current) return;
+        notify('error', err instanceof Error ? err.message : 'Failed to load products');
+      } finally {
+        if (mountedRef.current && reqId === productsReqSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [notify]
+  );
+
+  const loadData = useCallback(async () => {
+    await Promise.all([
+      loadProductsPage(page, pageSize, debouncedSearch, activeBarcodeQuery, catFilter),
+      loadCategories(),
+    ]);
+  }, [activeBarcodeQuery, catFilter, debouncedSearch, loadCategories, loadProductsPage, page, pageSize]);
+
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    void loadCategories();
+  }, [loadCategories]);
+
+  useEffect(() => {
+    void loadProductsPage(page, pageSize, debouncedSearch, activeBarcodeQuery, catFilter);
+  }, [activeBarcodeQuery, catFilter, debouncedSearch, loadProductsPage, page, pageSize]);
 
   useRealtimeEvent(
     ['product:changed', 'sale:created', 'return:created', 'purchase:changed', 'database:restored'],
@@ -225,57 +296,91 @@ export const ProductsPage: React.FC = () => {
     }
   };
 
-  const handleExportCsv = () => {
-    const dateStr = new Date().toISOString().slice(0, 10);
-    const headers = [
-      'ID',
-      'Name (FR)',
-      'Name (AR)',
-      'Barcode',
-      'Category',
-      'Purchase Price (DA)',
-      'Selling Price (DA)',
-      'Stock Qty',
-      'Has Pack',
-      'Units Per Pack',
-      'Pack Selling Price (DA)',
-      'Pack Barcode',
-      'Min Stock',
-      'Status',
-    ];
+  const handleExportCsv = async () => {
+    try {
+      const allProducts = await apiRequest<Product[]>('/products');
+      const q = search.trim().toLowerCase();
+      const bq = (committedBarcode.trim() || barcodeSearch.trim()).toLowerCase();
+      const matching = allProducts.filter((p) => {
+        if (catFilter === 'favorites') {
+          if (!p.is_favorite) return false;
+        } else if (catFilter !== 'all' && String(p.category_id || '') !== catFilter) {
+          return false;
+        }
+        if (bq && !productMatchesBarcode(p, bq)) {
+          return false;
+        }
+        if (!q) return true;
+        return (
+          p.name_fr.toLowerCase().includes(q) ||
+          p.name_ar.toLowerCase().includes(q) ||
+          (p.unit_barcode && p.unit_barcode.toLowerCase().includes(q)) ||
+          (p.pack_barcode && p.pack_barcode.toLowerCase().includes(q)) ||
+          (p.extra_barcodes?.some((b) => b.toLowerCase().includes(q)) ?? false) ||
+          (p.description && p.description.toLowerCase().includes(q))
+        );
+      });
+      if (bq) {
+        matching.sort((a, b) => {
+          const aExact = productHasExactBarcode(a, bq) ? 0 : 1;
+          const bExact = productHasExactBarcode(b, bq) ? 0 : 1;
+          return aExact - bExact;
+        });
+      }
 
-    const rows = filtered.map((p) => {
-      const cat = categories.find((c) => c.id === p.category_id);
-      const catName = cat ? (lang === 'ar' ? cat.name_ar : cat.name_fr) : '';
-      return [
-        p.id,
-        `"${String(p.name_fr || '').replace(/"/g, '""')}"`,
-        `"${String(p.name_ar || '').replace(/"/g, '""')}"`,
-        `"${String(p.unit_barcode || '').replace(/"/g, '""')}"`,
-        `"${String(catName).replace(/"/g, '""')}"`,
-        (p.purchase_price_cents / 100).toFixed(2),
-        (p.unit_selling_price_cents / 100).toFixed(2),
-        p.stock_qty,
-        p.has_pack ? 'Yes' : 'No',
-        p.units_per_pack,
-        p.pack_selling_price_cents ? (p.pack_selling_price_cents / 100).toFixed(2) : '',
-        `"${String(p.pack_barcode || '').replace(/"/g, '""')}"`,
-        p.min_stock_qty,
-        p.is_active ? 'Active' : 'Inactive',
-      ].join(',');
-    });
+      const dateStr = new Date().toISOString().slice(0, 10);
+      const headers = [
+        'ID',
+        'Name (FR)',
+        'Name (AR)',
+        'Barcode',
+        'Category',
+        'Purchase Price (DA)',
+        'Selling Price (DA)',
+        'Stock Qty',
+        'Has Pack',
+        'Units Per Pack',
+        'Pack Selling Price (DA)',
+        'Pack Barcode',
+        'Min Stock',
+        'Status',
+      ];
 
-    const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.setAttribute('href', url);
-    link.setAttribute('download', `omnipos-products-${dateStr}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-    notify('success', t.prod.exportSuccess);
+      const rows = matching.map((p) => {
+        const cat = categories.find((c) => c.id === p.category_id);
+        const catName = cat ? (lang === 'ar' ? cat.name_ar : cat.name_fr) : '';
+        return [
+          p.id,
+          `"${String(p.name_fr || '').replace(/"/g, '""')}"`,
+          `"${String(p.name_ar || '').replace(/"/g, '""')}"`,
+          `"${String(p.unit_barcode || '').replace(/"/g, '""')}"`,
+          `"${String(catName).replace(/"/g, '""')}"`,
+          (p.purchase_price_cents / 100).toFixed(2),
+          (p.unit_selling_price_cents / 100).toFixed(2),
+          p.stock_qty,
+          p.has_pack ? 'Yes' : 'No',
+          p.units_per_pack,
+          p.pack_selling_price_cents ? (p.pack_selling_price_cents / 100).toFixed(2) : '',
+          `"${String(p.pack_barcode || '').replace(/"/g, '""')}"`,
+          p.min_stock_qty,
+          p.is_active ? 'Active' : 'Inactive',
+        ].join(',');
+      });
+
+      const csvContent = '\uFEFF' + [headers.join(','), ...rows].join('\n');
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `omnipos-products-${dateStr}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      notify('success', t.prod.exportSuccess);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to export products');
+    }
   };
 
   const submitCategory = async (e: React.FormEvent) => {
@@ -401,22 +506,32 @@ export const ProductsPage: React.FC = () => {
   };
 
   const handleBarcodeLookup = useCallback(
-    (rawCode: string) => {
-      const next = resolveBarcodeLookupTransition(products, rawCode);
-      setCommittedBarcode(next.committedBarcode);
-      setBarcodeSearch(next.inputValue);
+    async (rawCode: string) => {
+      const code = rawCode.trim();
+      setBarcodeSearch('');
+      setDebouncedBarcode('');
       setSearch('');
-      if (!next.committedBarcode) {
+      setDebouncedSearch('');
+      if (!code) {
+        setCommittedBarcode('');
         return;
       }
+      setCommittedBarcode(code);
       setCatFilter('all');
       setPage(1);
 
-      if (!next.found) {
-        notify('error', `${t.pos.barcodeNotFound} (${next.committedBarcode})`);
+      try {
+        const res = await apiRequest<PaginatedProducts>(
+          `/products?paginated=true&page=1&pageSize=1&barcode=${encodeURIComponent(code)}`
+        );
+        if (res.total === 0) {
+          notify('error', `${t.pos.barcodeNotFound} (${code})`);
+        }
+      } catch {
+        // loadProductsPage will surface any network/API error
       }
     },
-    [notify, products, t.pos.barcodeNotFound]
+    [notify, t.pos.barcodeNotFound]
   );
 
   useEffect(() => {
@@ -445,49 +560,7 @@ export const ProductsPage: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleBarcodeLookup, showCatModal, showCsvModal, showModal]);
 
-  const activeBarcodeQuery = barcodeSearch.trim() || committedBarcode.trim();
-
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const bq = activeBarcodeQuery.toLowerCase();
-    const matches = products.filter((p) => {
-      if (catFilter === 'favorites') {
-        if (!p.is_favorite) return false;
-      } else if (catFilter !== 'all' && String(p.category_id || '') !== catFilter) {
-        return false;
-      }
-      if (bq && !productMatchesBarcode(p, bq)) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        p.name_fr.toLowerCase().includes(q) ||
-        p.name_ar.toLowerCase().includes(q) ||
-        (p.unit_barcode && p.unit_barcode.toLowerCase().includes(q)) ||
-        (p.pack_barcode && p.pack_barcode.toLowerCase().includes(q)) ||
-        (p.extra_barcodes?.some((b) => b.toLowerCase().includes(q)) ?? false) ||
-        (p.description && p.description.toLowerCase().includes(q))
-      );
-    });
-
-    if (!bq) return matches;
-    return matches.sort((a, b) => {
-      const aExact = productHasExactBarcode(a, bq) ? 0 : 1;
-      const bExact = productHasExactBarcode(b, bq) ? 0 : 1;
-      return aExact - bExact;
-    });
-  }, [products, catFilter, search, activeBarcodeQuery]);
-
-  useEffect(() => {
-    setPage(1);
-  }, [search, barcodeSearch, committedBarcode, catFilter]);
-
-  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
-  const paginatedRows = useMemo(() => {
-    const start = (safePage - 1) * PAGE_SIZE;
-    return filtered.slice(start, start + PAGE_SIZE);
-  }, [filtered, safePage]);
 
   return (
     <div className="space-y-4">
@@ -529,7 +602,9 @@ export const ProductsPage: React.FC = () => {
                   handleBarcodeLookup(barcodeSearch);
                 } else if (e.key === 'Escape') {
                   setBarcodeSearch('');
+                  setDebouncedBarcode('');
                   setCommittedBarcode('');
+                  setPage(1);
                 }
               }}
               placeholder={
@@ -544,7 +619,9 @@ export const ProductsPage: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setBarcodeSearch('');
+                  setDebouncedBarcode('');
                   setCommittedBarcode('');
+                  setPage(1);
                   barcodeInputRef.current?.focus();
                 }}
                 className="absolute end-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
@@ -557,7 +634,10 @@ export const ProductsPage: React.FC = () => {
           <select
             data-tour="products-category"
             value={catFilter}
-            onChange={(e) => setCatFilter(e.target.value)}
+            onChange={(e) => {
+              setCatFilter(e.target.value);
+              setPage(1);
+            }}
             className="rounded-lg border border-slate-200 px-3 py-2 text-sm bg-white"
           >
             <option value="all">{t.all}</option>
@@ -570,7 +650,7 @@ export const ProductsPage: React.FC = () => {
           </select>
 
           <span className="text-xs text-slate-500 tabular-nums">
-            {filtered.length.toLocaleString()} {t.prod.totalItems}
+            {total.toLocaleString()} {t.prod.totalItems}
           </span>
         </div>
 
@@ -627,8 +707,12 @@ export const ProductsPage: React.FC = () => {
                 {canManage && <th className="px-4 py-3 text-end font-medium">{t.actions}</th>}
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
-              {paginatedRows.map((p) => (
+            <tbody
+              className={`divide-y divide-slate-100 ${
+                loading && products.length > 0 ? 'opacity-60 transition-opacity' : ''
+              }`}
+            >
+              {products.map((p) => (
                 <tr key={p.id} className="hover:bg-slate-50">
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-1.5 font-medium text-slate-900">
@@ -726,10 +810,17 @@ export const ProductsPage: React.FC = () => {
                   )}
                 </tr>
               ))}
-              {filtered.length === 0 && (
+              {!loading && products.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="py-10 text-center text-xs text-slate-400">
+                  <td colSpan={canManage ? 8 : 7} className="py-10 text-center text-xs text-slate-400">
                     {t.noData}
+                  </td>
+                </tr>
+              )}
+              {loading && products.length === 0 && (
+                <tr>
+                  <td colSpan={canManage ? 8 : 7} className="py-10 text-center text-xs text-slate-400">
+                    {t.loading}
                   </td>
                 </tr>
               )}
@@ -737,33 +828,18 @@ export const ProductsPage: React.FC = () => {
           </table>
         </div>
 
-        {filtered.length > PAGE_SIZE && (
-          <div className="border-t border-slate-200 bg-slate-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
-            <span className="tabular-nums">
-              {t.prod.pageOf} {safePage} / {totalPages} · {filtered.length.toLocaleString()} {t.prod.totalItems}
-            </span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={safePage <= 1}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-              >
-                <ChevronLeft className="h-3.5 w-3.5 rtl:rotate-180" />
-                <span>{t.prod.prevPage}</span>
-              </button>
-              <button
-                type="button"
-                disabled={safePage >= totalPages}
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-              >
-                <span>{t.prod.nextPage}</span>
-                <ChevronRight className="h-3.5 w-3.5 rtl:rotate-180" />
-              </button>
-            </div>
-          </div>
-        )}
+        <Pagination
+          page={safePage}
+          totalPages={totalPages}
+          total={total}
+          pageSize={pageSize}
+          loading={loading}
+          onPageChange={(nextPage) => setPage(nextPage)}
+          onPageSizeChange={(nextSize) => {
+            setPageSize(nextSize);
+            setPage(1);
+          }}
+        />
       </div>
 
       {/* Product Create/Edit Modal */}

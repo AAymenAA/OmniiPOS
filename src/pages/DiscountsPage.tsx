@@ -341,7 +341,7 @@ export const DiscountsPage: React.FC = () => {
       case 'active':
         return { label: d.statusActive, className: 'text-emerald-700 dark:text-emerald-400' };
       case 'scheduled':
-        return { label: d.statusScheduled, className: 'text-indigo-700 dark:text-indigo-400' };
+        return { label: d.statusScheduled, className: 'text-[#174A83] dark:text-sky-400' };
       case 'expired':
         return { label: d.statusExpired, className: 'text-slate-500 dark:text-slate-400' };
       case 'exhausted':
@@ -376,7 +376,7 @@ export const DiscountsPage: React.FC = () => {
           <button
             type="button"
             onClick={openCreateModal}
-            className="inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 transition-colors cursor-pointer shrink-0"
+            className="inline-flex items-center justify-center gap-2 h-9 rounded-lg bg-[#174A83] px-4 text-sm font-semibold text-white hover:bg-[#102D55] shadow-xs transition-colors cursor-pointer shrink-0"
           >
             <Plus className="w-4 h-4" />
             <span>{d.newDiscount}</span>
@@ -404,7 +404,7 @@ export const DiscountsPage: React.FC = () => {
           <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
             {d.summaryScheduled}
           </div>
-          <div className="mt-1 text-2xl font-bold tabular-nums text-indigo-700 dark:text-indigo-400">
+          <div className="mt-1 text-2xl font-bold tabular-nums text-[#174A83] dark:text-sky-400">
             {summary.scheduled}
           </div>
         </div>
@@ -438,7 +438,7 @@ export const DiscountsPage: React.FC = () => {
                 onClick={() => setStatusFilter(tabItem.key)}
                 className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                   active
-                    ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                    ? 'bg-[#102D55] text-white dark:bg-[#174A83] dark:text-white shadow-xs'
                     : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
@@ -455,7 +455,7 @@ export const DiscountsPage: React.FC = () => {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder={d.searchPlaceholder}
-            className="w-full rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 ps-9 pe-3 py-2 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+            className="w-full h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 ps-9 pe-3 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#174A83]/20 focus:border-[#174A83]"
           />
         </div>
       </div>
@@ -476,7 +476,7 @@ export const DiscountsPage: React.FC = () => {
               <button
                 type="button"
                 onClick={openCreateModal}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 cursor-pointer"
+                className="mt-4 inline-flex items-center gap-1.5 h-9 rounded-lg bg-[#174A83] px-3.5 text-xs font-semibold text-white hover:bg-[#102D55] transition-colors cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>{d.newDiscount}</span>
@@ -537,7 +537,7 @@ export const DiscountsPage: React.FC = () => {
                         </span>
                       </td>
 
-                      <td className="px-4 py-3 whitespace-nowrap tabular-nums font-semibold text-indigo-700 dark:text-indigo-400">
+                      <td className="px-4 py-3 whitespace-nowrap tabular-nums font-semibold text-[#174A83] dark:text-sky-400">
                         {formatDiscountLabel(row, currency)}
                       </td>
 
@@ -570,7 +570,7 @@ export const DiscountsPage: React.FC = () => {
                                     ? 'bg-amber-500'
                                     : pctUsed >= 80
                                       ? 'bg-orange-500'
-                                      : 'bg-indigo-600 dark:bg-indigo-400'
+                                      : 'bg-[#174A83] dark:bg-sky-400'
                                 }`}
                                 style={{ width: `${pctUsed}%` }}
                               />
@@ -613,7 +613,7 @@ export const DiscountsPage: React.FC = () => {
                               type="button"
                               onClick={() => openEditModal(row)}
                               title={t.editBtn}
-                              className="p-1.5 rounded-md text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                              className="p-1.5 rounded-md text-slate-500 hover:text-[#174A83] dark:hover:text-sky-400 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                             >
                               <Edit3 className="w-4 h-4" />
                             </button>
@@ -649,7 +649,7 @@ export const DiscountsPage: React.FC = () => {
           >
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-slate-800">
               <div className="flex items-center gap-2">
-                <Percent className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <Percent className="w-4 h-4 text-[#174A83] dark:text-sky-400" />
                 <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
                   {editing ? d.editDiscount : d.newDiscount}
                 </h2>
@@ -670,7 +670,7 @@ export const DiscountsPage: React.FC = () => {
                   {d.fieldProduct}
                 </label>
                 {selectedProduct ? (
-                  <div className="flex items-center justify-between gap-3 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/50 dark:bg-indigo-950/30 px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-3 rounded-lg border border-blue-200 dark:border-sky-500/35 bg-blue-50/50 dark:bg-sky-950/30 px-3 py-2.5">
                     <div className="min-w-0">
                       <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                         {lang === 'ar'
@@ -688,7 +688,7 @@ export const DiscountsPage: React.FC = () => {
                         setSelectedProductId(null);
                         setProductQuery('');
                       }}
-                      className="text-xs font-semibold text-indigo-700 dark:text-indigo-400 hover:underline shrink-0 cursor-pointer"
+                      className="text-xs font-semibold text-[#174A83] dark:text-sky-400 hover:underline shrink-0 cursor-pointer"
                     >
                       {d.changeProduct}
                     </button>
@@ -703,7 +703,7 @@ export const DiscountsPage: React.FC = () => {
                         onChange={(e) => setProductQuery(e.target.value)}
                         placeholder={d.pickProductPlaceholder}
                         autoFocus
-                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 ps-9 pe-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 ps-9 pe-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#174A83]/20 focus:border-[#174A83]"
                       />
                     </div>
                     <div className="max-h-44 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
@@ -750,7 +750,7 @@ export const DiscountsPage: React.FC = () => {
                   value={offerName}
                   onChange={(e) => setOfferName(e.target.value)}
                   placeholder={d.fieldNamePlaceholder}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#174A83]/20 focus:border-[#174A83]"
                 />
               </div>
 
@@ -769,7 +769,7 @@ export const DiscountsPage: React.FC = () => {
                       }}
                       className={`py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                         discountType === 'percentage'
-                          ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-400 shadow-xs'
+                          ? 'bg-white dark:bg-slate-900 text-[#174A83] dark:text-sky-400 shadow-xs'
                           : 'text-slate-600 dark:text-slate-400'
                       }`}
                     >
@@ -783,7 +783,7 @@ export const DiscountsPage: React.FC = () => {
                       }}
                       className={`py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
                         discountType === 'fixed_amount'
-                          ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-400 shadow-xs'
+                          ? 'bg-white dark:bg-slate-900 text-[#174A83] dark:text-sky-400 shadow-xs'
                           : 'text-slate-600 dark:text-slate-400'
                       }`}
                     >
@@ -804,7 +804,7 @@ export const DiscountsPage: React.FC = () => {
                     value={discountValueInput}
                     onChange={(e) => setDiscountValueInput(e.target.value)}
                     required
-                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+                    className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#174A83]/20 focus:border-[#174A83]"
                   />
                 </div>
               </div>
@@ -826,7 +826,7 @@ export const DiscountsPage: React.FC = () => {
                   </div>
                   <div>
                     <div className="text-slate-500 dark:text-slate-400">{d.previewSavings}</div>
-                    <div className="mt-0.5 font-semibold tabular-nums text-indigo-700 dark:text-indigo-400">
+                    <div className="mt-0.5 font-semibold tabular-nums text-[#174A83] dark:text-sky-400">
                       -{formatDZD(previewPricing.savings, lang, currency)}
                     </div>
                   </div>
@@ -845,7 +845,7 @@ export const DiscountsPage: React.FC = () => {
                       value={startsAt}
                       onChange={(e) => setStartsAt(e.target.value)}
                       required
-                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#174A83]/20 focus:border-[#174A83]"
                     />
                   </div>
                   <div>
@@ -856,7 +856,7 @@ export const DiscountsPage: React.FC = () => {
                       type="datetime-local"
                       value={endsAt}
                       onChange={(e) => setEndsAt(e.target.value)}
-                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+                      className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#174A83]/20 focus:border-[#174A83]"
                     />
                   </div>
                 </div>
@@ -899,7 +899,7 @@ export const DiscountsPage: React.FC = () => {
                   value={maxQtyInput}
                   onChange={(e) => setMaxQtyInput(e.target.value)}
                   placeholder="0"
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#174A83]/20 focus:border-[#174A83]"
                 />
                 <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                   {d.fieldMaxQtyHint}
@@ -916,7 +916,7 @@ export const DiscountsPage: React.FC = () => {
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
                   placeholder={d.fieldNotesPlaceholder}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#174A83]/20 focus:border-[#174A83]"
                 />
               </div>
 
@@ -927,7 +927,7 @@ export const DiscountsPage: React.FC = () => {
                     type="checkbox"
                     checked={isActive}
                     onChange={(e) => setIsActive(e.target.checked)}
-                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    className="rounded border-slate-300 accent-[#174A83]"
                   />
                   <span>{d.fieldActive}</span>
                 </label>
@@ -937,7 +937,7 @@ export const DiscountsPage: React.FC = () => {
                       type="checkbox"
                       checked={resetUsedQty}
                       onChange={(e) => setResetUsedQty(e.target.checked)}
-                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      className="rounded border-slate-300 accent-[#174A83]"
                     />
                     <span>
                       {d.resetUsedQty} ({formatQty(Number(editing.used_quantity || 0))})
@@ -950,14 +950,14 @@ export const DiscountsPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setModalOpen(false)}
-                  className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  className="h-9 rounded-lg border border-slate-300 dark:border-slate-700 px-4 text-sm font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                 >
                   {t.cancelBtn}
                 </button>
                 <button
                   type="submit"
                   disabled={saving}
-                  className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+                  className="h-9 rounded-lg bg-[#174A83] px-4 text-sm font-semibold text-white hover:bg-[#102D55] disabled:opacity-50 transition-colors cursor-pointer"
                 >
                   {saving ? t.loading : t.saveBtn}
                 </button>

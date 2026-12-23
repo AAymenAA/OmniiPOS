@@ -46,10 +46,10 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
   if (layout === 'posHorizontal') {
     const rowBtnHeight = fillHeight ? 'h-10 lg:h-full lg:min-h-[34px]' : 'h-10';
     const hBtn = `${rowBtnHeight} rounded-lg border font-mono flex items-center justify-center select-none transition-all duration-100 cursor-pointer`;
-    const hDigit = `${hBtn} border-[#C6D8ED] bg-white text-base font-black text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83] active:bg-[#D8E7FA] active:scale-[0.96] tabular-nums`;
-    const hClear = `${hBtn} border-red-300 bg-red-50 px-3 text-sm font-black text-[#DC2626] hover:bg-red-100 hover:border-red-400 active:scale-[0.96]`;
-    const hBackspace = `${hBtn} border-[#0B203D] bg-[#102D55] px-3 text-white hover:bg-[#174A83] active:scale-[0.96]`;
-    const hValide = `${hBtn} font-sans border-[#006B47] bg-[#00875A] px-3.5 text-xs font-black tracking-wide text-white hover:bg-[#059669] active:scale-[0.96] whitespace-nowrap`;
+    const hDigit = `${hBtn} border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800 text-base font-bold text-[#102D55] dark:text-slate-100 hover:bg-blue-50 dark:hover:bg-slate-700 hover:border-[#174A83]/50 dark:hover:border-sky-400/50 active:scale-[0.96] tabular-nums`;
+    const hClear = `${hBtn} border-red-200 dark:border-red-500/40 bg-red-50 dark:bg-red-950/40 px-3 text-sm font-bold text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 active:scale-[0.96]`;
+    const hBackspace = `${hBtn} border-[#102D55] bg-[#102D55] px-3 text-white hover:bg-[#174A83] active:scale-[0.96]`;
+    const hValide = `${hBtn} font-sans border-[#00875A] bg-[#00875A] px-3.5 text-xs font-bold tracking-wide text-white hover:bg-[#059669] active:scale-[0.96] whitespace-nowrap`;
 
     return (
       <div
@@ -98,10 +98,10 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
               title={!allowDecimal ? decimalTitle : undefined}
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => onKeyPress('.')}
-              className={`${hBtn} px-3 text-base font-extrabold ${
+              className={`${hBtn} px-3 text-base font-bold ${
                 allowDecimal
-                  ? 'border-[#C6D8ED] bg-white text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83] active:scale-[0.96]'
-                  : 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed opacity-60'
+                  ? 'border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800 text-[#102D55] dark:text-slate-100 hover:bg-blue-50 dark:hover:bg-slate-700 hover:border-[#174A83]/50 active:scale-[0.96]'
+                  : 'border-slate-200 dark:border-slate-700/60 bg-slate-100 dark:bg-slate-900/50 text-slate-400 cursor-not-allowed opacity-60'
               }`}
             >
               .
@@ -146,11 +146,11 @@ export const NumericKeypadPad: React.FC<NumericKeypadPadProps> = ({
 
   if (layout === 'pos4') {
     const posBtnSize = fillHeight ? 'min-h-[44px] h-full w-full' : 'h-12 w-full';
-    const posBaseBtn = `${posBtnSize} rounded-xl border-2 font-mono flex items-center justify-center select-none transition-all duration-100 shadow-sm cursor-pointer`;
-    const posDigitClass = `${posBaseBtn} border-[#C6D8ED] bg-white text-2xl xl:text-[26px] font-black text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83] active:bg-[#D8E7FA] active:scale-[0.95] active:shadow-inner tabular-nums`;
-    const posBackspaceClass = `${posBaseBtn} border-[#0B203D] bg-[#102D55] text-white hover:bg-[#174A83] active:bg-[#0B203D] active:scale-[0.95] active:shadow-inner`;
-    const posClearClass = `${posBaseBtn} border-red-300 bg-red-50 text-2xl xl:text-[26px] font-black text-[#DC2626] hover:bg-red-100 hover:border-red-400 active:bg-red-200 active:scale-[0.95] active:shadow-inner`;
-    const posValideClass = `${posBaseBtn} font-sans border-[#006B47] bg-[#00875A] text-xs xl:text-sm font-black tracking-wide text-white hover:bg-[#059669] active:bg-[#047857] active:scale-[0.96] active:shadow-inner px-1`;
+    const posBaseBtn = `${posBtnSize} rounded-xl border font-mono flex items-center justify-center select-none transition-all duration-100 shadow-2xs cursor-pointer`;
+    const posDigitClass = `${posBaseBtn} border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-2xl xl:text-[26px] font-bold text-[#102D55] dark:text-slate-100 hover:bg-blue-50 dark:hover:bg-slate-700 hover:border-[#174A83]/50 active:scale-[0.95] tabular-nums`;
+    const posBackspaceClass = `${posBaseBtn} border-[#102D55] bg-[#102D55] text-white hover:bg-[#174A83] active:scale-[0.95]`;
+    const posClearClass = `${posBaseBtn} border-red-200 dark:border-red-500/40 bg-red-50 dark:bg-red-950/40 text-2xl xl:text-[26px] font-bold text-red-600 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-900/50 active:scale-[0.95]`;
+    const posValideClass = `${posBaseBtn} font-sans border-[#00875A] bg-[#00875A] text-xs xl:text-sm font-bold tracking-wide text-white hover:bg-[#059669] active:scale-[0.96] px-1`;
 
     return (
       <div

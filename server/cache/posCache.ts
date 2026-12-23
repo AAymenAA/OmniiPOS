@@ -442,6 +442,32 @@ export class PosCache {
     return this.getOrSet(key, TTL.productsList, loader);
   }
 
+  async getProductsPage<T>(
+    filters: {
+      activeOnly: boolean;
+      search: string;
+      barcode: string;
+      categoryId: number | null;
+      favoritesOnly: boolean;
+      page: number;
+      pageSize: number;
+    },
+    loader: () => T | Promise<T>
+  ): Promise<T> {
+    const ver = await this.getVersion('products');
+    const normalized = JSON.stringify({
+      activeOnly: filters.activeOnly,
+      search: filters.search,
+      barcode: filters.barcode,
+      categoryId: filters.categoryId,
+      favoritesOnly: filters.favoritesOnly,
+      page: filters.page,
+      pageSize: filters.pageSize,
+    });
+    const key = this.k('products', 'page', `v${ver}`, hashValue(normalized));
+    return this.getOrSet(key, TTL.productsList, loader);
+  }
+
   async getInventoryStock<T>(
     filters: { search: string; alertsOnly: boolean; page: number; pageSize: number },
     loader: () => T | Promise<T>

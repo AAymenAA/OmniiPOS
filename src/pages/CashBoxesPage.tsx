@@ -408,9 +408,11 @@ export const CashBoxesPage: React.FC = () => {
 
       {/* Summary KPI Row */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="text-[11px] font-medium text-slate-500">{t.cashBoxes.totalLiquidity}</div>
-          <div className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 shadow-2xs">
+          <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            {t.cashBoxes.totalLiquidity}
+          </div>
+          <div className="mt-1 font-mono text-lg font-bold text-slate-900 dark:text-white tabular-nums">
             {formatDZD(
               stats?.summary.total_current_balance_cents ??
                 boxes.reduce((s, b) => s + b.current_balance_cents, 0),
@@ -418,40 +420,46 @@ export const CashBoxesPage: React.FC = () => {
               currency
             )}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500">
+          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
             {t.cashBoxes.activeBoxes}: {activeBoxes.length} / {boxes.length}
           </div>
         </div>
 
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4">
-          <div className="text-[11px] font-medium text-emerald-700">{t.cashBoxes.totalInflows}</div>
-          <div className="mt-1 font-mono text-lg font-bold text-emerald-800 tabular-nums">
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 shadow-2xs">
+          <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            {t.cashBoxes.totalInflows}
+          </div>
+          <div className="mt-1 font-mono text-lg font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
             +{formatDZD(stats?.summary.total_inflows_cents || 0, lang, currency)}
           </div>
-          <div className="mt-1 text-[11px] text-emerald-700/80">
+          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
             {t.cashBoxes.depositsCount}: {stats?.summary.deposits_count || 0} ·{' '}
             {t.cashBoxes.closingDepositsCount}: {stats?.summary.closing_deposits_count || 0}
           </div>
         </div>
 
-        <div className="rounded-xl border border-red-200 bg-red-50/50 p-4">
-          <div className="text-[11px] font-medium text-red-700">{t.cashBoxes.totalOutflows}</div>
-          <div className="mt-1 font-mono text-lg font-bold text-red-700 tabular-nums">
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 shadow-2xs">
+          <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            {t.cashBoxes.totalOutflows}
+          </div>
+          <div className="mt-1 font-mono text-lg font-bold text-red-600 dark:text-red-400 tabular-nums">
             -{formatDZD(stats?.summary.total_outflows_cents || 0, lang, currency)}
           </div>
-          <div className="mt-1 text-[11px] text-red-700/80">
+          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
             {t.cashBoxes.withdrawalsCount}: {stats?.summary.withdrawals_count || 0} ·{' '}
             {t.cashBoxes.purchasesCount}: {stats?.summary.purchases_count || 0} ·{' '}
             {t.cashBoxes.expensesCount}: {stats?.summary.expenses_count || 0}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="text-[11px] font-medium text-slate-500">{t.cashBoxes.txCount}</div>
-          <div className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 shadow-2xs">
+          <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            {t.cashBoxes.txCount}
+          </div>
+          <div className="mt-1 font-mono text-lg font-bold text-slate-900 dark:text-white tabular-nums">
             {stats?.summary.tx_count || 0}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500">
+          <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
             {t.cashBoxes.transfersCount}: {stats?.summary.transfers_count || 0}
           </div>
         </div>
@@ -479,16 +487,20 @@ export const CashBoxesPage: React.FC = () => {
               return (
                 <div
                   key={box.id}
-                  className={`rounded-xl border bg-white p-5 flex flex-col justify-between gap-4 transition-shadow hover:shadow-xs ${
-                    active ? 'border-slate-200' : 'border-slate-200 opacity-75'
+                  className={`rounded-xl border bg-white dark:bg-[#162032] p-5 flex flex-col justify-between gap-4 shadow-2xs transition-shadow hover:shadow-xs ${
+                    active
+                      ? 'border-slate-200 dark:border-slate-800'
+                      : 'border-slate-200 dark:border-slate-800 opacity-75'
                   }`}
                 >
                   <div className="space-y-3">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <h3 className="text-sm font-bold text-slate-900 truncate">{box.name}</h3>
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                          {box.name}
+                        </h3>
                         {box.description && (
-                          <p className="text-xs text-slate-500 mt-0.5 line-clamp-2">
+                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2">
                             {box.description}
                           </p>
                         )}
@@ -496,29 +508,31 @@ export const CashBoxesPage: React.FC = () => {
                       <span
                         className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
                           active
-                            ? 'bg-emerald-100 text-emerald-800'
-                            : 'bg-slate-200 text-slate-600'
+                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                            : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
                         }`}
                       >
                         {active ? t.active : t.inactive}
                       </span>
                     </div>
 
-                    <div className="rounded-lg border border-slate-100 bg-slate-50 p-3.5">
-                      <div className="text-[11px] text-slate-500">{t.cashBoxes.currentBalance}</div>
-                      <div className="mt-0.5 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+                    <div className="rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0f172a] p-3.5">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {t.cashBoxes.currentBalance}
+                      </div>
+                      <div className="mt-0.5 font-mono text-2xl font-bold text-slate-900 dark:text-white tabular-nums">
                         {formatDZD(box.current_balance_cents, lang, currency)}
                       </div>
-                      <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 border-t border-slate-200/70 pt-2">
+                      <div className="mt-2 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 border-t border-slate-200/70 dark:border-slate-700/70 pt-2">
                         <span>
                           {t.cashBoxes.totalInflows}:{' '}
-                          <span className="font-mono font-semibold text-emerald-700 tabular-nums">
+                          <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
                             +{formatDZD(boxStat?.total_inflows_cents || 0, lang, currency)}
                           </span>
                         </span>
                         <span>
                           {t.cashBoxes.totalOutflows}:{' '}
-                          <span className="font-mono font-semibold text-red-600 tabular-nums">
+                          <span className="font-mono font-semibold text-red-600 dark:text-red-400 tabular-nums">
                             -{formatDZD(boxStat?.total_outflows_cents || 0, lang, currency)}
                           </span>
                         </span>

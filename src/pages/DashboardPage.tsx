@@ -147,11 +147,29 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
 
   if (loading && !data) {
     return (
-      <div className="space-y-6">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {[1, 2, 3, 4].map((i) => (
-            <div key={i} className="h-24 rounded-xl border border-slate-200 bg-white animate-pulse" />
+      <div className="space-y-5">
+        <div className="h-14 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] animate-pulse" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+          {[1, 2, 3, 4, 5, 6].map((i) => (
+            <div
+              key={i}
+              className="h-24 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] animate-pulse"
+            />
           ))}
+        </div>
+        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-3.5">
+          {[1, 2, 3, 4, 5].map((i) => (
+            <div
+              key={i}
+              className={`h-20 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] animate-pulse ${
+                i === 5 ? 'col-span-2 sm:col-span-4 lg:col-span-1' : ''
+              }`}
+            />
+          ))}
+        </div>
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+          <div className="lg:col-span-2 h-64 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] animate-pulse" />
+          <div className="h-64 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] animate-pulse" />
         </div>
       </div>
     );
@@ -182,19 +200,19 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Statistics Mode & Cross-Device Open Session Controls */}
-      <div className="space-y-3 rounded-xl border border-slate-200 bg-white px-5 py-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-100 p-1 text-xs">
+      <div className="space-y-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] px-4 sm:px-5 py-3.5 shadow-2xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-900/70 p-1 text-xs">
             <button
               type="button"
               onClick={() => setMode('today')}
               aria-pressed={mode === 'today'}
-              className={`inline-flex items-center gap-2 rounded-md px-4 py-2 font-semibold transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-2 rounded-md h-8 px-3.5 font-semibold transition-all cursor-pointer ${
                 mode === 'today'
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-700 hover:bg-white'
+                  ? 'bg-[#102D55] text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
               }`}
             >
               <Calendar className="h-3.5 w-3.5" />
@@ -204,18 +222,20 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
               type="button"
               onClick={() => setMode('session')}
               aria-pressed={mode === 'session'}
-              className={`inline-flex items-center gap-2 rounded-md px-4 py-2 font-semibold transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-2 rounded-md h-8 px-3.5 font-semibold transition-all cursor-pointer ${
                 mode === 'session'
-                  ? 'bg-slate-900 text-white shadow-xs'
-                  : 'text-slate-700 hover:bg-white'
+                  ? 'bg-[#102D55] text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
               }`}
             >
               <Clock className="h-3.5 w-3.5" />
               <span>{t.dash.sessionStats}</span>
               {openSessionsCount > 0 && (
                 <span
-                  className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] ${
-                    mode === 'session' ? 'bg-emerald-500 text-white' : 'bg-emerald-100 text-emerald-800'
+                  className={`rounded-full px-1.5 py-0.5 font-mono text-[10px] leading-none ${
+                    mode === 'session'
+                      ? 'bg-[#00875A] text-white'
+                      : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
                   }`}
                 >
                   {openSessionsCount}
@@ -224,25 +244,26 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-600 dark:text-slate-300">
             {mode === 'today' ? (
               <>
-                <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-semibold text-emerald-800">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400">
                   <Layers className="h-3.5 w-3.5" />
                   <span>{t.dash.allRegistersSummary}</span>
                 </span>
-                <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono text-slate-700">
-                  <Calendar className="h-3.5 w-3.5 text-slate-500" />
+                <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">·</span>
+                <span className="inline-flex items-center gap-1.5 font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+                  <Calendar className="h-3.5 w-3.5 text-slate-400" />
                   <span>{data?.range?.start || new Date().toISOString().slice(0, 10)}</span>
                 </span>
               </>
             ) : openSessionsCount === 0 ? (
-              <span className="inline-flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 font-medium text-amber-800">
+              <span className="inline-flex items-center gap-2 font-medium text-amber-700 dark:text-amber-300">
                 <span className="h-2 w-2 rounded-full bg-amber-500" />
                 <span>{t.dash.noOpenSessionsAnywhere}</span>
               </span>
             ) : focusedSession ? (
-              <span className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-medium text-emerald-800">
+              <span className="inline-flex items-center gap-2 font-medium text-emerald-700 dark:text-emerald-300">
                 <span className="h-2 w-2 rounded-full bg-emerald-500" />
                 <span>
                   {focusedSession.terminal_name_snapshot || focusedSession.terminal_id} ·{' '}
@@ -251,7 +272,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                 </span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 font-medium text-emerald-800">
+              <span className="inline-flex items-center gap-2 font-medium text-emerald-700 dark:text-emerald-300">
                 <span className="h-2 w-2 rounded-full bg-emerald-500" />
                 <span>
                   {openSessionsCount} {t.dash.openRegistersCount}
@@ -263,10 +284,10 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
 
         {/* Cross-Device Open Session Selector (shown in "Since Session Opened" mode) */}
         {mode === 'session' && (
-          <div className="space-y-2.5 border-t border-slate-100 pt-3 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-semibold text-slate-700 flex items-center gap-1.5">
-                <Monitor className="h-3.5 w-3.5 text-emerald-600" />
+          <div className="space-y-3 border-t border-slate-100 dark:border-slate-800 pt-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <span className="font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                <Monitor className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                 <span>{t.dash.selectOpenSession}</span>
               </span>
 
@@ -278,7 +299,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                     const val = e.target.value;
                     setSelectedSessionId(val === 'ALL' ? 'ALL' : Number(val));
                   }}
-                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800"
+                  className="h-9 max-w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0f172a] px-3 text-xs font-medium text-slate-800 dark:text-slate-100"
                 >
                   {openSessions.length > 1 && (
                     <option value="ALL">
@@ -302,10 +323,10 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                     type="button"
                     onClick={() => setSelectedSessionId('ALL')}
                     aria-pressed={selectedSessionId === 'ALL'}
-                    className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 font-semibold transition-colors cursor-pointer ${
+                    className={`inline-flex min-h-[36px] items-center gap-2 rounded-lg border px-3 py-1.5 font-semibold transition-colors cursor-pointer ${
                       selectedSessionId === 'ALL'
-                        ? 'border-slate-900 bg-slate-900 text-white'
-                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                        ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-600 dark:bg-slate-700'
+                        : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0f172a] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
                     }`}
                   >
                     <Layers className="h-3.5 w-3.5" />
@@ -314,7 +335,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                       className={`font-mono text-[10px] px-1.5 py-0.5 rounded ${
                         selectedSessionId === 'ALL'
                           ? 'bg-white/20 text-white'
-                          : 'bg-slate-200 text-slate-700'
+                          : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
                       }`}
                     >
                       {openSessions.length}
@@ -332,10 +353,10 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                       type="button"
                       onClick={() => setSelectedSessionId(s.id)}
                       aria-pressed={isActive}
-                      className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-start transition-colors cursor-pointer ${
+                      className={`inline-flex min-h-[36px] flex-wrap items-center gap-2 rounded-lg border px-3 py-1.5 text-start transition-colors cursor-pointer ${
                         isActive
-                          ? 'border-emerald-700 bg-emerald-700 text-white'
-                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                          ? 'border-emerald-700 bg-emerald-700 text-white dark:border-emerald-600 dark:bg-emerald-700'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0f172a] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
                       }`}
                     >
                       <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
@@ -345,7 +366,9 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                       </span>
                       <span
                         className={`text-[10px] px-1.5 py-0.5 rounded ${
-                          isActive ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600'
+                          isActive
+                            ? 'bg-white/20 text-white'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
                         }`}
                       >
                         {s.user_name_snapshot}
@@ -355,15 +378,15 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                           isActive
                             ? 'bg-white/15 text-white'
                             : isCurrentDevice
-                              ? 'bg-blue-50 text-blue-700'
-                              : 'bg-amber-50 text-amber-800'
+                              ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                              : 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300'
                         }`}
                       >
                         {isCurrentDevice ? t.dash.currentDeviceBadge : t.dash.otherDeviceBadge}
                       </span>
                       <span
                         className={`font-mono text-[11px] font-bold tabular-nums ${
-                          isActive ? 'text-white' : 'text-emerald-700'
+                          isActive ? 'text-white' : 'text-emerald-700 dark:text-emerald-400'
                         }`}
                       >
                         {formatDZD(s.expected_cash_cents, lang, currency)}
@@ -373,7 +396,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                 })}
               </div>
             ) : (
-              <div className="rounded-lg border border-dashed border-amber-300 bg-amber-50/70 px-3 py-2.5 text-amber-900 flex items-center justify-between gap-2">
+              <div className="rounded-lg border border-dashed border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/35 px-3.5 py-2.5 text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
                 <span>{t.dash.noOpenSessionsAnywhere}</span>
                 <button
                   type="button"
@@ -391,28 +414,28 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
 
       {/* Selected Session Cash Drawer Breakdown (in "Since Session Opened" mode) */}
       {mode === 'session' && focusedSession && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 space-y-3">
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 sm:p-5 space-y-3.5 shadow-2xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
-              <UserCheck className="h-4 w-4 text-emerald-700" />
+            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
+              <UserCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
               <span>{t.dash.sessionBreakdownTitle}:</span>
-              <span className="font-bold text-emerald-800">
+              <span className="font-bold text-emerald-700 dark:text-emerald-400">
                 {focusedSession.terminal_name_snapshot || focusedSession.terminal_id}
               </span>
-              <span className="rounded bg-white px-2 py-0.5 font-mono text-xs border border-emerald-200 text-slate-700">
+              <span className="rounded bg-slate-100 dark:bg-slate-800 px-2 py-0.5 font-mono text-xs border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300">
                 {focusedSession.terminal_id}
               </span>
             </div>
-            <div className="text-xs text-slate-600">
-              {t.dash.openedByLabel}: <strong>{focusedSession.user_name_snapshot}</strong> ·{' '}
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              {t.dash.openedByLabel}: <strong className="text-slate-800 dark:text-slate-200">{focusedSession.user_name_snapshot}</strong> ·{' '}
               {formatDateTime(focusedSession.opened_at, lang)}
             </div>
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
-            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
-              <div className="text-slate-500">{t.cash.openingCash}</div>
-              <div className="mt-1 font-mono font-bold text-slate-900 tabular-nums">
+            <div className="flex flex-col justify-between h-full rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0f172a] p-3">
+              <div className="text-slate-500 dark:text-slate-400">{t.cash.openingCash}</div>
+              <div className="mt-1.5 font-mono font-bold text-slate-900 dark:text-white tabular-nums">
                 {formatDZD(
                   (focusedSession.opening_cash_cents || 0) + (focusedSession.opening_float_cents || 0),
                   lang,
@@ -420,33 +443,33 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                 )}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
-              <div className="text-slate-500">{t.cash.cashSales}</div>
-              <div className="mt-1 font-mono font-bold text-emerald-700 tabular-nums">
+            <div className="flex flex-col justify-between h-full rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0f172a] p-3">
+              <div className="text-slate-500 dark:text-slate-400">{t.cash.cashSales}</div>
+              <div className="mt-1.5 font-mono font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
                 {formatDZD(focusedSession.cash_sales_cents, lang, currency)}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
-              <div className="text-slate-500">{t.cash.cashReturns}</div>
-              <div className="mt-1 font-mono font-bold text-red-600 tabular-nums">
+            <div className="flex flex-col justify-between h-full rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0f172a] p-3">
+              <div className="text-slate-500 dark:text-slate-400">{t.cash.cashReturns}</div>
+              <div className="mt-1.5 font-mono font-bold text-red-600 dark:text-red-400 tabular-nums">
                 {formatDZD(focusedSession.cash_returns_cents, lang, currency)}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
-              <div className="text-slate-500">{t.cash.cashExpenses}</div>
-              <div className="mt-1 font-mono font-bold text-red-600 tabular-nums">
+            <div className="flex flex-col justify-between h-full rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0f172a] p-3">
+              <div className="text-slate-500 dark:text-slate-400">{t.cash.cashExpenses}</div>
+              <div className="mt-1.5 font-mono font-bold text-red-600 dark:text-red-400 tabular-nums">
                 {formatDZD(focusedSession.cash_expenses_cents, lang, currency)}
               </div>
             </div>
-            <div className="rounded-lg border border-slate-200 bg-white p-2.5">
-              <div className="text-slate-500">{t.cash.supplierPayments}</div>
-              <div className="mt-1 font-mono font-bold text-red-600 tabular-nums">
+            <div className="flex flex-col justify-between h-full rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-[#0f172a] p-3">
+              <div className="text-slate-500 dark:text-slate-400">{t.cash.supplierPayments}</div>
+              <div className="mt-1.5 font-mono font-bold text-red-600 dark:text-red-400 tabular-nums">
                 {formatDZD(focusedSession.supplier_payments_cents, lang, currency)}
               </div>
             </div>
-            <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-2.5">
-              <div className="text-emerald-800 font-medium">{t.cash.expectedCash}</div>
-              <div className="mt-1 font-mono font-bold text-emerald-900 tabular-nums">
+            <div className="flex flex-col justify-between h-full rounded-lg border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/35 p-3">
+              <div className="text-emerald-800 dark:text-emerald-300 font-medium">{t.cash.expectedCash}</div>
+              <div className="mt-1.5 font-mono font-bold text-emerald-900 dark:text-emerald-200 tabular-nums">
                 {formatDZD(focusedSession.expected_cash_cents, lang, currency)}
               </div>
             </div>
@@ -457,84 +480,88 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
       {/* Primary Financial KPIs */}
       <div
         data-tour="dashboard-kpis"
-        className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4"
+        className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"
       >
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="text-xs text-slate-500">{t.dash.totalSales}</div>
-          <div className="mt-1.5 font-mono text-xl font-bold text-slate-900 tabular-nums">
+        <div className="flex flex-col justify-between h-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 sm:p-5 shadow-2xs transition-shadow hover:shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.dash.totalSales}</div>
+          <div className="mt-2 font-mono text-xl font-bold text-slate-900 dark:text-white tabular-nums tracking-tight whitespace-nowrap">
             {formatDZD(kpis?.total_sales_cents, lang, currency)}
           </div>
-          <div className="mt-1 text-xs text-slate-500 tabular-nums">
+          <div className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
             {kpis?.sales_count || 0} {t.dash.salesInvoices}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="text-xs text-slate-500">{t.dash.totalReturns}</div>
-          <div className="mt-1.5 font-mono text-xl font-bold text-red-600 tabular-nums">
+        <div className="flex flex-col justify-between h-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 sm:p-5 shadow-2xs transition-shadow hover:shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.dash.totalReturns}</div>
+          <div className="mt-2 font-mono text-xl font-bold text-red-600 dark:text-red-400 tabular-nums tracking-tight whitespace-nowrap">
             {formatDZD(kpis?.total_returns_cents, lang, currency)}
           </div>
-          <div className="mt-1 text-xs text-slate-500 tabular-nums">
+          <div className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
             {kpis?.returns_count || 0} {t.dash.returnInvoices}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="text-xs text-slate-500">{t.dash.netSales}</div>
+        <div className="flex flex-col justify-between h-full rounded-xl border border-emerald-200/80 dark:border-emerald-500/30 bg-white dark:bg-[#162032] p-4 sm:p-5 shadow-2xs transition-shadow hover:shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.dash.netSales}</div>
           <div
-            className={`mt-1.5 font-mono text-xl font-bold tabular-nums ${
-              (kpis?.net_sales_cents || 0) >= 0 ? 'text-emerald-700' : 'text-red-600'
+            className={`mt-2 font-mono text-xl font-bold tabular-nums tracking-tight whitespace-nowrap ${
+              (kpis?.net_sales_cents || 0) >= 0
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-red-600 dark:text-red-400'
             }`}
           >
             {formatDZD(kpis?.net_sales_cents, lang, currency)}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500 leading-snug">
+          <div className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
             {t.dash.totalSales} - {t.dash.totalReturns}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="text-xs text-slate-500">{t.dash.paidPurchaseCost}</div>
-          <div className="mt-1.5 font-mono text-xl font-bold text-slate-900 tabular-nums">
+        <div className="flex flex-col justify-between h-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 sm:p-5 shadow-2xs transition-shadow hover:shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.dash.paidPurchaseCost}</div>
+          <div className="mt-2 font-mono text-xl font-bold text-slate-900 dark:text-white tabular-nums tracking-tight whitespace-nowrap">
             {formatDZD(kpis?.paid_purchase_cost_cents, lang, currency)}
           </div>
-          <div className="mt-1 text-xs text-slate-500 tabular-nums">
+          <div className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
             {t.dash.totalInvoiceCost}: {formatDZD(kpis?.total_purchase_cost_cents, lang, currency)}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="text-xs text-slate-500">{t.dash.totalExpenses}</div>
-          <div className="mt-1.5 font-mono text-xl font-bold text-red-600 tabular-nums">
+        <div className="flex flex-col justify-between h-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 sm:p-5 shadow-2xs transition-shadow hover:shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.dash.totalExpenses}</div>
+          <div className="mt-2 font-mono text-xl font-bold text-red-600 dark:text-red-400 tabular-nums tracking-tight whitespace-nowrap">
             {formatDZD(kpis?.total_expenses_cents, lang, currency)}
           </div>
-          <div className="mt-1 text-xs text-slate-500">{t.nav.expenses}</div>
+          <div className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">{t.nav.expenses}</div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="text-xs text-slate-500">{t.dash.grossProfit}</div>
+        <div className="flex flex-col justify-between h-full rounded-xl border border-blue-200/80 dark:border-sky-500/30 bg-white dark:bg-[#162032] p-4 sm:p-5 shadow-2xs transition-shadow hover:shadow-xs">
+          <div className="text-xs font-medium text-slate-500 dark:text-slate-400">{t.dash.grossProfit}</div>
           <div
-            className={`mt-1.5 font-mono text-xl font-bold tabular-nums ${
-              (kpis?.gross_profit_cents || 0) >= 0 ? 'text-emerald-700' : 'text-red-600'
+            className={`mt-2 font-mono text-xl font-bold tabular-nums tracking-tight whitespace-nowrap ${
+              (kpis?.gross_profit_cents || 0) >= 0
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-red-600 dark:text-red-400'
             }`}
           >
             {formatDZD(kpis?.gross_profit_cents, lang, currency)}
           </div>
-          <div className="mt-1 text-[11px] text-slate-500 leading-snug">
+          <div className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
             ({t.dash.totalSales} - {t.dash.totalReturns}) - {t.rep.cogs}
           </div>
         </div>
       </div>
 
       {/* Inventory & Cash Status Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-3.5">
         <button
           type="button"
           onClick={() => onNavigate('products')}
-          className="text-start rounded-xl border border-slate-200 bg-white p-4 hover:border-slate-300 transition-colors"
+          className="flex flex-col justify-between h-full min-h-[84px] text-start rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 shadow-2xs hover:border-slate-300 dark:hover:border-slate-700 transition-colors"
         >
-          <div className="text-xs text-slate-500">{t.dash.productsCount}</div>
-          <div className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
+          <div className="text-xs text-slate-500 dark:text-slate-400">{t.dash.productsCount}</div>
+          <div className="mt-1.5 font-mono text-lg font-bold text-slate-900 dark:text-white tabular-nums">
             {kpis?.total_products || 0}
           </div>
         </button>
@@ -542,10 +569,10 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
         <button
           type="button"
           onClick={() => onNavigate('inventory')}
-          className="text-start rounded-xl border border-slate-200 bg-white p-4 hover:border-amber-300 transition-colors"
+          className="flex flex-col justify-between h-full min-h-[84px] text-start rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 shadow-2xs hover:border-amber-300 dark:hover:border-amber-500/50 transition-colors"
         >
-          <div className="text-xs text-slate-500">{t.dash.lowStock}</div>
-          <div className="mt-1 font-mono text-lg font-bold text-amber-600 tabular-nums">
+          <div className="text-xs text-slate-500 dark:text-slate-400">{t.dash.lowStock}</div>
+          <div className="mt-1.5 font-mono text-lg font-bold text-amber-600 dark:text-amber-400 tabular-nums">
             {kpis?.low_stock_count || 0}
           </div>
         </button>
@@ -553,10 +580,10 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
         <button
           type="button"
           onClick={() => onNavigate('inventory')}
-          className="text-start rounded-xl border border-slate-200 bg-white p-4 hover:border-red-300 transition-colors"
+          className="flex flex-col justify-between h-full min-h-[84px] text-start rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 shadow-2xs hover:border-red-300 dark:hover:border-red-500/50 transition-colors"
         >
-          <div className="text-xs text-slate-500">{t.dash.outOfStock}</div>
-          <div className="mt-1 font-mono text-lg font-bold text-red-600 tabular-nums">
+          <div className="text-xs text-slate-500 dark:text-slate-400">{t.dash.outOfStock}</div>
+          <div className="mt-1.5 font-mono text-lg font-bold text-red-600 dark:text-red-400 tabular-nums">
             {kpis?.out_of_stock_count || 0}
           </div>
         </button>
@@ -564,20 +591,20 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
         <button
           type="button"
           onClick={() => onNavigate('inventory')}
-          className="text-start rounded-xl border border-slate-200 bg-white p-4 hover:border-amber-300 transition-colors"
+          className="flex flex-col justify-between h-full min-h-[84px] text-start rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 shadow-2xs hover:border-amber-300 dark:hover:border-amber-500/50 transition-colors"
         >
-          <div className="text-xs text-slate-500">{t.dash.expiringSoon}</div>
-          <div className="mt-1 font-mono text-lg font-bold text-amber-600 tabular-nums">
+          <div className="text-xs text-slate-500 dark:text-slate-400">{t.dash.expiringSoon}</div>
+          <div className="mt-1.5 font-mono text-lg font-bold text-amber-600 dark:text-amber-400 tabular-nums">
             {kpis?.expiring_count || 0}
           </div>
         </button>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-col justify-between">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>
+        <div className="col-span-2 sm:col-span-4 lg:col-span-1 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-4 shadow-2xs flex flex-col justify-between h-full min-h-[84px]">
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span className="truncate">
               {mode === 'today' || isAllSessionScope ? t.dash.totalExpectedCashAll : t.dash.cashStatus}
             </span>
-            <Calculator className="h-3.5 w-3.5 text-slate-400" />
+            <Calculator className="h-3.5 w-3.5 text-slate-400 shrink-0" />
           </div>
           {mode === 'today' || isAllSessionScope ? (
             openSessionsCount > 0 ? (
@@ -586,10 +613,10 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                 onClick={() => onNavigate('cashRegister')}
                 className="mt-1 text-start group"
               >
-                <div className="font-mono text-base font-bold text-emerald-700 tabular-nums">
+                <div className="font-mono text-base font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
                   {formatDZD(expectedCashTotalCents, lang, currency)}
                 </div>
-                <div className="text-[11px] text-slate-500 truncate group-hover:underline">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate group-hover:underline">
                   {openSessionsCount} {t.dash.openRegistersCount}
                 </div>
               </button>
@@ -597,7 +624,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
               <button
                 type="button"
                 onClick={() => onNavigate('cashRegister')}
-                className="mt-1.5 inline-flex items-center gap-1 text-xs font-semibold text-amber-700 hover:underline"
+                className="mt-1.5 inline-flex items-center gap-1 text-xs font-semibold text-amber-700 dark:text-amber-400 hover:underline"
               >
                 <span>{t.dash.openSessionNow}</span>
                 <ArrowUpRight className="h-3.5 w-3.5" />
@@ -609,10 +636,10 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
               onClick={() => onNavigate('cashRegister')}
               className="mt-1 text-start group"
             >
-              <div className="font-mono text-base font-bold text-emerald-700 tabular-nums">
+              <div className="font-mono text-base font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
                 {formatDZD(focusedSession.expected_cash_cents, lang, currency)}
               </div>
-              <div className="text-[11px] text-slate-500 truncate group-hover:underline">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate group-hover:underline">
                 {focusedSession.terminal_name_snapshot || focusedSession.terminal_id} ·{' '}
                 {focusedSession.user_name_snapshot}
               </div>
@@ -621,7 +648,7 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
             <button
               type="button"
               onClick={() => onNavigate('cashRegister')}
-              className="mt-1.5 inline-flex items-center gap-1 text-xs font-semibold text-amber-700 hover:underline"
+              className="mt-1.5 inline-flex items-center gap-1 text-xs font-semibold text-amber-700 dark:text-amber-400 hover:underline"
             >
               <span>{t.dash.openSessionNow}</span>
               <ArrowUpRight className="h-3.5 w-3.5" />
@@ -632,14 +659,16 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
 
       {/* Per-Register Individual Statistics Breakdown (Each Box Today + Active Session Quick Jump) */}
       {terminalStats.length > 0 && (
-        <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-5 space-y-4 shadow-2xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-                <Monitor className="h-4 w-4 text-emerald-600" />
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                <Monitor className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
                 <span>{t.dash.perRegisterTitle}</span>
               </h2>
-              <p className="text-xs text-slate-500 mt-0.5">{t.dash.perRegisterSessionSubtitle}</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                {t.dash.perRegisterSessionSubtitle}
+              </p>
             </div>
           </div>
 
@@ -654,80 +683,84 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
               return (
                 <div
                   key={ts.terminal_id}
-                  className={`rounded-xl border p-4 transition-all space-y-3 ${
+                  className={`flex flex-col h-full rounded-xl border p-4 transition-all space-y-3 shadow-2xs ${
                     isInspectingThisSession
-                      ? 'border-emerald-600 bg-emerald-50/40 ring-2 ring-emerald-500/20'
-                      : 'border-slate-200 bg-slate-50/50'
+                      ? 'border-emerald-500 dark:border-emerald-500/60 bg-white dark:bg-[#1b2840] ring-1 ring-emerald-500/30'
+                      : 'border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#0f172a]'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="font-bold text-sm text-slate-900 truncate">
+                      <div className="flex items-baseline gap-2 flex-wrap">
+                        <span className="font-bold text-sm text-slate-900 dark:text-white truncate">
                           {ts.terminal_name || ts.terminal_id}
                         </span>
-                        <span className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                        <span className="font-mono text-[10px] font-medium text-slate-500 dark:text-slate-400">
                           {ts.terminal_id}
                         </span>
                       </div>
-                      <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                         {ts.activeSession
                           ? `${ts.activeSession.user_name_snapshot} · ${formatDateTime(ts.activeSession.opened_at, lang)}`
                           : `${ts.today.sessions_count} ${t.dash.sessionsToday}`}
                       </div>
                     </div>
                     <span
-                      className={`shrink-0 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                      className={`shrink-0 inline-flex items-center gap-1.5 text-[11px] font-semibold ${
                         isOpen
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-slate-200 text-slate-700'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-slate-500 dark:text-slate-400'
                       }`}
                     >
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
-                          isOpen ? 'bg-emerald-600' : 'bg-slate-500'
+                          isOpen ? 'bg-emerald-500' : 'bg-slate-400'
                         }`}
                       />
                       {isOpen ? t.dash.sessionOpen : t.dash.sessionClosed}
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2 border-t border-slate-200/80 pt-3 text-xs">
+                  <div className="grid grid-cols-2 gap-3 border-t border-slate-200/80 dark:border-slate-700/80 pt-3 text-xs">
                     <div>
-                      <div className="text-[11px] text-slate-500">{t.dash.totalSales}</div>
-                      <div className="font-mono font-bold text-slate-900 tabular-nums">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">{t.dash.totalSales}</div>
+                      <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
                         {formatDZD(ts.today.total_sales_cents, lang, currency)}
                       </div>
-                      <div className="text-[10px] text-slate-500 tabular-nums">
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
                         {ts.today.sales_count} {t.dash.salesInvoices}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500">{t.dash.netSales}</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">{t.dash.netSales}</div>
                       <div
                         className={`font-mono font-bold tabular-nums ${
-                          ts.today.net_sales_cents >= 0 ? 'text-emerald-700' : 'text-red-600'
+                          ts.today.net_sales_cents >= 0
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-red-600 dark:text-red-400'
                         }`}
                       >
                         {formatDZD(ts.today.net_sales_cents, lang, currency)}
                       </div>
-                      <div className="text-[10px] text-red-600 tabular-nums">
+                      <div className="text-[10px] text-red-600 dark:text-red-400 tabular-nums">
                         -{formatDZD(ts.today.total_returns_cents, lang, currency)}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500">{t.dash.grossProfit}</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">{t.dash.grossProfit}</div>
                       <div
                         className={`font-mono font-bold tabular-nums ${
-                          ts.today.gross_profit_cents >= 0 ? 'text-emerald-700' : 'text-red-600'
+                          ts.today.gross_profit_cents >= 0
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-red-600 dark:text-red-400'
                         }`}
                       >
                         {formatDZD(ts.today.gross_profit_cents, lang, currency)}
                       </div>
                     </div>
                     <div>
-                      <div className="text-[11px] text-slate-500">{t.cash.expectedCash}</div>
-                      <div className="font-mono font-bold text-slate-900 tabular-nums">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">{t.cash.expectedCash}</div>
+                      <div className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
                         {ts.activeSession
                           ? formatDZD(ts.activeSession.expected_cash_cents, lang, currency)
                           : '—'}
@@ -736,11 +769,11 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                   </div>
 
                   {ts.activeSession && (
-                    <div className="border-t border-slate-200/70 pt-2.5">
+                    <div className="mt-auto border-t border-slate-200/70 dark:border-slate-700/70 pt-3">
                       <button
                         type="button"
                         onClick={() => handleInspectTerminalSession(ts)}
-                        className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 transition-colors cursor-pointer"
+                        className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-200 dark:border-emerald-500/35 bg-white dark:bg-slate-800/80 px-3 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition-colors cursor-pointer"
                       >
                         <Clock className="h-3.5 w-3.5" />
                         <span>{t.dash.viewSessionStats}</span>
@@ -755,10 +788,10 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
       )}
 
       {/* Charts + Best Selling */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 rounded-xl border border-slate-200 bg-white p-5">
-          <div className="flex items-center justify-between gap-4 mb-4">
-            <h2 className="text-sm font-semibold text-slate-900">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-stretch">
+        <div className="lg:col-span-2 flex flex-col h-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-5 shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 min-h-[32px] mb-4">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
               {chartMode === 'daily' ? t.dash.dailySalesChart : t.dash.monthlySalesChart}
             </h2>
             <div className="flex items-center rounded-lg bg-slate-100 p-0.5 text-xs">
@@ -800,8 +833,10 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
           />
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <h2 className="text-sm font-semibold text-slate-900 mb-3">{t.dash.bestSelling}</h2>
+        <div className="flex flex-col h-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-5 shadow-2xs">
+          <div className="flex items-center min-h-[32px] mb-4">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">{t.dash.bestSelling}</h2>
+          </div>
           {data?.bestSelling && data.bestSelling.length > 0 ? (
             <div className="divide-y divide-slate-100">
               {data.bestSelling.map((item) => (
@@ -823,15 +858,17 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
               ))}
             </div>
           ) : (
-            <div className="py-12 text-center text-xs text-slate-400">{t.noData}</div>
+            <div className="flex-1 flex items-center justify-center py-12 text-center text-xs text-slate-400">{t.noData}</div>
           )}
         </div>
       </div>
 
       {/* Recent Transactions & Stock Alerts */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <h2 className="text-sm font-semibold text-slate-900 mb-3">{t.dash.recentTransactions}</h2>
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-stretch">
+        <div className="flex flex-col h-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-5 shadow-2xs">
+          <div className="flex items-center min-h-[28px] mb-3.5">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">{t.dash.recentTransactions}</h2>
+          </div>
           {data?.recentSales && data.recentSales.length > 0 ? (
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
@@ -847,11 +884,9 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
                 <tbody className="divide-y divide-slate-100">
                   {data.recentSales.map((s) => (
                     <tr key={s.id} className="hover:bg-slate-50">
-                      <td className="py-2 font-mono font-medium text-slate-900">{s.invoice_number}</td>
-                      <td className="py-2 text-slate-600">
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700">
-                          {s.terminal_name_snapshot || s.terminal_id || 'POS-MAIN'}
-                        </span>
+                      <td className="py-2 font-mono font-medium text-slate-900 dark:text-slate-100">{s.invoice_number}</td>
+                      <td className="py-2 font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                        {s.terminal_name_snapshot || s.terminal_id || 'POS-MAIN'}
                       </td>
                       <td className="py-2 text-slate-600">{s.cashier_name_snapshot}</td>
                       <td className="py-2 text-slate-500 tabular-nums">
@@ -866,17 +901,17 @@ export const DashboardPage: React.FC<{ onNavigate: (page: NavPage) => void }> = 
               </table>
             </div>
           ) : (
-            <div className="py-8 text-center text-xs text-slate-400">{t.noData}</div>
+            <div className="flex-1 flex items-center justify-center py-8 text-center text-xs text-slate-400">{t.noData}</div>
           )}
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <div className="flex items-center justify-between mb-3">
-            <h2 className="text-sm font-semibold text-slate-900">{t.dash.stockAlerts}</h2>
+        <div className="flex flex-col h-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#162032] p-5 shadow-2xs">
+          <div className="flex items-center justify-between min-h-[28px] mb-3.5">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">{t.dash.stockAlerts}</h2>
             <AlertTriangle className="h-4 w-4 text-amber-600" />
           </div>
           {(data?.lowStockProducts?.length || 0) === 0 && (data?.expiringProducts?.length || 0) === 0 ? (
-            <div className="py-8 text-center text-xs text-slate-400">{t.noData}</div>
+            <div className="flex-1 flex items-center justify-center py-8 text-center text-xs text-slate-400">{t.noData}</div>
           ) : (
             <div className="divide-y divide-slate-100 text-xs">
               {data?.lowStockProducts.map((p) => (

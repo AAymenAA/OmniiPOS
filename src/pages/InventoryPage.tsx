@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeftRight, ChevronLeft, ChevronRight, Plus, Search, X } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
+import { Pagination } from '../components/Pagination';
 import { useApp } from '../context/AppContext';
 import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
@@ -15,7 +16,7 @@ import type {
 import { formatDateTime, formatDZD, formatQty } from '../utils/format';
 import { validateNumericInput } from '../utils/formValidation';
 
-const PAGE_SIZE = 50;
+const LEDGER_PAGE_SIZE = 50;
 
 const EMPTY_SUMMARY: InventoryStockSummary = {
   total_cost_valuation_cents: 0,
@@ -34,7 +35,9 @@ export const InventoryPage: React.FC = () => {
   const [stockTotal, setStockTotal] = useState(0);
   const [stockTotalPages, setStockTotalPages] = useState(1);
   const [stockPage, setStockPage] = useState(1);
+  const [stockPageSize, setStockPageSize] = useState(20);
   const [stockLoading, setStockLoading] = useState(true);
+  const stockReqSeqRef = useRef(0);
 
   const [movements, setMovements] = useState<StockMovement[]>([]);
   const [ledgerTotal, setLedgerTotal] = useState(0);
@@ -63,33 +66,42 @@ export const InventoryPage: React.FC = () => {
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      setDebouncedSearch(search);
-      setStockPage(1);
-      setLedgerPage(1);
+      setDebouncedSearch((prev) => {
+        if (prev !== search) {
+          setStockPage(1);
+          setLedgerPage(1);
+        }
+        return search;
+      });
     }, 180);
     return () => window.clearTimeout(timer);
   }, [search]);
 
   const loadStock = useCallback(
-    async (pageToLoad: number, queryText: string, onlyAlerts: boolean) => {
+    async (pageToLoad: number, sizeToLoad: number, queryText: string, onlyAlerts: boolean) => {
+      const reqId = ++stockReqSeqRef.current;
       setStockLoading(true);
       try {
         const params = new URLSearchParams({
           page: String(pageToLoad),
-          pageSize: String(PAGE_SIZE),
+          pageSize: String(sizeToLoad),
           alertsOnly: String(onlyAlerts),
         });
         if (queryText.trim()) params.set('search', queryText.trim());
         const res = await apiRequest<PaginatedInventoryStock>(`/inventory/stock?${params.toString()}`);
+        if (reqId !== stockReqSeqRef.current) return;
         setSummary(res.summary);
         setStockItems(res.items);
         setStockTotal(res.total);
         setStockTotalPages(res.totalPages);
         if (res.page !== pageToLoad) setStockPage(res.page);
       } catch (err) {
+        if (reqId !== stockReqSeqRef.current) return;
         notify('error', err instanceof Error ? err.message : 'Failed to load inventory');
       } finally {
-        setStockLoading(false);
+        if (reqId === stockReqSeqRef.current) {
+          setStockLoading(false);
+        }
       }
     },
     [notify]
@@ -102,7 +114,7 @@ export const InventoryPage: React.FC = () => {
         const params = new URLSearchParams({
           paginated: 'true',
           page: String(pageToLoad),
-          pageSize: String(PAGE_SIZE),
+          pageSize: String(LEDGER_PAGE_SIZE),
         });
         if (queryText.trim()) params.set('search', queryText.trim());
         const res = await apiRequest<PaginatedStockMovements>(`/inventory/movements?${params.toString()}`);
@@ -121,9 +133,9 @@ export const InventoryPage: React.FC = () => {
 
   useEffect(() => {
     if (tab === 'stock') {
-      void loadStock(stockPage, debouncedSearch, alertsOnly);
+      void loadStock(stockPage, stockPageSize, debouncedSearch, alertsOnly);
     }
-  }, [alertsOnly, debouncedSearch, loadStock, stockPage, tab]);
+  }, [alertsOnly, debouncedSearch, loadStock, stockPage, stockPageSize, tab]);
 
   useEffect(() => {
     if (tab === 'ledger') {
@@ -135,7 +147,7 @@ export const InventoryPage: React.FC = () => {
     ['product:changed', 'sale:created', 'return:created', 'purchase:changed', 'database:restored'],
     () => {
       if (tab === 'stock') {
-        void loadStock(stockPage, debouncedSearch, alertsOnly);
+        void loadStock(stockPage, stockPageSize, debouncedSearch, alertsOnly);
       } else {
         void loadLedger(ledgerPage, debouncedSearch);
       }
@@ -235,9 +247,9 @@ export const InventoryPage: React.FC = () => {
       setShowAdjustModal(false);
       notify('success', t.saveBtn);
       if (tab === 'stock') {
-        void loadStock(stockPage, debouncedSearch, alertsOnly);
+        void loadStock(stockPage, stockPageSize, debouncedSearch, alertsOnly);
       } else {
-        void loadStock(stockPage, debouncedSearch, alertsOnly);
+        void loadStock(stockPage, stockPageSize, debouncedSearch, alertsOnly);
         void loadLedger(ledgerPage, debouncedSearch);
       }
     } catch (err) {
@@ -348,7 +360,11 @@ export const InventoryPage: React.FC = () => {
                   {canAdjust && <th className="px-4 py-3 text-end font-medium">{t.actions}</th>}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody
+                className={`divide-y divide-slate-100 ${
+                  stockLoading && stockItems.length > 0 ? 'opacity-60 transition-opacity' : ''
+                }`}
+              >
                 {stockItems.map((p) => (
                   <tr key={p.id} className="hover:bg-slate-50">
                     <td className="px-4 py-3 font-medium text-slate-900">
@@ -411,33 +427,18 @@ export const InventoryPage: React.FC = () => {
             </table>
           </div>
 
-          {stockTotal > PAGE_SIZE && (
-            <div className="border-t border-slate-200 bg-slate-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
-              <span className="tabular-nums">
-                {t.prod.pageOf} {stockPage} / {stockTotalPages} · {stockTotal.toLocaleString()} {t.prod.totalItems}
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={stockPage <= 1 || stockLoading}
-                  onClick={() => setStockPage((p) => Math.max(1, p - 1))}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5 rtl:rotate-180" />
-                  <span>{t.prod.prevPage}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={stockPage >= stockTotalPages || stockLoading}
-                  onClick={() => setStockPage((p) => Math.min(stockTotalPages, p + 1))}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                >
-                  <span>{t.prod.nextPage}</span>
-                  <ChevronRight className="h-3.5 w-3.5 rtl:rotate-180" />
-                </button>
-              </div>
-            </div>
-          )}
+          <Pagination
+            page={stockPage}
+            totalPages={stockTotalPages}
+            total={stockTotal}
+            pageSize={stockPageSize}
+            loading={stockLoading}
+            onPageChange={(nextPage) => setStockPage(nextPage)}
+            onPageSizeChange={(nextSize) => {
+              setStockPageSize(nextSize);
+              setStockPage(1);
+            }}
+          />
         </div>
       ) : (
         <div data-tour="inventory-table" className="rounded-xl border border-slate-200 bg-white overflow-hidden">
@@ -502,7 +503,7 @@ export const InventoryPage: React.FC = () => {
             </table>
           </div>
 
-          {ledgerTotal > PAGE_SIZE && (
+          {ledgerTotal > LEDGER_PAGE_SIZE && (
             <div className="border-t border-slate-200 bg-slate-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
               <span className="tabular-nums">
                 {t.prod.pageOf} {ledgerPage} / {ledgerTotalPages} · {ledgerTotal.toLocaleString()}

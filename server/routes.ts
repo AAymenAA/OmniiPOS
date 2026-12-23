@@ -1155,6 +1155,30 @@ export function createApiRouter(ctx: DbContext) {
     requirePermission('products.view'),
     asyncHandler(async (req, res) => {
       const activeOnly = req.query.active === 'true';
+      if (req.query.paginated === 'true') {
+        const search = String(req.query.search || '').trim();
+        const barcode = String(req.query.barcode || '').trim();
+        const favoritesOnly = req.query.favoritesOnly === 'true';
+        const rawCategoryId = req.query.categoryId ? Number.parseInt(String(req.query.categoryId), 10) : NaN;
+        const categoryId = Number.isFinite(rawCategoryId) && rawCategoryId > 0 ? rawCategoryId : null;
+        const page = req.query.page ? Number.parseInt(String(req.query.page), 10) || 1 : 1;
+        const pageSize = req.query.pageSize ? Number.parseInt(String(req.query.pageSize), 10) || 20 : 20;
+        const data = await cache.getProductsPage(
+          { activeOnly, search, barcode, categoryId, favoritesOnly, page, pageSize },
+          () =>
+            svc.listProductsPage(ctx.db, {
+              includeInactive: !activeOnly,
+              search,
+              barcode,
+              categoryId,
+              favoritesOnly,
+              page,
+              pageSize,
+            })
+        );
+        res.json(data);
+        return;
+      }
       const products = await cache.getProducts(activeOnly, () => svc.listProducts(ctx.db, !activeOnly));
       res.json(products);
     })

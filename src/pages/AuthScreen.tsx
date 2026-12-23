@@ -189,11 +189,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onOpenCompanyAdmin }) =>
   return (
     <div
       dir={isRtl ? 'rtl' : 'ltr'}
-      className="min-h-screen bg-[#EAF2FC] flex flex-col justify-between relative overflow-hidden font-sans select-text"
+      className="min-h-screen bg-[#f4f7fb] dark:bg-[#0b1120] flex flex-col justify-between relative overflow-hidden font-sans select-text"
     >
       {/* Soft decorative background circles */}
-      <div className="absolute -top-32 -left-32 w-96 h-96 rounded-full bg-blue-200/50 blur-3xl pointer-events-none" />
-      <div className="absolute -bottom-32 -right-32 w-96 h-96 rounded-full bg-indigo-200/50 blur-3xl pointer-events-none" />
+      <div className="absolute -top-32 -left-32 w-96 h-96 rounded-full bg-blue-200/45 dark:bg-blue-900/20 blur-3xl pointer-events-none" />
+      <div className="absolute -bottom-32 -right-32 w-96 h-96 rounded-full bg-sky-200/40 dark:bg-indigo-900/20 blur-3xl pointer-events-none" />
 
       {/* Top Header - Left: OmniPOS Brand Logo, Right: Language & Utility Controls */}
       <header
@@ -205,7 +205,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onOpenCompanyAdmin }) =>
           <img
             src="/assets/aistudio/OmniPOS_Dynamic_Shopping_Cart_Logo_f6fea460.png"
             alt="OmniPOS"
-            className="h-16 sm:h-20 w-auto object-contain shrink-0 dark:drop-shadow-[0_0_8px_rgba(255,255,255,0.45)]"
+            className="h-14 sm:h-16 w-auto object-contain shrink-0 dark:drop-shadow-[0_0_8px_rgba(255,255,255,0.4)]"
           />
         </div>
 
@@ -216,10 +216,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onOpenCompanyAdmin }) =>
             onClick={toggleTheme}
             title={theme === 'dark' ? t.lightMode : t.darkMode}
             aria-label={theme === 'dark' ? t.lightMode : t.darkMode}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-white border border-[#D8E3F1] px-3 py-2 text-xs font-bold text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83]/30 shadow-2xs transition-all cursor-pointer"
+            className="inline-flex items-center gap-1.5 h-9 rounded-lg bg-white dark:bg-[#162032] border border-slate-200 dark:border-slate-700 px-3 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 shadow-2xs transition-colors cursor-pointer"
           >
             {theme === 'dark' ? (
-              <Sun className="h-4 w-4 text-amber-500" />
+              <Sun className="h-4 w-4 text-amber-400" />
             ) : (
               <Moon className="h-4 w-4 text-[#174A83]" />
             )}
@@ -230,19 +230,23 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onOpenCompanyAdmin }) =>
           <button
             type="button"
             onClick={() => setLang(isRtl ? 'fr' : 'ar')}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-white border border-[#D8E3F1] px-3 py-2 text-xs font-bold text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83]/30 shadow-2xs transition-all cursor-pointer"
+            className="inline-flex items-center gap-1.5 h-9 rounded-lg bg-white dark:bg-[#162032] border border-slate-200 dark:border-slate-700 px-3 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 shadow-2xs transition-colors cursor-pointer"
             title={isRtl ? 'Changer en Français' : 'التحويل إلى العربية'}
           >
-            <Globe className="h-4 w-4 text-[#174A83]" />
+            <Globe className="h-4 w-4 text-[#174A83] dark:text-sky-400" />
             <span>{isRtl ? 'Français' : 'العربية'}</span>
           </button>
           <button
             type="button"
             onClick={toggleFullscreen}
             title={isFullscreen ? t.exitFullscreen : t.enterFullscreen}
-            className="inline-flex items-center justify-center rounded-xl bg-white border border-[#D8E3F1] p-2 text-[#102D55] hover:bg-[#EAF2FC] hover:border-[#174A83]/30 shadow-2xs transition-all cursor-pointer"
+            className="inline-flex items-center justify-center h-9 w-9 rounded-lg bg-white dark:bg-[#162032] border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 shadow-2xs transition-colors cursor-pointer"
           >
-            {isFullscreen ? <Minimize2 className="h-4 w-4 text-[#174A83]" /> : <Maximize2 className="h-4 w-4 text-[#174A83]" />}
+            {isFullscreen ? (
+              <Minimize2 className="h-4 w-4 text-[#174A83] dark:text-sky-400" />
+            ) : (
+              <Maximize2 className="h-4 w-4 text-[#174A83] dark:text-sky-400" />
+            )}
           </button>
         </div>
       </header>

@@ -1318,18 +1318,20 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       )}
 
       {/* Mobile / Tablet Tab Bar (Visible on mobile/tablet viewports < lg) */}
-      <div className="lg:hidden shrink-0 grid grid-cols-3 gap-1.5 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 p-1 mb-2 shadow-sm">
+      <div className="lg:hidden shrink-0 grid grid-cols-3 gap-1 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] p-1 mb-2 shadow-2xs">
         <button
           type="button"
           onClick={() => setMobileTab('invoice')}
-          className={`py-2 px-3 rounded-lg text-xs font-extrabold flex items-center justify-center gap-1.5 transition-colors ${
-            mobileTab === 'invoice' ? 'bg-[#102D55] text-white shadow-xs' : 'text-[#174A83] hover:bg-[#EAF2FC]'
+          className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+            mobileTab === 'invoice'
+              ? 'bg-[#102D55] text-white shadow-xs'
+              : 'text-[#174A83] dark:text-sky-300 hover:bg-slate-100 dark:hover:bg-slate-800'
           }`}
         >
           <Receipt className="h-3.5 w-3.5" />
           <span>{t.pos.salesInvoice}</span>
           {cart.length > 0 && (
-            <span className="rounded-full bg-emerald-500 text-white px-1.5 py-0.2 text-[10px] font-mono">
+            <span className="rounded-full bg-[#00875A] text-white px-1.5 py-0.2 text-[10px] font-mono">
               {cart.length}
             </span>
           )}
@@ -1337,8 +1339,10 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
         <button
           type="button"
           onClick={() => setMobileTab('products')}
-          className={`py-2 px-3 rounded-lg text-xs font-extrabold flex items-center justify-center gap-1.5 transition-colors ${
-            mobileTab === 'products' ? 'bg-[#102D55] text-white shadow-xs' : 'text-[#174A83] hover:bg-[#EAF2FC]'
+          className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+            mobileTab === 'products'
+              ? 'bg-[#102D55] text-white shadow-xs'
+              : 'text-[#174A83] dark:text-sky-300 hover:bg-slate-100 dark:hover:bg-slate-800'
           }`}
         >
           <LayoutGrid className="h-3.5 w-3.5" />
@@ -1347,8 +1351,10 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
         <button
           type="button"
           onClick={() => setMobileTab('calculator')}
-          className={`py-2 px-3 rounded-lg text-xs font-extrabold flex items-center justify-center gap-1.5 transition-colors ${
-            mobileTab === 'calculator' ? 'bg-[#102D55] text-white shadow-xs' : 'text-[#174A83] hover:bg-[#EAF2FC]'
+          className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
+            mobileTab === 'calculator'
+              ? 'bg-[#102D55] text-white shadow-xs'
+              : 'text-[#174A83] dark:text-sky-300 hover:bg-slate-100 dark:hover:bg-slate-800'
           }`}
         >
           <Calculator className="h-3.5 w-3.5" />
@@ -1376,10 +1382,10 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               e.preventDefault();
               if (searchQuery.trim()) handleBarcodeLookup(searchQuery);
             }}
-            className="shrink-0 flex items-center gap-2 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 p-2 shadow-sm"
+            className="shrink-0 flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] p-2 shadow-xs"
           >
             <div className="relative flex-1 min-w-0">
-              <Search className="h-4 w-4 text-[#174A83] absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="h-4 w-4 text-[#174A83] dark:text-sky-400 absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 ref={searchInputRef}
                 type="text"
@@ -1400,10 +1406,10 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                 }}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder={t.pos.scanOrSearch}
-                className={`w-full rounded-xl border bg-white ps-10 pe-10 py-2.5 text-sm font-semibold text-[#102D55] placeholder:text-slate-400 focus:border-[#174A83] focus:outline-none transition-all shadow-xs ${
+                className={`w-full h-10 rounded-lg border bg-white dark:bg-slate-900 ps-10 pe-10 text-sm font-medium text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-[#174A83] focus:outline-none transition-all ${
                   effectiveKeypadTarget.type === 'barcode'
-                    ? 'border-[#174A83] ring-2 ring-[#174A83]/15'
-                    : 'border-[#D8E3F1]'
+                    ? 'border-[#174A83] ring-2 ring-[#174A83]/15 dark:border-sky-400 dark:ring-sky-400/20'
+                    : 'border-slate-200 dark:border-slate-700'
                 }`}
               />
               {searchQuery && (
@@ -1413,7 +1419,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                     setSearchQuery('');
                     focusBarcodeInput();
                   }}
-                  className="absolute end-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:bg-[#EAF2FC] hover:text-[#102D55]"
+                  className="absolute end-2.5 top-1/2 -translate-y-1/2 rounded-md p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-700 dark:hover:text-white"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1423,7 +1429,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               type="submit"
               title={t.pos.keypadScanDone}
               aria-label={t.pos.keypadScanDone}
-              className="shrink-0 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#102D55] px-4 py-2.5 text-xs font-bold text-white hover:bg-[#174A83] shadow-xs transition-colors cursor-pointer"
+              className="shrink-0 h-10 inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#102D55] px-4 text-xs font-bold text-white hover:bg-[#174A83] shadow-xs transition-colors cursor-pointer"
             >
               <Barcode className="h-4 w-4" />
               <span className="hidden sm:inline">{t.pos.keypadScanDone}</span>
@@ -1437,7 +1443,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               ref={keypadContainerRef}
               data-tour="pos-keypad"
               onMouseDown={(e) => e.preventDefault()}
-              className={`shrink-0 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 p-2 shadow-sm overflow-hidden ${getKeypadHeightClass(
+              className={`shrink-0 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] p-2 shadow-xs overflow-hidden ${getKeypadHeightClass(
                 posLayout.keypadHeightPx
               )} ${mobileTab === 'products' ? 'hidden lg:block' : 'block'}`}
             >
@@ -1459,15 +1465,15 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                 onKeyPress={handlePosKeypadPress}
                 onDone={handlePosKeypadDone}
                 modeSwitcher={
-                  <div className="h-10 lg:h-full lg:min-h-[34px] grid grid-cols-2 rounded-lg bg-[#EAF2FC]/65 border border-[#D8E3F1] p-0.5 text-xs">
+                  <div className="h-10 lg:h-full lg:min-h-[34px] grid grid-cols-2 rounded-lg bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 p-0.5 text-xs">
                     <button
                       type="button"
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={focusBarcodeInput}
-                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                         effectiveKeypadTarget.type === 'barcode'
-                          ? 'bg-[#102D55] text-white'
-                          : 'text-[#174A83] hover:bg-white'
+                          ? 'bg-[#102D55] text-white shadow-2xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
                       }`}
                     >
                       <Barcode className="h-3.5 w-3.5 shrink-0" />
@@ -1490,10 +1496,10 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                         setKeypadTarget({ type: 'qty', key: fallbackLine.key });
                         focusQtyInput(fallbackLine.key, !alreadyFocused);
                       }}
-                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 font-bold transition-colors disabled:opacity-40 cursor-pointer whitespace-nowrap ${
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-md px-2 font-semibold transition-colors disabled:opacity-40 cursor-pointer whitespace-nowrap ${
                         effectiveKeypadTarget.type === 'qty'
-                          ? 'bg-[#102D55] text-white'
-                          : 'text-[#174A83] hover:bg-white'
+                          ? 'bg-[#102D55] text-white shadow-2xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
                       }`}
                     >
                       <Hash className="h-3.5 w-3.5 shrink-0" />
@@ -1553,7 +1559,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
             </div>
 
             {/* Part B (Underneath): Framed Products & Categories Section */}
-            <div className={`flex-1 min-h-[360px] lg:min-h-0 rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-[#F8FBFF] dark:bg-slate-800/90 p-2 shadow-sm flex-col gap-2 overflow-hidden ${mobileTab === 'calculator' ? 'hidden lg:flex' : 'flex'}`}>
+            <div className={`flex-1 min-h-[360px] lg:min-h-0 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] p-2 shadow-xs flex-col gap-2 overflow-hidden ${mobileTab === 'calculator' ? 'hidden lg:flex' : 'flex'}`}>
               {/* Searchable Multi-Select Category Filter */}
               <div ref={categoryDropdownRef} className="relative z-20 shrink-0">
                 <button
@@ -1561,11 +1567,11 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                   aria-haspopup="listbox"
                   aria-expanded={categoryDropdownOpen}
                   onClick={() => setCategoryDropdownOpen((open) => !open)}
-                  className="flex h-10 w-full items-center justify-between gap-3 rounded-xl border border-[#94B4D8] dark:border-slate-500 bg-white dark:bg-slate-900 px-3 text-start text-sm font-semibold text-[#102D55] shadow-xs transition-colors hover:border-[#174A83] focus:outline-none focus:ring-2 focus:ring-[#174A83]/20"
+                  className="flex h-10 w-full items-center justify-between gap-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/70 px-3 text-start text-sm font-semibold text-slate-900 dark:text-slate-100 transition-colors hover:border-[#174A83]/60 dark:hover:border-sky-400/60 focus:outline-none focus:ring-2 focus:ring-[#174A83]/20"
                 >
                   <span className="min-w-0 truncate">{selectedCategoryLabel}</span>
-                  <span className="flex shrink-0 items-center gap-2 text-xs text-[#174A83]">
-                    <span className="rounded-md bg-[#EAF2FC] px-2 py-1 font-mono tabular-nums">
+                  <span className="flex shrink-0 items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <span className="font-mono tabular-nums font-semibold">
                       {selectedCategories.length || productGroups.length + 1}
                     </span>
                     <ChevronDown
@@ -1667,22 +1673,22 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               {/* Product Cards Grid */}
               <div
                 data-tour="pos-products-card"
-                className="flex-1 min-h-0 rounded-xl border border-[#94B4D8] dark:border-slate-600 bg-white dark:bg-slate-800 flex flex-col overflow-hidden shadow-2xs"
+                className="flex-1 min-h-0 rounded-lg border border-slate-200/80 dark:border-slate-700/70 bg-slate-50/40 dark:bg-slate-900/40 flex flex-col overflow-hidden"
               >
-                <div className="shrink-0 px-3.5 py-2 border-b border-[#B8CCE4] dark:border-slate-600 bg-[#EAF2FC]/45 flex flex-wrap items-center justify-between gap-2">
+                <div className="shrink-0 px-3 py-2 border-b border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs">
-                    <span className="font-semibold text-[#174A83]">{t.pos.sortLabel}:</span>
+                    <span className="font-medium text-slate-500 dark:text-slate-400">{t.pos.sortLabel}:</span>
                     <select
                       value={sortMode}
                       onChange={(e) => setSortMode(e.target.value as SortMode)}
-                      className="rounded-lg border border-[#D8E3F1] bg-white px-2.5 py-1 text-xs font-semibold text-[#102D55] focus:border-[#174A83] focus:outline-none"
+                      className="h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:border-[#174A83] focus:outline-none"
                     >
                       <option value="alpha">{t.pos.sortAlpha}</option>
                       <option value="price_asc">{t.pos.sortPriceAsc}</option>
                       <option value="price_desc">{t.pos.sortPriceDesc}</option>
                       <option value="stock_desc">{t.pos.sortStockDesc}</option>
                     </select>
-                    <span className="hidden sm:inline text-[11px] font-medium text-[#174A83] tabular-nums">
+                    <span className="hidden sm:inline text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
                       · {displayedCategoryProducts.length} {t.prod.totalItems}
                     </span>
                   </div>
@@ -1775,10 +1781,10 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                           title={`${t.pos.stockAvail}: ${formatQty(p.stock_qty)}`}
                           disabled={!allowNegative && p.stock_qty <= 0}
                           onClick={() => addToCart(p, false)}
-                          className="min-h-[112px] rounded-xl border border-[#D8E3F1] bg-white p-3 flex flex-col justify-between text-start hover:border-[#174A83] hover:bg-[#EAF2FC]/70 disabled:opacity-40 transition-all shadow-2xs active:scale-[0.99]"
+                          className="min-h-[108px] rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] p-3 flex flex-col justify-between text-start hover:border-[#174A83]/70 dark:hover:border-sky-400/60 hover:bg-blue-50/40 dark:hover:bg-slate-800/90 hover:shadow-xs disabled:opacity-40 transition-all active:scale-[0.985]"
                         >
                           <div className="min-w-0">
-                            <div className="flex items-start justify-between gap-1.5 text-sm font-bold text-[#102D55] leading-snug">
+                            <div className="flex items-start justify-between gap-1.5 text-[13px] font-bold text-slate-900 dark:text-slate-100 leading-snug">
                               <span className="line-clamp-2">
                                 {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
                               </span>
@@ -1844,10 +1850,10 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                           title={`${t.pos.stockAvail}: ${formatQty(p.stock_qty)}`}
                           disabled={!allowNegative && p.stock_qty <= 0}
                           onClick={() => addToCart(p, false)}
-                          className="rounded-xl border border-[#D8E3F1] bg-white px-3.5 py-3 flex items-center justify-between gap-3 text-start hover:border-[#174A83] hover:bg-[#EAF2FC]/70 disabled:opacity-40 transition-all"
+                          className="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] px-3.5 py-2.5 flex items-center justify-between gap-3 text-start hover:border-[#174A83]/70 dark:hover:border-sky-400/60 hover:bg-blue-50/40 dark:hover:bg-slate-800/90 disabled:opacity-40 transition-all active:scale-[0.99]"
                         >
                           <span className="min-w-0 flex-1">
-                            <span className="flex items-center gap-1.5 text-sm font-bold text-[#102D55]">
+                            <span className="flex items-center gap-1.5 text-[13px] font-bold text-slate-900 dark:text-slate-100">
                               <span className="truncate">
                                 {lang === 'ar' ? p.name_ar || p.name_fr : p.name_fr || p.name_ar}
                               </span>
@@ -1958,26 +1964,26 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
         {/* Column 2: Framed Full-Height Sales Invoice (Facture) Section */}
         <div
           data-tour="pos-cart"
-          className={`min-h-[520px] lg:min-h-0 lg:flex-1 lg:min-w-0 lg:h-full rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 flex-col overflow-hidden shadow-md ${
+          className={`min-h-[520px] lg:min-h-0 lg:flex-1 lg:min-w-0 lg:h-full rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] flex-col overflow-hidden shadow-xs ${
             mobileTab === 'invoice' ? 'flex' : 'hidden lg:flex'
           }`}
         >
-          {/* Compact White Invoice Header with Series Prefix & Date */}
-          <div className="shrink-0 px-4 py-2.5 border-b border-[#B8CCE4] dark:border-slate-600 bg-white text-[#102D55] flex flex-wrap items-center justify-between gap-2">
+          {/* Compact Invoice Header with Series Prefix & Date */}
+          <div className="shrink-0 px-4 py-2.5 border-b border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] text-slate-900 dark:text-white flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="h-9 w-9 rounded-lg bg-[#EAF2FC] flex items-center justify-center shrink-0">
-                <Receipt className="h-5 w-5 text-[#174A83]" />
+              <div className="h-9 w-9 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center shrink-0">
+                <Receipt className="h-4.5 w-4.5 text-[#174A83] dark:text-sky-400" />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <h2 className="text-base sm:text-lg font-extrabold tracking-tight truncate">
+                  <h2 className="text-base font-bold tracking-tight truncate">
                     {t.pos.salesInvoice}
                   </h2>
-                  <span className="rounded-md bg-[#EAF2FC] px-2 py-0.5 font-mono text-xs font-bold text-[#174A83] tabular-nums">
+                  <span className="font-mono text-xs font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
                     #{settings?.invoice_prefix || 'FAC'}
                   </span>
                 </div>
-                <div className="flex items-center gap-1.5 text-[11px] text-[#174A83] tabular-nums">
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                   <Calendar className="h-3 w-3 shrink-0" />
                   <span>{invoiceDateLabel}</span>
                 </div>
@@ -2028,7 +2034,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           </div>
 
           {/* Spacious Table Columns Header */}
-          <div className="shrink-0 bg-[#EAF2FC] border-b border-[#D8E3F1] px-3 xl:px-4 py-2.5 grid grid-cols-[minmax(0,1.5fr)_96px_minmax(56px,0.7fr)_minmax(68px,0.8fr)_30px] xl:grid-cols-[minmax(0,2fr)_116px_minmax(74px,0.8fr)_minmax(88px,0.9fr)_36px] gap-2 xl:gap-2.5 text-xs xl:text-sm font-extrabold text-[#102D55]">
+          <div className="shrink-0 bg-slate-50 dark:bg-slate-900/60 border-b border-slate-200 dark:border-slate-700/80 px-3 xl:px-4 py-2 grid grid-cols-[minmax(0,1.5fr)_96px_minmax(56px,0.7fr)_minmax(68px,0.8fr)_30px] xl:grid-cols-[minmax(0,2fr)_116px_minmax(74px,0.8fr)_minmax(88px,0.9fr)_36px] gap-2 xl:gap-2.5 text-[11px] xl:text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
             <span className="truncate">{t.pos.productCol}</span>
             <span className="text-center">{t.qty}</span>
             <span className="text-end truncate">{t.pos.unitPriceShort}</span>
@@ -2039,11 +2045,11 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           {/* Maximum-Height Independently Scrollable Invoice Items Area */}
           <div
             ref={invoiceItemsRef}
-            className="flex-1 min-h-0 overflow-y-auto px-3 divide-y divide-[#D8E3F1] bg-white"
+            className="flex-1 min-h-0 overflow-y-auto px-2.5 divide-y divide-slate-100 dark:divide-slate-800 bg-white dark:bg-[#162032]"
           >
             {cart.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center text-base font-semibold text-slate-400 px-6 gap-2.5">
-                <ShoppingCart className="h-12 w-12 text-[#D8E3F1]" />
+              <div className="h-full flex flex-col items-center justify-center text-center text-sm font-medium text-slate-400 px-6 gap-2.5">
+                <ShoppingCart className="h-11 w-11 text-slate-200 dark:text-slate-700" />
                 <span>{t.pos.cartEmpty}</span>
               </div>
             ) : (
@@ -2064,14 +2070,14 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                       setKeypadTarget({ type: 'qty', key: line.key });
                       focusQtyInput(line.key, true);
                     }}
-                    className={`min-h-[62px] py-3.5 px-2 grid grid-cols-[minmax(0,1.5fr)_96px_minmax(56px,0.7fr)_minmax(68px,0.8fr)_30px] xl:grid-cols-[minmax(0,2fr)_116px_minmax(74px,0.8fr)_minmax(88px,0.9fr)_36px] items-center gap-2 xl:gap-2.5 cursor-pointer transition-colors ${
+                    className={`min-h-[58px] py-2.5 px-2 grid grid-cols-[minmax(0,1.5fr)_96px_minmax(56px,0.7fr)_minmax(68px,0.8fr)_30px] xl:grid-cols-[minmax(0,2fr)_116px_minmax(74px,0.8fr)_minmax(88px,0.9fr)_36px] items-center gap-2 xl:gap-2.5 cursor-pointer transition-colors ${
                       isRowSelected
-                        ? 'bg-[#EAF2FC] ring-1 ring-inset ring-[#174A83]/50 dark:ring-sky-400/70 rounded-xl'
-                        : 'hover:bg-[#EAF2FC]/40'
+                        ? 'bg-blue-50/80 dark:bg-sky-950/40 ring-1 ring-inset ring-[#174A83]/35 dark:ring-sky-400/50 rounded-lg'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
                     }`}
                   >
                     <div className="min-w-0">
-                      <div className="text-base xl:text-[17px] font-extrabold text-[#102D55] leading-snug line-clamp-2">
+                      <div className="text-sm xl:text-[15px] font-bold text-slate-900 dark:text-slate-100 leading-snug line-clamp-2">
                         {lang === 'ar' ? line.product.name_ar : line.product.name_fr}
                       </div>
                       {pricing.hasActiveDiscount && (
@@ -2219,11 +2225,11 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
           {/* Sticky Compact Invoice Footer */}
           <div
             data-tour="pos-checkout-actions"
-            className="shrink-0 bg-white px-4 py-2.5 space-y-2"
+            className="shrink-0 border-t border-slate-200 dark:border-slate-700/80 bg-white dark:bg-[#162032] px-4 py-3 space-y-2.5"
           >
             {/* Compact Loyalty Card & Points Panel */}
             {loyaltySettings?.loyalty_enabled !== false && (
-              <div className="rounded-lg border border-[#D8E3F1] bg-slate-50/80 px-3 py-2 space-y-1.5">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-900/50 px-3 py-2 space-y-1.5">
                 {!loyaltyCustomer ? (
                   <div className="flex items-center gap-1.5">
                     <CreditCard className="h-4 w-4 text-emerald-700 shrink-0" />
@@ -2376,8 +2382,8 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
             )}
 
             {/* Very Large, Prominent Green Grand Total Banner (Alone) */}
-            <div className="rounded-xl bg-[#00875A] px-5 py-3.5 flex items-center justify-between gap-3 text-white shadow-sm">
-              <span className="text-lg xl:text-xl font-black uppercase tracking-wide text-emerald-50">
+            <div className="rounded-xl bg-gradient-to-r from-[#00875A] to-[#059669] px-5 py-3.5 flex items-center justify-between gap-3 text-white shadow-md shadow-emerald-900/15">
+              <span className="text-base xl:text-lg font-bold uppercase tracking-wider text-emerald-50">
                 {t.total}
               </span>
               <span className="font-mono text-3xl sm:text-4xl xl:text-[42px] font-black tracking-tight text-white tabular-nums leading-none">
@@ -2393,11 +2399,11 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                 title={t.pos.sellWithPrint}
                 disabled={cart.length === 0 || !activeCashSession || submittingSale}
                 onClick={() => executeSale(true, payableTotalCents, false)}
-                className="h-9 inline-flex items-center justify-center gap-1 rounded-lg bg-purple-700 px-2 py-1.5 text-xs font-bold text-white hover:bg-purple-800 active:scale-[0.99] disabled:opacity-45 transition-colors shadow-2xs whitespace-nowrap cursor-pointer"
+                className="h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-violet-700 px-2.5 text-xs sm:text-[13px] font-bold text-white hover:bg-violet-800 active:scale-[0.985] disabled:opacity-45 transition-all shadow-xs whitespace-nowrap cursor-pointer"
               >
-                <Printer className="h-3.5 w-3.5 shrink-0" />
+                <Printer className="h-4 w-4 shrink-0" />
                 <span className="truncate">{t.pos.sellWithPrintLabel}</span>
-                <span className="rounded bg-white/20 px-1 py-0.2 font-mono text-[10px] font-extrabold text-white shrink-0">
+                <span className="rounded bg-white/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white shrink-0">
                   F9
                 </span>
               </button>
@@ -2408,11 +2414,11 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                 title={t.pos.sellWithoutPrint}
                 disabled={cart.length === 0 || !activeCashSession || submittingSale}
                 onClick={() => executeSale(false, payableTotalCents, true)}
-                className="h-9 inline-flex items-center justify-center gap-1 rounded-lg bg-[#174A83] px-2 py-1.5 text-xs font-bold text-white hover:bg-[#102D55] active:scale-[0.99] disabled:opacity-45 transition-colors shadow-2xs whitespace-nowrap cursor-pointer"
+                className="h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#174A83] px-2.5 text-xs sm:text-[13px] font-bold text-white hover:bg-[#102D55] active:scale-[0.985] disabled:opacity-45 transition-all shadow-xs whitespace-nowrap cursor-pointer"
               >
-                <Banknote className="h-3.5 w-3.5 shrink-0" />
+                <Banknote className="h-4 w-4 shrink-0" />
                 <span className="truncate">{t.pos.sellWithoutPrintLabel}</span>
-                <span className="rounded bg-white/20 px-1 py-0.2 font-mono text-[10px] font-extrabold text-white shrink-0">
+                <span className="rounded bg-white/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white shrink-0">
                   F8
                 </span>
               </button>
@@ -2423,11 +2429,11 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                 title={`${t.pos.cancelInvoice} [F4]`}
                 disabled={cart.length === 0}
                 onClick={handleClearCart}
-                className="h-9 inline-flex items-center justify-center gap-1 rounded-lg bg-[#DC2626] px-2 py-1.5 text-xs font-bold text-white hover:bg-red-700 active:scale-[0.99] disabled:opacity-40 transition-colors shadow-2xs whitespace-nowrap cursor-pointer"
+                className="h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-red-600 px-2.5 text-xs sm:text-[13px] font-bold text-white hover:bg-red-700 active:scale-[0.985] disabled:opacity-40 transition-all shadow-xs whitespace-nowrap cursor-pointer"
               >
-                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                <Trash2 className="h-4 w-4 shrink-0" />
                 <span className="truncate">{t.pos.cancelInvoice}</span>
-                <span className="rounded bg-white/20 px-1 py-0.2 font-mono text-[10px] font-extrabold text-white shrink-0">
+                <span className="rounded bg-white/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white shrink-0">
                   F4
                 </span>
               </button>
@@ -2438,9 +2444,9 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
 
       {/* Waiting Queue Modal */}
       {showQueueModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
-          <div className="w-full max-w-2xl rounded-xl border-2 border-[#7FA3CC] dark:border-slate-500 bg-white dark:bg-slate-800 shadow-xl overflow-hidden my-6">
-            <div className="flex items-center justify-between border-b border-[#B8CCE4] dark:border-slate-600 bg-[#EAF2FC]/60 px-5 py-3.5">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 backdrop-blur-[1px] p-4 overflow-y-auto">
+          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#162032] shadow-2xl overflow-hidden my-6">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/60 px-5 py-3.5">
               <div className="flex items-center gap-2">
                 <Clock className="h-5 w-5 text-[#174A83]" />
                 <h3 className="text-base font-extrabold text-[#102D55]">
