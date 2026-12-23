@@ -28,11 +28,15 @@ import type {
   InventoryStockSummary,
   LoyaltyCustomer,
   LoyaltyCustomerDetail,
+  LoyaltyCustomersSummary,
   LoyaltyReward,
   LoyaltySettingsPayload,
   LoyaltyTransaction,
   NetworkAddressEntry,
   PaginatedInventoryStock,
+  PaginatedLoyaltyCustomers,
+  PaginatedPurchases,
+  PaginatedSales,
   PermissionKey,
   PaginatedProducts,
   PaginatedStockMovements,
@@ -46,6 +50,8 @@ import type {
   ProductDiscount,
   ProductDiscountSummary,
   ProductRequest,
+  PurchaseInvoice,
+  SaleInvoice,
   StockMovement,
   StockMovementType,
   TerminalInfo,
@@ -76,6 +82,7 @@ import {
   hasUserPermission,
   parseCustomPermissions,
   resolveSafeBackupPath,
+  resolveUserPermissions,
   sanitizeCustomPermissions,
   verifyPassword,
   type RefreshTokenRow,
@@ -873,6 +880,12 @@ export async function createUser(
     custom_permissions?: PermissionKey[] | null;
   }
 ): Promise<User> {
+  if (typeof input.username !== 'string' || typeof input.full_name !== 'string') {
+    throw new AppError(400, 'Username and full name are required');
+  }
+  if (typeof input.password !== 'string') {
+    throw new AppError(400, 'Password must be at least 6 characters');
+  }
   const username = input.username.trim();
   const fullName = input.full_name.trim();
   if (!username || username.length < 3) throw new AppError(400, 'Username must be at least 3 characters');
@@ -884,6 +897,26 @@ export async function createUser(
     throw new AppError(400, 'Invalid user role');
   }
   const normalizedPerms = normalizeCustomPermissionsInput(input.custom_permissions);
+  if (actor.role !== 'admin') {
+    if (input.role === 'admin') {
+      throw new AppError(
+        403,
+        'Only administrators can create administrator accounts',
+        'FORBIDDEN_ROLE_ESCALATION'
+      );
+    }
+    const actorPerms = new Set(resolveUserPermissions(actor));
+    const requestedPerms =
+      normalizedPerms ?? resolveUserPermissions({ role: input.role, custom_permissions: null });
+    const unheld = requestedPerms.filter((p) => !actorPerms.has(p));
+    if (unheld.length > 0) {
+      throw new AppError(
+        403,
+        `Cannot grant permissions you do not hold: ${unheld.join(', ')}`,
+        'FORBIDDEN_PERMISSION_ESCALATION'
+      );
+    }
+  }
   const permsJson =
     normalizedPerms === undefined || normalizedPerms === null ? null : JSON.stringify(normalizedPerms);
 
@@ -925,13 +958,20 @@ export async function updateUser(
     custom_permissions?: PermissionKey[] | null;
   }
 ): Promise<User> {
+  if (input.full_name !== undefined && typeof input.full_name !== 'string') {
+    throw new AppError(400, 'Full name must be a string');
+  }
+  if (input.password !== undefined && typeof input.password !== 'string') {
+    throw new AppError(400, 'Password must be a string');
+  }
   const normalizedPerms = normalizeCustomPermissionsInput(input.custom_permissions);
 
   return db.transaction(async (tx) => {
     const existing = await tx.get<RawUserRow>('SELECT * FROM users WHERE id = ?', userId);
     if (!existing) throw new AppError(404, 'User not found');
 
-    const nextFullName = input.full_name?.trim() || existing.full_name;
+    const nextFullName =
+      input.full_name !== undefined ? input.full_name.trim() || existing.full_name : existing.full_name;
     const nextRole = input.role || existing.role;
     if (!['admin', 'manager', 'cashier', 'inventory_manager'].includes(nextRole)) {
       throw new AppError(400, 'Invalid user role');
@@ -946,6 +986,41 @@ export async function updateUser(
     const existingPerms = parseCustomPermissions(existing.custom_permissions);
     const nextPerms = normalizedPerms !== undefined ? normalizedPerms : existingPerms;
     const nextPermsJson = nextPerms === null ? null : JSON.stringify(nextPerms);
+
+    if (actor.role !== 'admin') {
+      if (existing.role === 'admin') {
+        throw new AppError(
+          403,
+          'Only administrators can modify administrator accounts',
+          'FORBIDDEN_ADMIN_MODIFICATION'
+        );
+      }
+      if (nextRole === 'admin') {
+        throw new AppError(
+          403,
+          'Only administrators can assign the administrator role',
+          'FORBIDDEN_ROLE_ESCALATION'
+        );
+      }
+      const actorPerms = new Set(resolveUserPermissions(actor));
+      const existingUserPerms = new Set(
+        resolveUserPermissions({ role: existing.role, custom_permissions: existingPerms })
+      );
+      const nextEffectivePerms = resolveUserPermissions({
+        role: nextRole,
+        custom_permissions: nextPerms,
+      });
+      const addedPerms = nextEffectivePerms.filter(
+        (p) => !existingUserPerms.has(p) && !actorPerms.has(p)
+      );
+      if (addedPerms.length > 0) {
+        throw new AppError(
+          403,
+          `Cannot grant permissions you do not hold: ${addedPerms.join(', ')}`,
+          'FORBIDDEN_PERMISSION_ESCALATION'
+        );
+      }
+    }
 
     const removingAdminStatus =
       existing.role === 'admin' &&
@@ -1061,10 +1136,11 @@ export async function resetStoreAdminPasswordByCompanyAdmin(
       reactivated: Boolean(reactivate && existing.is_active === 0),
     });
 
-    return (await tx.get<User>(
-      'SELECT id, username, full_name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+    const updated = (await tx.get<RawUserRow>(
+      'SELECT id, username, full_name, role, is_active, custom_permissions, created_at, updated_at FROM users WHERE id = ?',
       userId
     ))!;
+    return mapSafeUser(updated);
   });
 }
 
@@ -1112,13 +1188,17 @@ export async function rotateRefreshToken(
   const tokenHash = hashRefreshToken(cleanToken);
   const termCtx = normalizeTerminalContext(terminalCtx);
 
-  return db.transaction(async (tx) => {
+  type RotateOutcome =
+    | { ok: true; user: User; refreshToken: string; expiresAt: string }
+    | { ok: false; status: number; message: string; code: string };
+
+  const outcome = await db.transaction<RotateOutcome>(async (tx) => {
     const row = await tx.get<RefreshTokenRow>(
       'SELECT id, user_id, token_hash, terminal_id, expires_at, revoked_at FROM refresh_tokens WHERE token_hash = ?',
       tokenHash
     );
     if (!row) {
-      throw new AppError(401, 'Invalid refresh token', 'REFRESH_TOKEN_INVALID');
+      return { ok: false, status: 401, message: 'Invalid refresh token', code: 'REFRESH_TOKEN_INVALID' };
     }
 
     if (row.revoked_at) {
@@ -1126,7 +1206,12 @@ export async function rotateRefreshToken(
         `UPDATE refresh_tokens SET revoked_at = ${tx.nowExpr()} WHERE user_id = ? AND revoked_at IS NULL`,
         row.user_id
       );
-      throw new AppError(401, 'Refresh token has been revoked', 'REFRESH_TOKEN_REVOKED');
+      return {
+        ok: false,
+        status: 401,
+        message: 'Refresh token has been revoked',
+        code: 'REFRESH_TOKEN_REVOKED',
+      };
     }
 
     const expiresMs = new Date(row.expires_at).getTime();
@@ -1135,7 +1220,7 @@ export async function rotateRefreshToken(
         `UPDATE refresh_tokens SET revoked_at = ${tx.nowExpr()} WHERE id = ? AND revoked_at IS NULL`,
         row.id
       );
-      throw new AppError(401, 'Refresh token expired', 'REFRESH_TOKEN_EXPIRED');
+      return { ok: false, status: 401, message: 'Refresh token expired', code: 'REFRESH_TOKEN_EXPIRED' };
     }
 
     const userRow = await tx.get<RawUserRow>(
@@ -1148,12 +1233,22 @@ export async function rotateRefreshToken(
         `UPDATE refresh_tokens SET revoked_at = ${tx.nowExpr()} WHERE user_id = ? AND revoked_at IS NULL`,
         row.user_id
       );
-      throw new AppError(401, 'Account unavailable or deactivated', 'USER_INACTIVE');
+      return {
+        ok: false,
+        status: 401,
+        message: 'Account unavailable or deactivated',
+        code: 'USER_INACTIVE',
+      };
     }
 
     const terminal = await upsertTerminalActivity(tx, termCtx, user, termCtx.ipAddress);
     if (terminal.is_active === 0) {
-      throw new AppError(403, 'This POS terminal is deactivated', 'TERMINAL_DISABLED');
+      return {
+        ok: false,
+        status: 403,
+        message: 'This POS terminal is deactivated',
+        code: 'TERMINAL_DISABLED',
+      };
     }
 
     const revokeRes = await tx.run(
@@ -1161,7 +1256,12 @@ export async function rotateRefreshToken(
       row.id
     );
     if (!revokeRes || revokeRes.changes === 0) {
-      throw new AppError(401, 'Refresh token already rotated', 'REFRESH_TOKEN_REVOKED');
+      return {
+        ok: false,
+        status: 401,
+        message: 'Refresh token already rotated',
+        code: 'REFRESH_TOKEN_REVOKED',
+      };
     }
 
     const nextRefreshToken = generateOpaqueRefreshToken();
@@ -1177,8 +1277,18 @@ export async function rotateRefreshToken(
       expiresAt
     );
 
-    return { user, refreshToken: nextRefreshToken, expiresAt };
+    return { ok: true, user, refreshToken: nextRefreshToken, expiresAt };
   });
+
+  if (!outcome.ok) {
+    throw new AppError(outcome.status, outcome.message, outcome.code);
+  }
+
+  return {
+    user: outcome.user,
+    refreshToken: outcome.refreshToken,
+    expiresAt: outcome.expiresAt,
+  };
 }
 
 export async function revokeRefreshToken(db: DbClient, rawRefreshToken: string): Promise<void> {
@@ -1224,8 +1334,11 @@ export async function createCategory(
   actor: User,
   input: { name_fr: string; name_ar: string }
 ) {
+  if (typeof input.name_fr !== 'string') {
+    throw new AppError(400, 'Category name is required');
+  }
   const fr = input.name_fr.trim();
-  const ar = input.name_ar.trim() || fr;
+  const ar = typeof input.name_ar === 'string' && input.name_ar.trim() ? input.name_ar.trim() : fr;
   if (!fr) throw new AppError(400, 'Category name is required');
   return db.transaction(async (tx) => {
     const id = await tx.insertReturningId('INSERT INTO categories (name_fr, name_ar) VALUES (?, ?)', fr, ar);
@@ -1964,6 +2077,17 @@ export async function importProductsFromCsv(
           name: '',
           barcode: row.unit_barcode,
           reason: 'Missing product name',
+        });
+        skipped++;
+        continue;
+      }
+
+      if (row.warnings.includes('invalid_price')) {
+        errors.push({
+          rowNumber: row.rowNumber,
+          name: row.name_fr,
+          barcode: row.unit_barcode,
+          reason: 'Invalid or negative price',
         });
         skipped++;
         continue;
@@ -3499,6 +3623,45 @@ export async function listSales(db: DbClient, limit = 150) {
   return db.all('SELECT * FROM sales ORDER BY id DESC LIMIT ?', limit);
 }
 
+export async function listSalesPage(
+  db: DbClient,
+  options: { search?: string; page?: number; pageSize?: number } = {}
+): Promise<PaginatedSales> {
+  const pageSize = Math.min(200, Math.max(1, Math.floor(Number(options.pageSize) || 20)));
+  const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
+
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+
+  const rawSearch = (options.search || '').trim().toLowerCase();
+  if (rawSearch) {
+    const pattern = `%${escapeLikePattern(rawSearch)}%`;
+    clauses.push(
+      `(${db.ilikeExpr('invoice_number')} OR ${db.ilikeExpr('cashier_name_snapshot')} OR ${db.ilikeExpr('customer_name_snapshot')})`
+    );
+    params.push(pattern, pattern, pattern);
+  }
+
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const countRow = await db.get<{ total: number }>(
+    `SELECT COUNT(*) AS total FROM sales ${whereSql}`,
+    ...params
+  );
+  const total = Number(countRow?.total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(requestedPage, totalPages);
+  const offset = (page - 1) * pageSize;
+
+  const items = await db.all<SaleInvoice>(
+    `SELECT * FROM sales ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`,
+    ...params,
+    pageSize,
+    offset
+  );
+
+  return { items, total, page, pageSize, totalPages };
+}
+
 export async function getSaleById(db: DbClient, saleId: number) {
   const sale = await db.get<Record<string, unknown>>('SELECT * FROM sales WHERE id = ?', saleId);
   if (!sale) throw new AppError(404, 'Sale invoice not found');
@@ -3815,19 +3978,26 @@ export async function createSupplier(
     opening_balance_cents?: number;
   }
 ) {
+  if (typeof input.name !== 'string') {
+    throw new AppError(400, 'Supplier name is required');
+  }
   const name = input.name.trim();
   if (!name) throw new AppError(400, 'Supplier name is required');
   const opening = Math.round(Number(input.opening_balance_cents || 0));
+  if (!Number.isFinite(opening)) {
+    throw new AppError(400, 'Invalid opening balance');
+  }
+  const optTrim = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
   return db.transaction(async (tx) => {
     const id = await tx.insertReturningId(
       `INSERT INTO suppliers (name, phone, address, email, notes, opening_balance_cents, current_balance_cents)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       name,
-      input.phone?.trim() || null,
-      input.address?.trim() || null,
-      input.email?.trim() || null,
-      input.notes?.trim() || null,
+      optTrim(input.phone),
+      optTrim(input.address),
+      optTrim(input.email),
+      optTrim(input.notes),
       opening,
       opening
     );
@@ -4131,6 +4301,61 @@ export async function listPurchases(db: DbClient, limit = 150) {
   );
 }
 
+export async function listPurchasesPage(
+  db: DbClient,
+  options: { search?: string; status?: string; page?: number; pageSize?: number } = {}
+): Promise<PaginatedPurchases> {
+  const pageSize = Math.min(200, Math.max(1, Math.floor(Number(options.pageSize) || 20)));
+  const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
+
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (options.status && ['paid', 'partial', 'unpaid'].includes(options.status)) {
+    clauses.push('pi.status = ?');
+    params.push(options.status);
+  }
+
+  const rawSearch = (options.search || '').trim().toLowerCase();
+  if (rawSearch) {
+    const pattern = `%${escapeLikePattern(rawSearch)}%`;
+    clauses.push(
+      `(${db.ilikeExpr('pi.invoice_number')} OR ${db.ilikeExpr('pi.supplier_ref')} OR ${db.ilikeExpr('s.name')} OR ${db.ilikeExpr('u.full_name')})`
+    );
+    params.push(pattern, pattern, pattern, pattern);
+  }
+
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const countRow = await db.get<{ total: number }>(
+    `SELECT COUNT(*) AS total
+     FROM purchase_invoices pi
+     JOIN suppliers s ON s.id = pi.supplier_id
+     JOIN users u ON u.id = pi.user_id
+     ${whereSql}`,
+    ...params
+  );
+  const total = Number(countRow?.total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(requestedPage, totalPages);
+  const offset = (page - 1) * pageSize;
+
+  const items = await db.all<PurchaseInvoice>(
+    `SELECT pi.*, s.name as supplier_name, u.full_name as user_name, cb.name as cash_box_name
+     FROM purchase_invoices pi
+     JOIN suppliers s ON s.id = pi.supplier_id
+     JOIN users u ON u.id = pi.user_id
+     LEFT JOIN cash_boxes cb ON cb.id = pi.cash_box_id
+     ${whereSql}
+     ORDER BY pi.id DESC
+     LIMIT ? OFFSET ?`,
+    ...params,
+    pageSize,
+    offset
+  );
+
+  return { items, total, page, pageSize, totalPages };
+}
+
 export async function getPurchaseById(db: DbClient, id: number) {
   const inv = await db.get<Record<string, unknown>>(
     `SELECT pi.*, s.name as supplier_name, u.full_name as user_name, cb.name as cash_box_name
@@ -4161,7 +4386,7 @@ export async function recordSupplierPayment(
   terminalCtx?: Partial<TerminalContext>
 ) {
   const amount = Math.round(Number(input.amount_cents));
-  if (Number.isNaN(amount) || amount <= 0) {
+  if (!Number.isFinite(amount) || amount <= 0) {
     throw new AppError(400, 'Payment amount must be positive');
   }
 
@@ -4194,6 +4419,12 @@ export async function recordSupplierPayment(
         nextRem,
         nextStatus,
         inv.id
+      );
+    } else if (amount > supplier.current_balance_cents) {
+      throw new AppError(
+        400,
+        'Payment exceeds supplier current balance',
+        'OVERPAYMENT_NOT_ALLOWED'
       );
     }
 
@@ -4325,7 +4556,8 @@ export async function createExpense(
   terminalCtx?: Partial<TerminalContext>
 ) {
   const amount = Math.round(Number(input.amount_cents));
-  if (Number.isNaN(amount) || amount <= 0) throw new AppError(400, 'Expense amount must be positive');
+  if (!Number.isFinite(amount) || amount <= 0) throw new AppError(400, 'Expense amount must be positive');
+  if (typeof input.description !== 'string') throw new AppError(400, 'Expense description is required');
   const desc = input.description.trim();
   if (!desc) throw new AppError(400, 'Expense description is required');
 
@@ -6753,6 +6985,76 @@ export async function listLoyaltyCustomers(
   return rows.map(normalizeCustomerRow);
 }
 
+export async function listLoyaltyCustomersPage(
+  db: DbClient,
+  options: { search?: string; includeInactive?: boolean; page?: number; pageSize?: number } = {}
+): Promise<PaginatedLoyaltyCustomers> {
+  const includeInactive = options.includeInactive !== false;
+  const pageSize = Math.min(200, Math.max(1, Math.floor(Number(options.pageSize) || 20)));
+  const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
+
+  const summaryRow = await db.get<{
+    total_count: number;
+    active_count: number;
+    total_points: number;
+    total_earned: number;
+  }>(
+    `SELECT
+       COUNT(*) AS total_count,
+       COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0) AS active_count,
+       COALESCE(SUM(points_balance), 0) AS total_points,
+       COALESCE(SUM(total_points_earned), 0) AS total_earned
+     FROM loyalty_customers`
+  );
+  const summary: LoyaltyCustomersSummary = {
+    totalCount: Number(summaryRow?.total_count || 0),
+    activeCount: Number(summaryRow?.active_count || 0),
+    totalPoints: Number(summaryRow?.total_points || 0),
+    totalEarned: Number(summaryRow?.total_earned || 0),
+  };
+
+  const clauses: string[] = [];
+  const params: Array<string | number> = [];
+  if (!includeInactive) {
+    clauses.push('is_active = 1');
+  }
+  const q = options.search?.trim();
+  if (q) {
+    const escaped = escapeLikePattern(q.toLowerCase());
+    const like = `%${escaped}%`;
+    const normPhone = normalizeLoyaltyPhone(q);
+    const normLike = `%${escapeLikePattern(normPhone.toLowerCase())}%`;
+    clauses.push(
+      `(${db.ilikeExpr('full_name')} OR ${db.ilikeExpr('phone')} OR ${db.ilikeExpr('phone')} OR ${db.ilikeExpr('card_number')} OR ${db.ilikeExpr('card_barcode')})`
+    );
+    params.push(like, like, normLike, like, like);
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const countRow = await db.get<{ total: number }>(
+    `SELECT COUNT(*) AS total FROM loyalty_customers ${whereSql}`,
+    ...params
+  );
+  const total = Number(countRow?.total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.min(requestedPage, totalPages);
+  const offset = (page - 1) * pageSize;
+
+  const rows = await db.all<LoyaltyCustomer>(
+    `SELECT * FROM loyalty_customers ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`,
+    ...params,
+    pageSize,
+    offset
+  );
+  return {
+    summary,
+    items: rows.map(normalizeCustomerRow),
+    total,
+    page,
+    pageSize,
+    totalPages,
+  };
+}
+
 export async function lookupLoyaltyCustomer(
   db: DbClient,
   query: string
@@ -8650,6 +8952,43 @@ function validateDiscountFields(input: ProductDiscountInput, normalUnitPriceCent
   };
 }
 
+function parseDiscountBoundaryMs(ts: string): number {
+  return new Date(ts.length === 10 ? `${ts}T00:00:00` : ts).getTime();
+}
+
+function isDiscountExhausted(row: Pick<ProductDiscount, 'max_quantity' | 'used_quantity'>): boolean {
+  return row.max_quantity !== null && row.max_quantity !== undefined && Number(row.used_quantity || 0) >= Number(row.max_quantity);
+}
+
+async function assertNoOverlappingActiveDiscount(
+  db: DbClient,
+  productId: number,
+  startsAt: string,
+  endsAt: string | null,
+  excludeId?: number
+): Promise<void> {
+  const newStart = parseDiscountBoundaryMs(startsAt);
+  const newEnd = endsAt ? parseDiscountBoundaryMs(endsAt) : Number.POSITIVE_INFINITY;
+  const rows = await db.all<ProductDiscount>(
+    `SELECT id, starts_at, ends_at, max_quantity, used_quantity, is_active
+     FROM product_discounts
+     WHERE product_id = ? AND is_active = 1${excludeId ? ' AND id != ?' : ''}`,
+    ...(excludeId ? [productId, excludeId] : [productId])
+  );
+  for (const row of rows) {
+    if (isDiscountExhausted(row)) continue;
+    const existingStart = parseDiscountBoundaryMs(row.starts_at);
+    const existingEnd = row.ends_at ? parseDiscountBoundaryMs(row.ends_at) : Number.POSITIVE_INFINITY;
+    if (newStart < existingEnd && existingStart < newEnd) {
+      throw new AppError(
+        409,
+        'An active overlapping discount already exists for this product',
+        'DISCOUNT_OVERLAP'
+      );
+    }
+  }
+}
+
 export async function createProductDiscount(
   db: DbClient,
   actor: User,
@@ -8659,41 +8998,48 @@ export async function createProductDiscount(
   if (!Number.isInteger(productId) || productId <= 0) {
     throw new AppError(400, 'Valid product is required');
   }
-  const product = await db.get<Product>('SELECT * FROM products WHERE id = ?', productId);
-  if (!product) {
-    throw new AppError(404, 'Product not found');
-  }
-  const v = validateDiscountFields(input, Number(product.unit_selling_price_cents));
 
-  const id = await db.insertReturningId(
-    `INSERT INTO product_discounts (
-      product_id, name, discount_type, discount_value, starts_at, ends_at,
-      max_quantity, used_quantity, is_active, notes,
-      created_by_user_id, created_by_name_snapshot
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
-    productId,
-    v.cleanName,
-    v.discountType,
-    v.discountValue,
-    v.startsAt,
-    v.endsAt,
-    v.maxQuantity,
-    v.isActive,
-    v.cleanNotes,
-    actor.id,
-    actor.full_name
-  );
+  return db.transaction(async (tx) => {
+    const product = await tx.get<Product>('SELECT * FROM products WHERE id = ?', productId);
+    if (!product) {
+      throw new AppError(404, 'Product not found');
+    }
+    const v = validateDiscountFields(input, Number(product.unit_selling_price_cents));
 
-  await logAudit(db, actor, 'CREATE_PRODUCT_DISCOUNT', 'product_discount', id, {
-    productId,
-    discountType: v.discountType,
-    discountValue: v.discountValue,
-    startsAt: v.startsAt,
-    endsAt: v.endsAt,
-    maxQuantity: v.maxQuantity,
+    if (v.isActive === 1) {
+      await assertNoOverlappingActiveDiscount(tx, productId, v.startsAt, v.endsAt);
+    }
+
+    const id = await tx.insertReturningId(
+      `INSERT INTO product_discounts (
+        product_id, name, discount_type, discount_value, starts_at, ends_at,
+        max_quantity, used_quantity, is_active, notes,
+        created_by_user_id, created_by_name_snapshot
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+      productId,
+      v.cleanName,
+      v.discountType,
+      v.discountValue,
+      v.startsAt,
+      v.endsAt,
+      v.maxQuantity,
+      v.isActive,
+      v.cleanNotes,
+      actor.id,
+      actor.full_name
+    );
+
+    await logAudit(tx, actor, 'CREATE_PRODUCT_DISCOUNT', 'product_discount', id, {
+      productId,
+      discountType: v.discountType,
+      discountValue: v.discountValue,
+      startsAt: v.startsAt,
+      endsAt: v.endsAt,
+      maxQuantity: v.maxQuantity,
+    });
+
+    return (await getProductDiscountById(tx, id))!;
   });
-
-  return (await getProductDiscountById(db, id))!;
 }
 
 export async function updateProductDiscount(
@@ -8702,56 +9048,62 @@ export async function updateProductDiscount(
   id: number,
   input: Partial<ProductDiscountInput> & { reset_used_quantity?: boolean }
 ): Promise<ProductDiscount> {
-  const existing = await db.get<ProductDiscount>('SELECT * FROM product_discounts WHERE id = ?', id);
-  if (!existing) throw new AppError(404, 'Discount not found');
-  const productId = input.product_id !== undefined ? Number(input.product_id) : Number(existing.product_id);
-  const product = await db.get<Product>('SELECT * FROM products WHERE id = ?', productId);
-  if (!product) throw new AppError(404, 'Product not found');
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<ProductDiscount>('SELECT * FROM product_discounts WHERE id = ?', id);
+    if (!existing) throw new AppError(404, 'Discount not found');
+    const productId = input.product_id !== undefined ? Number(input.product_id) : Number(existing.product_id);
+    const product = await tx.get<Product>('SELECT * FROM products WHERE id = ?', productId);
+    if (!product) throw new AppError(404, 'Product not found');
 
-  const merged: ProductDiscountInput = {
-    product_id: productId,
-    name: input.name !== undefined ? input.name : existing.name,
-    discount_type: input.discount_type ?? existing.discount_type,
-    discount_value: input.discount_value !== undefined ? input.discount_value : existing.discount_value,
-    starts_at: input.starts_at ?? existing.starts_at,
-    ends_at: input.ends_at !== undefined ? input.ends_at : existing.ends_at,
-    max_quantity: input.max_quantity !== undefined ? input.max_quantity : existing.max_quantity,
-    is_active: input.is_active !== undefined ? input.is_active : existing.is_active,
-    notes: input.notes !== undefined ? input.notes : existing.notes,
-  };
-  const v = validateDiscountFields(merged, Number(product.unit_selling_price_cents));
-  const usedQty = input.reset_used_quantity ? 0 : Number(existing.used_quantity || 0);
+    const merged: ProductDiscountInput = {
+      product_id: productId,
+      name: input.name !== undefined ? input.name : existing.name,
+      discount_type: input.discount_type ?? existing.discount_type,
+      discount_value: input.discount_value !== undefined ? input.discount_value : existing.discount_value,
+      starts_at: input.starts_at ?? existing.starts_at,
+      ends_at: input.ends_at !== undefined ? input.ends_at : existing.ends_at,
+      max_quantity: input.max_quantity !== undefined ? input.max_quantity : existing.max_quantity,
+      is_active: input.is_active !== undefined ? input.is_active : existing.is_active,
+      notes: input.notes !== undefined ? input.notes : existing.notes,
+    };
+    const v = validateDiscountFields(merged, Number(product.unit_selling_price_cents));
+    const usedQty = input.reset_used_quantity ? 0 : Number(existing.used_quantity || 0);
 
-  await db.run(
-    `UPDATE product_discounts
-     SET product_id = ?, name = ?, discount_type = ?, discount_value = ?,
-         starts_at = ?, ends_at = ?, max_quantity = ?, used_quantity = ?,
-         is_active = ?, notes = ?, updated_at = ${db.nowExpr()}
-     WHERE id = ?`,
-    productId,
-    v.cleanName,
-    v.discountType,
-    v.discountValue,
-    v.startsAt,
-    v.endsAt,
-    v.maxQuantity,
-    usedQty,
-    v.isActive,
-    v.cleanNotes,
-    id
-  );
+    if (v.isActive === 1 && !isDiscountExhausted({ max_quantity: v.maxQuantity, used_quantity: usedQty })) {
+      await assertNoOverlappingActiveDiscount(tx, productId, v.startsAt, v.endsAt, id);
+    }
 
-  await logAudit(db, actor, 'UPDATE_PRODUCT_DISCOUNT', 'product_discount', id, {
-    productId,
-    discountType: v.discountType,
-    discountValue: v.discountValue,
-    startsAt: v.startsAt,
-    endsAt: v.endsAt,
-    maxQuantity: v.maxQuantity,
-    resetUsedQuantity: Boolean(input.reset_used_quantity),
+    await tx.run(
+      `UPDATE product_discounts
+       SET product_id = ?, name = ?, discount_type = ?, discount_value = ?,
+           starts_at = ?, ends_at = ?, max_quantity = ?, used_quantity = ?,
+           is_active = ?, notes = ?, updated_at = ${tx.nowExpr()}
+       WHERE id = ?`,
+      productId,
+      v.cleanName,
+      v.discountType,
+      v.discountValue,
+      v.startsAt,
+      v.endsAt,
+      v.maxQuantity,
+      usedQty,
+      v.isActive,
+      v.cleanNotes,
+      id
+    );
+
+    await logAudit(tx, actor, 'UPDATE_PRODUCT_DISCOUNT', 'product_discount', id, {
+      productId,
+      discountType: v.discountType,
+      discountValue: v.discountValue,
+      startsAt: v.startsAt,
+      endsAt: v.endsAt,
+      maxQuantity: v.maxQuantity,
+      resetUsedQuantity: Boolean(input.reset_used_quantity),
+    });
+
+    return (await getProductDiscountById(tx, id))!;
   });
-
-  return (await getProductDiscountById(db, id))!;
 }
 
 export async function toggleProductDiscount(
@@ -8760,18 +9112,29 @@ export async function toggleProductDiscount(
   id: number,
   isActive?: boolean
 ): Promise<ProductDiscount> {
-  const existing = await db.get<ProductDiscount>('SELECT * FROM product_discounts WHERE id = ?', id);
-  if (!existing) throw new AppError(404, 'Discount not found');
-  const nextActive = isActive !== undefined ? (isActive ? 1 : 0) : Number(existing.is_active) === 1 ? 0 : 1;
-  await db.run(
-    `UPDATE product_discounts SET is_active = ?, updated_at = ${db.nowExpr()} WHERE id = ?`,
-    nextActive,
-    id
-  );
-  await logAudit(db, actor, 'TOGGLE_PRODUCT_DISCOUNT', 'product_discount', id, {
-    isActive: nextActive,
+  return db.transaction(async (tx) => {
+    const existing = await tx.get<ProductDiscount>('SELECT * FROM product_discounts WHERE id = ?', id);
+    if (!existing) throw new AppError(404, 'Discount not found');
+    const nextActive = isActive !== undefined ? (isActive ? 1 : 0) : Number(existing.is_active) === 1 ? 0 : 1;
+    if (nextActive === 1 && !isDiscountExhausted(existing)) {
+      await assertNoOverlappingActiveDiscount(
+        tx,
+        Number(existing.product_id),
+        existing.starts_at,
+        existing.ends_at,
+        id
+      );
+    }
+    await tx.run(
+      `UPDATE product_discounts SET is_active = ?, updated_at = ${tx.nowExpr()} WHERE id = ?`,
+      nextActive,
+      id
+    );
+    await logAudit(tx, actor, 'TOGGLE_PRODUCT_DISCOUNT', 'product_discount', id, {
+      isActive: nextActive,
+    });
+    return (await getProductDiscountById(tx, id))!;
   });
-  return (await getProductDiscountById(db, id))!;
 }
 
 export async function deleteProductDiscount(

@@ -186,6 +186,38 @@ export interface PaginatedProducts {
   totalPages: number;
 }
 
+export interface PaginatedSales {
+  items: SaleInvoice[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface PaginatedPurchases {
+  items: PurchaseInvoice[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface LoyaltyCustomersSummary {
+  totalCount: number;
+  activeCount: number;
+  totalPoints: number;
+  totalEarned: number;
+}
+
+export interface PaginatedLoyaltyCustomers {
+  summary: LoyaltyCustomersSummary;
+  items: LoyaltyCustomer[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
 export interface Supplier {
   id: number;
   name: string;

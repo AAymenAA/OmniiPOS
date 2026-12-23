@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Ban, Eye, Search } from 'lucide-react';
+import { Pagination } from '../components/Pagination';
 import { ThermalReceiptModal } from '../components/ThermalReceiptModal';
 import { useApp } from '../context/AppContext';
 import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
-import type { SaleInvoice } from '../types/omnipos';
+import type { PaginatedSales, SaleInvoice } from '../types/omnipos';
 import { formatDateTime, formatDZD } from '../utils/format';
 
 export const InvoicesPage: React.FC = () => {
@@ -13,6 +14,12 @@ export const InvoicesPage: React.FC = () => {
   const canVoid = user?.role === 'admin' || user?.role === 'manager';
   const [sales, setSales] = useState<SaleInvoice[]>([]);
   const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [loading, setLoading] = useState(true);
   const [selectedSale, setSelectedSale] = useState<SaleInvoice | null>(null);
   const mountedRef = useRef(true);
   const reqSeqRef = useRef(0);
@@ -24,26 +31,55 @@ export const InvoicesPage: React.FC = () => {
     };
   }, []);
 
-  const loadSales = useCallback(async () => {
-    const reqId = ++reqSeqRef.current;
-    try {
-      const list = await apiRequest<SaleInvoice[]>('/sales');
-      if (!mountedRef.current || reqId !== reqSeqRef.current) return;
-      setSales(list);
-    } catch (err) {
-      if (!mountedRef.current || reqId !== reqSeqRef.current) return;
-      notify('error', err instanceof Error ? err.message : 'Failed to load invoices');
-    }
-  }, [notify]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery((prev) => {
+        if (prev !== query) setPage(1);
+        return query;
+      });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  const loadSales = useCallback(
+    async (pageToLoad = page, sizeToLoad = pageSize, searchText = debouncedQuery) => {
+      const reqId = ++reqSeqRef.current;
+      setLoading(true);
+      try {
+        const params = new URLSearchParams({
+          paginated: 'true',
+          page: String(pageToLoad),
+          pageSize: String(sizeToLoad),
+        });
+        if (searchText.trim()) params.set('search', searchText.trim());
+        const data = await apiRequest<PaginatedSales>(`/sales?${params.toString()}`);
+        if (!mountedRef.current || reqId !== reqSeqRef.current) return;
+        setSales(data.items);
+        setTotal(data.total);
+        setTotalPages(data.totalPages);
+        if (data.page !== pageToLoad) {
+          setPage(data.page);
+        }
+      } catch (err) {
+        if (!mountedRef.current || reqId !== reqSeqRef.current) return;
+        notify('error', err instanceof Error ? err.message : 'Failed to load invoices');
+      } finally {
+        if (mountedRef.current && reqId === reqSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [debouncedQuery, notify, page, pageSize]
+  );
 
   useEffect(() => {
-    void loadSales();
-  }, [loadSales]);
+    void loadSales(page, pageSize, debouncedQuery);
+  }, [debouncedQuery, loadSales, page, pageSize]);
 
   useRealtimeEvent(
     ['sale:created', 'sale:voided', 'database:restored'],
     () => {
-      void loadSales();
+      void loadSales(page, pageSize, debouncedQuery);
     },
     { debounceMs: 350 }
   );
@@ -76,15 +112,7 @@ export const InvoicesPage: React.FC = () => {
     });
   };
 
-  const filtered = sales.filter((s) => {
-    const q = query.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      s.invoice_number.toLowerCase().includes(q) ||
-      s.cashier_name_snapshot.toLowerCase().includes(q) ||
-      (s.customer_name_snapshot || '').toLowerCase().includes(q)
-    );
-  });
+  const filtered = sales;
 
   return (
     <div className="space-y-4">
@@ -179,7 +207,14 @@ export const InvoicesPage: React.FC = () => {
                   </td>
                 </tr>
               ))}
-              {filtered.length === 0 && (
+              {loading && filtered.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="py-10 text-center text-xs text-slate-400">
+                    {t.loading}
+                  </td>
+                </tr>
+              )}
+              {!loading && filtered.length === 0 && (
                 <tr>
                   <td colSpan={8} className="py-10 text-center text-xs text-slate-400">
                     {t.noData}
@@ -189,6 +224,18 @@ export const InvoicesPage: React.FC = () => {
             </tbody>
           </table>
         </div>
+        <Pagination
+          page={page}
+          totalPages={totalPages}
+          total={total}
+          pageSize={pageSize}
+          loading={loading}
+          onPageChange={setPage}
+          onPageSizeChange={(size) => {
+            setPageSize(size);
+            setPage(1);
+          }}
+        />
       </div>
 
       {selectedSale && (

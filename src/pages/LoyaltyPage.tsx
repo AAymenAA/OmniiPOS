@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Award,
   CreditCard,
@@ -16,15 +16,18 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { Pagination } from '../components/Pagination';
 import { useApp } from '../context/AppContext';
 import { useRealtimeEvent } from '../hooks/useRealtimeEvent';
 import { apiRequest } from '../services/api';
 import type {
   LoyaltyCustomer,
   LoyaltyCustomerDetail,
+  LoyaltyCustomersSummary,
   LoyaltyReward,
   LoyaltySettingsPayload,
   LoyaltyTxType,
+  PaginatedLoyaltyCustomers,
 } from '../types/omnipos';
 import { Code128Barcode } from '../utils/barcode';
 import { formatDateTime, formatDZD, inputToCents } from '../utils/format';
@@ -39,6 +42,16 @@ export const LoyaltyPage: React.FC = () => {
 
   const [tab, setTab] = useState<ActiveTab>('customers');
   const [customers, setCustomers] = useState<LoyaltyCustomer[]>([]);
+  const [summary, setSummary] = useState<LoyaltyCustomersSummary>({
+    totalCount: 0,
+    activeCount: 0,
+    totalPoints: 0,
+    totalEarned: 0,
+  });
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
   const [rewards, setRewards] = useState<LoyaltyReward[]>([]);
   const [loyaltySettings, setLoyaltySettings] = useState<LoyaltySettingsPayload>({
     loyalty_enabled: true,
@@ -50,6 +63,7 @@ export const LoyaltyPage: React.FC = () => {
   });
   const [pointValueInput, setPointValueInput] = useState('0');
   const [search, setSearch] = useState('');
+  const [appliedSearch, setAppliedSearch] = useState('');
   const [loading, setLoading] = useState(false);
 
   // Customer create/edit modal
@@ -94,19 +108,30 @@ export const LoyaltyPage: React.FC = () => {
   });
 
   const loadCustomers = useCallback(
-    async (query = search) => {
+    async (query = appliedSearch, pageToLoad = page, sizeToLoad = pageSize) => {
       setLoading(true);
       try {
-        const qs = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
-        const list = await apiRequest<LoyaltyCustomer[]>(`/loyalty/customers${qs}`);
-        setCustomers(list);
+        const params = new URLSearchParams({
+          paginated: 'true',
+          page: String(pageToLoad),
+          pageSize: String(sizeToLoad),
+        });
+        if (query.trim()) params.set('q', query.trim());
+        const data = await apiRequest<PaginatedLoyaltyCustomers>(`/loyalty/customers?${params.toString()}`);
+        setCustomers(data.items);
+        setSummary(data.summary);
+        setTotal(data.total);
+        setTotalPages(data.totalPages);
+        if (data.page !== pageToLoad) {
+          setPage(data.page);
+        }
       } catch (err) {
         notify('error', err instanceof Error ? err.message : t.loading);
       } finally {
         setLoading(false);
       }
     },
-    [notify, search, t.loading]
+    [appliedSearch, notify, page, pageSize, t.loading]
   );
 
   const loadRewards = useCallback(async () => {
@@ -129,17 +154,22 @@ export const LoyaltyPage: React.FC = () => {
   }, [notify, t.loading]);
 
   const reloadAll = useCallback(() => {
-    void loadCustomers();
+    void loadCustomers(appliedSearch, page, pageSize);
     void loadRewards();
     void loadSettings();
-  }, [loadCustomers, loadRewards, loadSettings]);
+  }, [appliedSearch, loadCustomers, loadRewards, loadSettings, page, pageSize]);
 
   useEffect(() => {
-    reloadAll();
-  }, [reloadAll]);
+    void loadCustomers(appliedSearch, page, pageSize);
+  }, [appliedSearch, loadCustomers, page, pageSize]);
+
+  useEffect(() => {
+    void loadRewards();
+    void loadSettings();
+  }, [loadRewards, loadSettings]);
 
   useRealtimeEvent('loyalty:changed', () => {
-    void loadCustomers();
+    void loadCustomers(appliedSearch, page, pageSize);
     void loadRewards();
     void loadSettings();
     if (historyDetail?.customer.id) {
@@ -148,13 +178,6 @@ export const LoyaltyPage: React.FC = () => {
         .catch(() => {});
     }
   });
-
-  const summary = useMemo(() => {
-    const activeCount = customers.filter((c) => c.is_active === 1).length;
-    const totalPoints = customers.reduce((sum, c) => sum + c.points_balance, 0);
-    const totalEarned = customers.reduce((sum, c) => sum + c.total_points_earned, 0);
-    return { activeCount, totalPoints, totalEarned };
-  }, [customers]);
 
   const openNewCustomer = () => {
     setEditingCustomer(null);
@@ -465,7 +488,7 @@ export const LoyaltyPage: React.FC = () => {
           </div>
           <div className="mt-1 text-2xl font-bold text-slate-900 tabular-nums">
             {summary.activeCount}
-            <span className="ms-1.5 text-xs font-normal text-slate-400">/ {customers.length}</span>
+            <span className="ms-1.5 text-xs font-normal text-slate-400">/ {summary.totalCount}</span>
           </div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -535,7 +558,11 @@ export const LoyaltyPage: React.FC = () => {
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') void loadCustomers(search);
+                  if (e.key === 'Enter') {
+                    setPage(1);
+                    setAppliedSearch(search);
+                    void loadCustomers(search, 1, pageSize);
+                  }
                 }}
                 placeholder={t.loyalty.searchPlaceholder}
                 className="w-full rounded-lg border border-slate-200 ps-9 pe-3 py-2 text-xs focus:border-emerald-500 focus:outline-none"
@@ -543,7 +570,11 @@ export const LoyaltyPage: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => void loadCustomers(search)}
+              onClick={() => {
+                setPage(1);
+                setAppliedSearch(search);
+                void loadCustomers(search, 1, pageSize);
+              }}
               className="rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800"
             >
               {t.loyalty.posFindCustomer}
@@ -675,6 +706,18 @@ export const LoyaltyPage: React.FC = () => {
               </tbody>
             </table>
           </div>
+          <Pagination
+            page={page}
+            totalPages={totalPages}
+            total={total}
+            pageSize={pageSize}
+            loading={loading}
+            onPageChange={setPage}
+            onPageSizeChange={(size) => {
+              setPageSize(size);
+              setPage(1);
+            }}
+          />
         </div>
       )}
 

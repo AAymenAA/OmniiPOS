@@ -270,12 +270,32 @@ test('OmniPOS full business logic & integrity test suite (20 scenarios)', async 
   ))!;
   assert.equal(supAfterDebtPay.current_balance_cents, 0);
 
-  // Paying an additional 250 DA via Expenses -> supplier_payment also adds to paid_purchase_cost_cents (not expenses)
+  // Paying more than remaining supplier balance must be rejected
+  await assert.rejects(
+    () =>
+      svc.recordSupplierPayment(ctx.db, admin, {
+        supplier_id: supplier.id,
+        amount_cents: 25000,
+        pay_from_cash_register: false,
+        notes: 'Avance fournisseur excessive',
+      }),
+    /exceeds supplier current balance/i
+  );
+
+  // Record a new 250 DA unpaid purchase invoice, then pay it via Expenses -> supplier_payment (excluded from expenses)
+  await svc.createPurchaseInvoice(ctx.db, admin, {
+    supplier_id: supplier.id,
+    supplier_ref: 'BL-2026-002',
+    paid_cents: 0,
+    pay_from_cash_register: false,
+    items: [{ product_id: bread.id, qty: 25, unit_cost_cents: 1000 }],
+  });
+
   await svc.createExpense(ctx.db, admin, {
     category: 'supplier_payment',
     supplier_id: supplier.id,
     amount_cents: 25000,
-    description: 'Avance fournisseur',
+    description: 'Règlement BL-2026-002',
     deduct_from_cash_register: false,
   });
 

@@ -1681,7 +1681,14 @@ export function createApiRouter(ctx: DbContext) {
     '/sales',
     requireAuth,
     requirePermission('invoices.view'),
-    asyncHandler(async (_req, res) => {
+    asyncHandler(async (req, res) => {
+      if (req.query.paginated === 'true') {
+        const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+        const page = req.query.page ? Number.parseInt(String(req.query.page), 10) || 1 : 1;
+        const pageSize = req.query.pageSize ? Number.parseInt(String(req.query.pageSize), 10) || 20 : 20;
+        res.json(await svc.listSalesPage(ctx.db, { search, page, pageSize }));
+        return;
+      }
       res.json(await svc.listSales(ctx.db));
     })
   );
@@ -1929,7 +1936,15 @@ export function createApiRouter(ctx: DbContext) {
     '/purchases',
     requireAuth,
     requirePermission('purchases.view'),
-    asyncHandler(async (_req, res) => {
+    asyncHandler(async (req, res) => {
+      if (req.query.paginated === 'true') {
+        const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+        const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+        const page = req.query.page ? Number.parseInt(String(req.query.page), 10) || 1 : 1;
+        const pageSize = req.query.pageSize ? Number.parseInt(String(req.query.pageSize), 10) || 20 : 20;
+        res.json(await svc.listPurchasesPage(ctx.db, { search, status, page, pageSize }));
+        return;
+      }
       res.json(await svc.listPurchases(ctx.db));
     })
   );
@@ -2252,6 +2267,19 @@ export function createApiRouter(ctx: DbContext) {
     asyncHandler(async (req, res) => {
       const search = typeof req.query.q === 'string' ? req.query.q : undefined;
       const includeInactive = req.query.activeOnly !== 'true';
+      if (req.query.paginated === 'true') {
+        const page = req.query.page ? Number.parseInt(String(req.query.page), 10) || 1 : 1;
+        const pageSize = req.query.pageSize ? Number.parseInt(String(req.query.pageSize), 10) || 20 : 20;
+        res.json(
+          await svc.listLoyaltyCustomersPage(ctx.db, {
+            search,
+            includeInactive,
+            page,
+            pageSize,
+          })
+        );
+        return;
+      }
       res.json(await svc.listLoyaltyCustomers(ctx.db, search, includeInactive));
     })
   );

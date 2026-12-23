@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Barcode, Eye, Plus, Search, Trash2, X } from 'lucide-react';
 import { NumericKeypadInput } from '../components/NumericKeypad';
+import { Pagination } from '../components/Pagination';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../services/api';
-import type { CashBox, Category, Product, PurchaseInvoice, Supplier } from '../types/omnipos';
+import type { CashBox, Category, PaginatedPurchases, Product, PurchaseInvoice, Supplier } from '../types/omnipos';
 import {
   centsToInput,
   formatDZD,
@@ -19,6 +20,14 @@ export const PurchasesPage: React.FC = () => {
   const canCreate = hasPerm('purchases.create');
 
   const [purchases, setPurchases] = useState<PurchaseInvoice[]>([]);
+  const [purchaseSearch, setPurchaseSearch] = useState('');
+  const [debouncedPurchaseSearch, setDebouncedPurchaseSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'paid' | 'partial' | 'unpaid'>('all');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [total, setTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [loadingPurchases, setLoadingPurchases] = useState(true);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -45,17 +54,58 @@ export const PurchasesPage: React.FC = () => {
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const scanBufferRef = useRef<{ text: string; lastTs: number }>({ text: '', lastTs: 0 });
+  const purchasesReqSeqRef = useRef(0);
 
-  const loadData = useCallback(async () => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedPurchaseSearch((prev) => {
+        if (prev !== purchaseSearch) setPage(1);
+        return purchaseSearch;
+      });
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [purchaseSearch]);
+
+  const loadPurchasesPage = useCallback(
+    async (pageToLoad = page, sizeToLoad = pageSize, searchText = debouncedPurchaseSearch, statusVal = statusFilter) => {
+      const reqId = ++purchasesReqSeqRef.current;
+      setLoadingPurchases(true);
+      try {
+        const params = new URLSearchParams({
+          paginated: 'true',
+          page: String(pageToLoad),
+          pageSize: String(sizeToLoad),
+        });
+        if (searchText.trim()) params.set('search', searchText.trim());
+        if (statusVal !== 'all') params.set('status', statusVal);
+        const data = await apiRequest<PaginatedPurchases>(`/purchases?${params.toString()}`);
+        if (reqId !== purchasesReqSeqRef.current) return;
+        setPurchases(data.items);
+        setTotal(data.total);
+        setTotalPages(data.totalPages);
+        if (data.page !== pageToLoad) {
+          setPage(data.page);
+        }
+      } catch (err) {
+        if (reqId !== purchasesReqSeqRef.current) return;
+        notify('error', err instanceof Error ? err.message : 'Failed to load purchases');
+      } finally {
+        if (reqId === purchasesReqSeqRef.current) {
+          setLoadingPurchases(false);
+        }
+      }
+    },
+    [debouncedPurchaseSearch, notify, page, pageSize, statusFilter]
+  );
+
+  const loadReferenceData = useCallback(async () => {
     try {
-      const [purList, supList, prodList, catList, boxList] = await Promise.all([
-        apiRequest<PurchaseInvoice[]>('/purchases'),
+      const [supList, prodList, catList, boxList] = await Promise.all([
         apiRequest<Supplier[]>('/suppliers'),
         apiRequest<Product[]>('/products?active=true'),
         apiRequest<Category[]>('/categories'),
         apiRequest<CashBox[]>('/cash-boxes/active').catch(() => [] as CashBox[]),
       ]);
-      setPurchases(purList);
       setSuppliers(supList);
       setProducts(prodList);
       setCategories(catList);
@@ -65,9 +115,20 @@ export const PurchasesPage: React.FC = () => {
     }
   }, [notify]);
 
+  const loadData = useCallback(async () => {
+    await Promise.all([
+      loadReferenceData(),
+      loadPurchasesPage(page, pageSize, debouncedPurchaseSearch, statusFilter),
+    ]);
+  }, [debouncedPurchaseSearch, loadPurchasesPage, loadReferenceData, page, pageSize, statusFilter]);
+
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    void loadReferenceData();
+  }, [loadReferenceData]);
+
+  useEffect(() => {
+    void loadPurchasesPage(page, pageSize, debouncedPurchaseSearch, statusFilter);
+  }, [debouncedPurchaseSearch, loadPurchasesPage, page, pageSize, statusFilter]);
 
   const filteredProducts = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
@@ -278,7 +339,33 @@ export const PurchasesPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      <div className="flex justify-end">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex flex-1 flex-wrap items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-3 py-2">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="h-4 w-4 text-slate-400 absolute start-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={purchaseSearch}
+              onChange={(e) => setPurchaseSearch(e.target.value)}
+              placeholder={t.searchPlaceholder}
+              className="w-full rounded-lg bg-transparent ps-8 pe-3 py-1 text-sm focus:outline-none"
+            />
+          </div>
+          <select
+            value={statusFilter}
+            onChange={(e) => {
+              setStatusFilter(e.target.value as 'all' | 'paid' | 'partial' | 'unpaid');
+              setPage(1);
+            }}
+            aria-label={t.status}
+            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#162032] px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200"
+          >
+            <option value="all">{t.status}: {lang === 'ar' ? 'الكل' : 'Tous'}</option>
+            <option value="paid">{t.pur.paid}</option>
+            <option value="partial">{t.pur.partial}</option>
+            <option value="unpaid">{t.pur.unpaid}</option>
+          </select>
+        </div>
         {canCreate && (
           <button
             type="button"
@@ -298,7 +385,7 @@ export const PurchasesPage: React.FC = () => {
               setItems([]);
               setShowCreate(true);
             }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+            className="shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
           >
             <Plus className="h-4 w-4" />
             <span>{t.pur.newPurchase}</span>
@@ -306,7 +393,7 @@ export const PurchasesPage: React.FC = () => {
         )}
       </div>
 
-      <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
@@ -358,7 +445,14 @@ export const PurchasesPage: React.FC = () => {
                   </td>
                 </tr>
               ))}
-              {purchases.length === 0 && (
+              {loadingPurchases && purchases.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="py-10 text-center text-xs text-slate-400">
+                    {t.loading}
+                  </td>
+                </tr>
+              )}
+              {!loadingPurchases && purchases.length === 0 && (
                 <tr>
                   <td colSpan={8} className="py-10 text-center text-xs text-slate-400">
                     {t.noData}
@@ -368,6 +462,18 @@ export const PurchasesPage: React.FC = () => {
             </tbody>
           </table>
         </div>
+        <Pagination
+          page={page}
+          totalPages={totalPages}
+          total={total}
+          pageSize={pageSize}
+          loading={loadingPurchases}
+          onPageChange={setPage}
+          onPageSizeChange={(size) => {
+            setPageSize(size);
+            setPage(1);
+          }}
+        />
       </div>
 
       {/* Create Purchase Invoice Modal */}

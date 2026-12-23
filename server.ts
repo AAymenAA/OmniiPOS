@@ -12,6 +12,7 @@ import { getLogger, initServerLogger } from './server/logger.ts';
 import { createRealtimeHub } from './server/realtime.ts';
 import { createResourceMonitor } from './server/resourceMonitor.ts';
 import { createApiRouter, type DbContext } from './server/routes.ts';
+import { initPersistentSessionSecret } from './server/security.ts';
 import { getConfiguredOriginHosts } from './server/serverConfig.ts';
 import { getLicenseStatus } from './server/licenseService.ts';
 import { createDatabaseBackup, getSettings } from './server/services/posService.ts';
@@ -105,6 +106,7 @@ let processHandlersRegistered = false;
 
 export async function startServer() {
   const logger = initServerLogger(DB_PATH);
+  initPersistentSessionSecret(DB_PATH);
   const app = express();
   const httpServer = http.createServer(app);
   httpServer.keepAliveTimeout = 65_000;

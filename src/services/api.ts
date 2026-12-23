@@ -23,9 +23,55 @@ let authTokenInMemory: string | null = null;
 let refreshTokenInMemory: string | null = null;
 let companyAdminTokenInMemory: string | null = null;
 let currentLanguage: Language = 'ar';
-let activeRefreshPromise: Promise<RefreshedSessionPayload | null> | null = null;
+let activeRefreshPromise: Promise<RefreshOutcome> | null = null;
 let authHandlers: ApiAuthHandlers = {};
 let companyAdminAuthExpiredHandler: (() => void) | null = null;
+
+type RefreshOutcome =
+  | { kind: 'ok'; session: RefreshedSessionPayload }
+  | { kind: 'auth_expired'; message: string; code: string }
+  | { kind: 'transient'; error: ApiError };
+
+const DEFINITIVE_REFRESH_FAILURE_CODES = new Set([
+  'REFRESH_TOKEN_INVALID',
+  'REFRESH_TOKEN_REVOKED',
+  'REFRESH_TOKEN_EXPIRED',
+  'USER_INACTIVE',
+]);
+
+function decodeTokenUserId(token: string | null): number | null {
+  if (!token) return null;
+  try {
+    const encoded = token.split('.')[0];
+    if (!encoded) return null;
+    const base64 = encoded.replace(/-/g, '+').replace(/_/g, '/');
+    const json = atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='));
+    const parsed = JSON.parse(json) as { userId?: unknown };
+    return typeof parsed?.userId === 'number' ? parsed.userId : null;
+  } catch {
+    return null;
+  }
+}
+
+let authSyncChannel: BroadcastChannel | null = null;
+if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+  try {
+    authSyncChannel = new BroadcastChannel('omnipos_auth_sync');
+    authSyncChannel.onmessage = (event: MessageEvent<{ type?: string; session?: RefreshedSessionPayload }>) => {
+      const msg = event?.data;
+      if (msg?.type === 'session_refreshed' && msg.session && refreshTokenInMemory) {
+        const localUserId = decodeTokenUserId(authTokenInMemory);
+        if (localUserId !== null && msg.session.user?.id === localUserId) {
+          authTokenInMemory = msg.session.token;
+          refreshTokenInMemory = msg.session.refreshToken;
+          authHandlers.onSessionRefreshed?.(msg.session);
+        }
+      }
+    };
+  } catch {
+    authSyncChannel = null;
+  }
+}
 
 const PUBLIC_STORE_PATHS = new Set([
   '/auth/login',
@@ -134,22 +180,22 @@ function buildNetworkError(baseUrl: string, err: unknown): unknown {
   return err;
 }
 
-export async function refreshSessionSingleFlight(): Promise<RefreshedSessionPayload | null> {
+function refreshSessionWithOutcome(): Promise<RefreshOutcome> {
   if (activeRefreshPromise) {
     return activeRefreshPromise;
   }
 
-  activeRefreshPromise = (async () => {
+  activeRefreshPromise = (async (): Promise<RefreshOutcome> => {
     const currentRefresh = refreshTokenInMemory;
     if (!currentRefresh) {
       authTokenInMemory = null;
       refreshTokenInMemory = null;
       authHandlers.onAuthExpired?.();
-      return null;
+      return { kind: 'auth_expired', message: 'Session expired', code: 'SESSION_EXPIRED' };
     }
 
+    const baseUrl = getApiBaseUrl();
     try {
-      const baseUrl = getApiBaseUrl();
       const response = await fetch(`${baseUrl}/api/auth/refresh`, {
         method: 'POST',
         headers: {
@@ -161,10 +207,28 @@ export async function refreshSessionSingleFlight(): Promise<RefreshedSessionPayl
       });
 
       if (!response.ok) {
-        authTokenInMemory = null;
-        refreshTokenInMemory = null;
-        authHandlers.onAuthExpired?.();
-        return null;
+        const parsed = await parseErrorResponse(response, 'Session expired');
+        const isDefinitiveAuthFailure =
+          response.status === 401 ||
+          (parsed.code !== undefined && DEFINITIVE_REFRESH_FAILURE_CODES.has(parsed.code)) ||
+          (response.status === 403 && parsed.code === 'TERMINAL_DISABLED');
+
+        if (isDefinitiveAuthFailure) {
+          authTokenInMemory = null;
+          refreshTokenInMemory = null;
+          authHandlers.onAuthExpired?.();
+          return {
+            kind: 'auth_expired',
+            message: parsed.message,
+            code: parsed.code || 'SESSION_EXPIRED',
+          };
+        }
+
+        // Transient server error (5xx / 429): keep session tokens intact for retry
+        return {
+          kind: 'transient',
+          error: new ApiError(response.status, parsed.message, parsed.code || 'REFRESH_TEMPORARY_ERROR'),
+        };
       }
 
       const data = (await response.json()) as Partial<RefreshedSessionPayload>;
@@ -176,10 +240,10 @@ export async function refreshSessionSingleFlight(): Promise<RefreshedSessionPayl
         !data.refreshToken ||
         !data.user
       ) {
-        authTokenInMemory = null;
-        refreshTokenInMemory = null;
-        authHandlers.onAuthExpired?.();
-        return null;
+        return {
+          kind: 'transient',
+          error: new ApiError(502, 'Invalid refresh response from server', 'REFRESH_INVALID_RESPONSE'),
+        };
       }
 
       const validSession: RefreshedSessionPayload = {
@@ -194,18 +258,31 @@ export async function refreshSessionSingleFlight(): Promise<RefreshedSessionPayl
       authTokenInMemory = validSession.token;
       refreshTokenInMemory = validSession.refreshToken;
       authHandlers.onSessionRefreshed?.(validSession);
-      return validSession;
-    } catch {
-      authTokenInMemory = null;
-      refreshTokenInMemory = null;
-      authHandlers.onAuthExpired?.();
-      return null;
+      try {
+        authSyncChannel?.postMessage({ type: 'session_refreshed', session: validSession });
+      } catch {
+        // ignore BroadcastChannel failures
+      }
+      return { kind: 'ok', session: validSession };
+    } catch (err) {
+      // Network interruption / server restarting: keep tokens intact instead of logging the user out
+      const netErr = buildNetworkError(baseUrl, err);
+      const apiErr =
+        netErr instanceof ApiError
+          ? netErr
+          : new ApiError(0, 'Network error while refreshing session', 'NETWORK_ERROR');
+      return { kind: 'transient', error: apiErr };
     }
   })().finally(() => {
     activeRefreshPromise = null;
   });
 
   return activeRefreshPromise;
+}
+
+export async function refreshSessionSingleFlight(): Promise<RefreshedSessionPayload | null> {
+  const outcome = await refreshSessionWithOutcome();
+  return outcome.kind === 'ok' ? outcome.session : null;
 }
 
 export async function ensureValidSessionToken(): Promise<boolean> {
@@ -266,13 +343,16 @@ async function executeAuthenticatedFetch(
       return response;
     }
 
-    const refreshed = await refreshSessionSingleFlight();
-    if (!refreshed) {
-      const parsed = await parseErrorResponse(response, 'Session expired');
+    const outcome = await refreshSessionWithOutcome();
+    if (outcome.kind === 'transient') {
+      throw outcome.error;
+    }
+    if (outcome.kind === 'auth_expired') {
+      const parsed = await parseErrorResponse(response, outcome.message || 'Session expired');
       throw new ApiError(401, parsed.message, 'SESSION_EXPIRED');
     }
 
-    const retryReq = buildRequest(refreshed.token);
+    const retryReq = buildRequest(outcome.session.token);
     try {
       response = await fetch(retryReq.url, retryReq.init);
     } catch (err) {

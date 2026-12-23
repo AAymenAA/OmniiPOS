@@ -1,15 +1,45 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import type { PermissionKey, User, UserRole } from '../src/types/omnipos.ts';
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
+let persistedSecret: string | null = null;
+
+export function initPersistentSessionSecret(dbPath: string): void {
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  if (envSecret && envSecret.length >= 16) {
+    persistedSecret = envSecret;
+    return;
+  }
+  if (!dbPath || dbPath === ':memory:') {
+    return;
+  }
+  try {
+    const dir = path.dirname(dbPath);
+    fs.mkdirSync(dir, { recursive: true });
+    const secretPath = path.join(dir, 'session-secret.key');
+    if (fs.existsSync(secretPath)) {
+      const existing = fs.readFileSync(secretPath, 'utf8').trim();
+      if (existing.length >= 32) {
+        persistedSecret = existing;
+        return;
+      }
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretPath, generated, { encoding: 'utf8', mode: 0o600 });
+    persistedSecret = generated;
+  } catch {
+    // Fall back to ephemeral in-memory secret if filesystem is not writable
+  }
+}
 
 function getSessionSecret(): string {
   const envSecret = process.env.SESSION_SECRET?.trim();
   if (envSecret && envSecret.length >= 16) {
     return envSecret;
   }
-  return EPHEMERAL_SECRET;
+  return persistedSecret || EPHEMERAL_SECRET;
 }
 
 export const ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
