@@ -67,6 +67,16 @@ const OmniPOSRouter: React.FC = () => {
   const { user, authLoading, hasPerm, t } = useApp();
   const [page, setPage] = useState<NavPage>('dashboard');
   const [companyAdminMode, setCompanyAdminMode] = useState<boolean>(() => isCompanyAdminUrl());
+  const [pendingProductBarcode, setPendingProductBarcode] = useState<string | null>(null);
+
+  const handleAddProductForBarcode = React.useCallback((barcode: string) => {
+    setPendingProductBarcode(barcode);
+    setPage('products');
+  }, []);
+
+  const consumePendingProductBarcode = React.useCallback(() => {
+    setPendingProductBarcode(null);
+  }, []);
 
   useEffect(() => {
     const syncRoute = () => {
@@ -164,11 +174,21 @@ const OmniPOSRouter: React.FC = () => {
       case 'dashboard':
         return <DashboardPage onNavigate={setPage} />;
       case 'pos':
-        return <PosPage onNavigate={setPage} />;
+        return (
+          <PosPage
+            onNavigate={setPage}
+            onAddProductForBarcode={handleAddProductForBarcode}
+          />
+        );
       case 'invoices':
         return <InvoicesPage />;
       case 'products':
-        return <ProductsPage />;
+        return (
+          <ProductsPage
+            initialNewProductBarcode={pendingProductBarcode}
+            onConsumeInitialBarcode={consumePendingProductBarcode}
+          />
+        );
       case 'discounts':
         return <DiscountsPage />;
       case 'inventory':

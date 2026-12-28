@@ -39,7 +39,15 @@ import {
   shouldTreatTextSearchEnterAsBarcode,
 } from '../utils/productSearch';
 
-export const ProductsPage: React.FC = () => {
+export interface ProductsPageProps {
+  initialNewProductBarcode?: string | null;
+  onConsumeInitialBarcode?: () => void;
+}
+
+export const ProductsPage: React.FC<ProductsPageProps> = ({
+  initialNewProductBarcode,
+  onConsumeInitialBarcode,
+}) => {
   const { lang, t, settings, hasPerm, notify, confirmAction } = useApp();
   const currency = settings?.currency || 'DZD';
   const canManage = hasPerm('products.manage');
@@ -201,6 +209,21 @@ export const ProductsPage: React.FC = () => {
     setForm(createEmptyProductForm());
     setShowModal(true);
   };
+
+  useEffect(() => {
+    if (!initialNewProductBarcode) return;
+    const code = initialNewProductBarcode.trim();
+    if (canManage && code) {
+      setEditing(null);
+      setExtraBarcodeDraft('');
+      setForm({
+        ...createEmptyProductForm(),
+        unit_barcode: code,
+      });
+      setShowModal(true);
+    }
+    onConsumeInitialBarcode?.();
+  }, [canManage, initialNewProductBarcode, onConsumeInitialBarcode]);
 
   const openEdit = (p: Product) => {
     setEditing(p);

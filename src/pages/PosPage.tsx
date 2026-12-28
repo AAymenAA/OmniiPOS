@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Apple,
   Award,
   Barcode,
@@ -85,7 +86,6 @@ import {
 import {
   resolveKeypadBaseValue,
   shouldAcceptGlobalScannerKey,
-  shouldRefocusBarcodeAfterLookupError,
   type PosKeypadTarget,
 } from '../utils/posFocus';
 import {
@@ -196,8 +196,12 @@ const CartQtyField: React.FC<{
   );
 };
 
-export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onNavigate }) => {
-  const { user, lang, t, settings, activeCashSession, refreshActiveSession, notify, confirmAction } = useApp();
+export const PosPage: React.FC<{
+  onNavigate: (page: NavPage) => void;
+  onAddProductForBarcode?: (barcode: string) => void;
+}> = ({ onNavigate, onAddProductForBarcode }) => {
+  const { user, lang, t, settings, activeCashSession, refreshActiveSession, hasPerm, notify, confirmAction } = useApp();
+  const canAddProduct = hasPerm('products.manage') && hasPerm('products.view');
   const currency = settings?.currency || 'DZD';
   const allowNegative = settings?.allow_negative_stock === 'true';
   const queueStorageKey = useMemo(() => getHeldInvoicesStorageKey(user?.id), [user?.id]);
@@ -215,6 +219,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     loadHeldInvoices(getHeldInvoicesStorageKey(user?.id))
   );
   const [showQueueModal, setShowQueueModal] = useState(false);
+  const [unregisteredBarcode, setUnregisteredBarcode] = useState<string | null>(null);
   const [submittingSale, setSubmittingSale] = useState(false);
   const [completedSale, setCompletedSale] = useState<SaleInvoice | null>(null);
   const [autoPrintReceipt, setAutoPrintReceipt] = useState(false);
@@ -705,6 +710,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
 
   const handleBarcodeLookup = useCallback(
     async (rawCode: string) => {
+      if (unregisteredBarcode) return;
       const code = rawCode.trim();
       if (!code) return;
       const localUnit = products.find(
@@ -729,23 +735,34 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
         addToCart(match.product, match.matchedAs === 'pack', code);
         setSearchQuery('');
       } catch {
-        notify('error', `${t.pos.barcodeNotFound} (${code})`);
+        scanBufferRef.current = { text: '', lastTs: 0 };
         setSearchQuery('');
-        const activeEl = document.activeElement;
-        if (
-          shouldRefocusBarcodeAfterLookupError(
-            keypadTargetRef.current,
-            activeEl?.tagName,
-            activeEl === searchInputRef.current
-          ) &&
-          searchInputRef.current?.offsetParent !== null
-        ) {
-          searchInputRef.current?.focus();
-        }
+        setUnregisteredBarcode(code);
+        (document.activeElement as HTMLElement | null)?.blur?.();
       }
     },
-    [addToCart, notify, products, t.pos.barcodeNotFound]
+    [addToCart, products, unregisteredBarcode]
   );
+
+  const handleDismissUnregisteredBarcode = useCallback(() => {
+    setUnregisteredBarcode(null);
+    window.setTimeout(() => {
+      if (searchInputRef.current && searchInputRef.current.offsetParent !== null) {
+        searchInputRef.current.focus();
+      }
+    }, 0);
+  }, []);
+
+  const handleAddProductFromBarcodeModal = useCallback(() => {
+    if (!unregisteredBarcode) return;
+    const code = unregisteredBarcode;
+    setUnregisteredBarcode(null);
+    if (onAddProductForBarcode) {
+      onAddProductForBarcode(code);
+    } else {
+      onNavigate('products');
+    }
+  }, [onAddProductForBarcode, onNavigate, unregisteredBarcode]);
 
   const updateLineQty = (
     key: string,
@@ -1033,7 +1050,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
 
   const executeSale = useCallback(
     async (withPrint: boolean, customReceivedCents?: number, hideChangeDetails = false) => {
-      if (cart.length === 0 || submittingSale) return;
+      if (cart.length === 0 || submittingSale || unregisteredBarcode) return;
       if (!activeCashSession) {
         notify('error', t.pos.openSessionWarning);
         return;
@@ -1131,6 +1148,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
       t.loyalty.posInactiveWarning,
       t.loyalty.posMinPointsWarning,
       t.pos.openSessionWarning,
+      unregisteredBarcode,
     ]
   );
 
@@ -1143,14 +1161,14 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
   }, [clearLoyaltySelection]);
 
   const handleHoldInvoice = useCallback(() => {
-    if (cart.length === 0 || submittingSale) return;
+    if (cart.length === 0 || submittingSale || unregisteredBarcode) return;
     setHeldInvoices((prev) => holdCartToQueue(prev, cart).queue);
     setCart([]);
     setQtyDraft(null);
     setKeypadTarget({ type: 'barcode' });
     notify('success', t.pos.heldSuccess);
     searchInputRef.current?.focus();
-  }, [cart, notify, submittingSale, t.pos.heldSuccess]);
+  }, [cart, notify, submittingSale, t.pos.heldSuccess, unregisteredBarcode]);
 
   const handleResumeHeldInvoice = useCallback(
     (heldId: string) => {
@@ -1187,6 +1205,11 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (unregisteredBarcode) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       if (e.key === 'Escape' && showQueueModal) {
         e.preventDefault();
         setShowQueueModal(false);
@@ -1298,6 +1321,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
     selectedCartLine,
     showQueueModal,
     submittingSale,
+    unregisteredBarcode,
   ]);
 
   return (
@@ -2397,7 +2421,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               <button
                 type="button"
                 title={t.pos.sellWithPrint}
-                disabled={cart.length === 0 || !activeCashSession || submittingSale}
+                disabled={cart.length === 0 || !activeCashSession || submittingSale || Boolean(unregisteredBarcode)}
                 onClick={() => executeSale(true, payableTotalCents, false)}
                 className="h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-violet-700 px-2.5 text-xs sm:text-[13px] font-bold text-white hover:bg-violet-800 active:scale-[0.985] disabled:opacity-45 transition-all shadow-xs whitespace-nowrap cursor-pointer"
               >
@@ -2412,7 +2436,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               <button
                 type="button"
                 title={t.pos.sellWithoutPrint}
-                disabled={cart.length === 0 || !activeCashSession || submittingSale}
+                disabled={cart.length === 0 || !activeCashSession || submittingSale || Boolean(unregisteredBarcode)}
                 onClick={() => executeSale(false, payableTotalCents, true)}
                 className="h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#174A83] px-2.5 text-xs sm:text-[13px] font-bold text-white hover:bg-[#102D55] active:scale-[0.985] disabled:opacity-45 transition-all shadow-xs whitespace-nowrap cursor-pointer"
               >
@@ -2427,7 +2451,7 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
               <button
                 type="button"
                 title={`${t.pos.cancelInvoice} [F4]`}
-                disabled={cart.length === 0}
+                disabled={cart.length === 0 || Boolean(unregisteredBarcode)}
                 onClick={handleClearCart}
                 className="h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-red-600 px-2.5 text-xs sm:text-[13px] font-bold text-white hover:bg-red-700 active:scale-[0.985] disabled:opacity-40 transition-all shadow-xs whitespace-nowrap cursor-pointer"
               >
@@ -2565,6 +2589,70 @@ export const PosPage: React.FC<{ onNavigate: (page: NavPage) => void }> = ({ onN
                   );
                 })
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Unregistered Barcode Blocking Modal */}
+      {unregisteredBarcode && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-4"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="unregistered-barcode-title"
+          aria-describedby="unregistered-barcode-desc"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-red-200 dark:border-red-900/60 bg-white dark:bg-[#162032] shadow-2xl overflow-hidden">
+            <div className="p-6 text-center space-y-4">
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-red-100 text-red-600 dark:bg-red-950/70 dark:text-red-400">
+                <AlertTriangle className="h-7 w-7" />
+              </div>
+
+              <div className="space-y-2">
+                <h3
+                  id="unregistered-barcode-title"
+                  className="text-lg font-extrabold text-slate-900 dark:text-slate-100"
+                >
+                  {t.pos.barcodeNotFoundTitle}
+                </h3>
+                <p
+                  id="unregistered-barcode-desc"
+                  className="text-sm text-slate-600 dark:text-slate-300"
+                >
+                  {t.pos.barcodeNotFound}
+                </p>
+              </div>
+
+              <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/80 px-4 py-2">
+                <Barcode className="h-4 w-4 text-slate-500 dark:text-slate-400 shrink-0" />
+                <span
+                  dir="ltr"
+                  className="font-mono text-base font-extrabold tracking-wider text-slate-900 dark:text-slate-100 tabular-nums select-all"
+                >
+                  {unregisteredBarcode}
+                </span>
+              </div>
+
+              <div className={`grid gap-2.5 pt-1 ${canAddProduct ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                <button
+                  type="button"
+                  onClick={handleDismissUnregisteredBarcode}
+                  className="h-11 inline-flex items-center justify-center rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-700 dark:hover:bg-slate-600 px-4 text-sm font-bold text-white transition-colors cursor-pointer"
+                >
+                  {t.pos.barcodeModalOk}
+                </button>
+                {canAddProduct && (
+                  <button
+                    type="button"
+                    onClick={handleAddProductFromBarcodeModal}
+                    className="h-11 inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#174A83] hover:bg-[#102D55] dark:bg-sky-600 dark:hover:bg-sky-500 px-4 text-sm font-bold text-white transition-colors cursor-pointer"
+                  >
+                    <Plus className="h-4 w-4 shrink-0" />
+                    <span>{t.pos.addProductFromBarcode}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
