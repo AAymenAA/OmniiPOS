@@ -23,7 +23,10 @@ interface ReportsPayload {
     name_ar: string;
     category_fr: string | null;
     category_ar: string | null;
+    barcode: string | null;
     units_sold: number;
+    sale_price_cents: number;
+    purchase_price_cents: number;
     revenue_cents: number;
     cogs_cents: number;
     profit_cents: number;
@@ -154,9 +157,12 @@ export const ReportsPage: React.FC = () => {
       wb,
       XLSX.utils.json_to_sheet(
         data.salesByProduct.map((r) => ({
+          Barcode: r.barcode || '',
           Product_FR: r.name_fr,
           Product_AR: r.name_ar,
           Units: r.units_sold,
+          Sale_Price_DZD: r.sale_price_cents / 100,
+          Purchase_Price_DZD: r.purchase_price_cents / 100,
           Revenue_DZD: r.revenue_cents / 100,
           COGS_DZD: r.cogs_cents / 100,
           Profit_DZD: r.profit_cents / 100,
@@ -337,30 +343,102 @@ export const ReportsPage: React.FC = () => {
       <div data-tour="reports-content" className="space-y-6">
       {data && tab === 'sales' && (
         <div className="space-y-6">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-              <div className="px-5 py-3 border-b border-slate-200 text-sm font-semibold">
-                {t.rep.byProduct}
-              </div>
+          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+            <div className="px-5 py-3 border-b border-slate-200 text-sm font-semibold">
+              {t.rep.byProduct}
+            </div>
+            <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
                   <tr>
-                    <th className="px-4 py-2.5 text-start">{t.nav.products}</th>
-                    <th className="px-4 py-2.5 text-end">{t.qty}</th>
-                    <th className="px-4 py-2.5 text-end">{t.total}</th>
+                    <th className="px-4 py-2.5 text-start whitespace-nowrap">{t.rep.barcode}</th>
+                    <th className="px-4 py-2.5 text-start whitespace-nowrap">{t.rep.productName}</th>
+                    <th className="px-4 py-2.5 text-end whitespace-nowrap">{t.rep.qtySold}</th>
+                    <th className="px-4 py-2.5 text-end whitespace-nowrap">{t.rep.salePrice}</th>
+                    <th className="px-4 py-2.5 text-end whitespace-nowrap">{t.rep.purchasePrice}</th>
+                    <th className="px-4 py-2.5 text-end whitespace-nowrap">{t.rep.totalSalePrice}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {data.salesByProduct.map((r) => (
                     <tr key={r.product_id}>
+                      <td className="px-4 py-2.5 font-mono text-slate-600 tabular-nums whitespace-nowrap">
+                        <span dir="ltr">{r.barcode || '—'}</span>
+                      </td>
                       <td className="px-4 py-2.5 font-medium">
                         {lang === 'ar' ? r.name_ar : r.name_fr}
                       </td>
-                      <td className="px-4 py-2.5 text-end font-mono tabular-nums">
+                      <td className="px-4 py-2.5 text-end font-mono tabular-nums whitespace-nowrap">
                         {formatQty(r.units_sold)}
                       </td>
-                      <td className="px-4 py-2.5 text-end font-mono font-semibold tabular-nums">
+                      <td className="px-4 py-2.5 text-end font-mono tabular-nums whitespace-nowrap">
+                        {formatDZD(r.sale_price_cents, lang, currency)}
+                      </td>
+                      <td className="px-4 py-2.5 text-end font-mono tabular-nums whitespace-nowrap">
+                        {formatDZD(r.purchase_price_cents, lang, currency)}
+                      </td>
+                      <td className="px-4 py-2.5 text-end font-mono font-semibold tabular-nums whitespace-nowrap">
                         {formatDZD(r.revenue_cents, lang, currency)}
+                      </td>
+                    </tr>
+                  ))}
+                  {data.salesByProduct.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-400">
+                        {t.noData}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+                {data.salesByProduct.length > 0 && (
+                  <tfoot className="bg-slate-50 border-t border-slate-200 font-semibold">
+                    <tr>
+                      <td colSpan={2} className="px-4 py-2.5 text-start">
+                        {t.total}
+                      </td>
+                      <td className="px-4 py-2.5 text-end font-mono tabular-nums whitespace-nowrap">
+                        {formatQty(data.salesByProduct.reduce((sum, r) => sum + r.units_sold, 0))}
+                      </td>
+                      <td className="px-4 py-2.5 text-end text-slate-400">—</td>
+                      <td className="px-4 py-2.5 text-end text-slate-400">—</td>
+                      <td className="px-4 py-2.5 text-end font-mono font-bold tabular-nums whitespace-nowrap">
+                        {formatDZD(
+                          data.salesByProduct.reduce((sum, r) => sum + r.revenue_cents, 0),
+                          lang,
+                          currency
+                        )}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
+              </table>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+              <div className="px-5 py-3 border-b border-slate-200 text-sm font-semibold">
+                {t.rep.byCategory}
+              </div>
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="px-4 py-2.5 text-start">{t.prod.category}</th>
+                    <th className="px-4 py-2.5 text-end">{t.qty}</th>
+                    <th className="px-4 py-2.5 text-end">{t.total}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {data.salesByCategory.map((c) => (
+                    <tr key={c.category_id}>
+                      <td className="px-4 py-2.5 font-medium">
+                        {lang === 'ar' ? c.category_ar : c.category_fr}
+                      </td>
+                      <td className="px-4 py-2.5 text-end font-mono tabular-nums">
+                        {formatQty(c.units_sold)}
+                      </td>
+                      <td className="px-4 py-2.5 text-end font-mono font-semibold tabular-nums">
+                        {formatDZD(c.revenue_cents, lang, currency)}
                       </td>
                     </tr>
                   ))}
@@ -368,62 +446,30 @@ export const ReportsPage: React.FC = () => {
               </table>
             </div>
 
-            <div className="space-y-6">
-              <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-                <div className="px-5 py-3 border-b border-slate-200 text-sm font-semibold">
-                  {t.rep.byCategory}
-                </div>
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                    <tr>
-                      <th className="px-4 py-2.5 text-start">{t.prod.category}</th>
-                      <th className="px-4 py-2.5 text-end">{t.qty}</th>
-                      <th className="px-4 py-2.5 text-end">{t.total}</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {data.salesByCategory.map((c) => (
-                      <tr key={c.category_id}>
-                        <td className="px-4 py-2.5 font-medium">
-                          {lang === 'ar' ? c.category_ar : c.category_fr}
-                        </td>
-                        <td className="px-4 py-2.5 text-end font-mono tabular-nums">
-                          {formatQty(c.units_sold)}
-                        </td>
-                        <td className="px-4 py-2.5 text-end font-mono font-semibold tabular-nums">
-                          {formatDZD(c.revenue_cents, lang, currency)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+              <div className="px-5 py-3 border-b border-slate-200 text-sm font-semibold">
+                {t.rep.byCashier}
               </div>
-
-              <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-                <div className="px-5 py-3 border-b border-slate-200 text-sm font-semibold">
-                  {t.rep.byCashier}
-                </div>
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                    <tr>
-                      <th className="px-4 py-2.5 text-start">{t.receipt.cashier}</th>
-                      <th className="px-4 py-2.5 text-end">{t.dash.salesInvoices}</th>
-                      <th className="px-4 py-2.5 text-end">{t.total}</th>
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="px-4 py-2.5 text-start">{t.receipt.cashier}</th>
+                    <th className="px-4 py-2.5 text-end">{t.dash.salesInvoices}</th>
+                    <th className="px-4 py-2.5 text-end">{t.total}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {data.salesByCashier.map((c) => (
+                    <tr key={c.user_id}>
+                      <td className="px-4 py-2.5 font-medium">{c.cashier_name}</td>
+                      <td className="px-4 py-2.5 text-end font-mono tabular-nums">{c.invoice_count}</td>
+                      <td className="px-4 py-2.5 text-end font-mono font-semibold tabular-nums">
+                        {formatDZD(c.revenue_cents, lang, currency)}
+                      </td>
                     </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {data.salesByCashier.map((c) => (
-                      <tr key={c.user_id}>
-                        <td className="px-4 py-2.5 font-medium">{c.cashier_name}</td>
-                        <td className="px-4 py-2.5 text-end font-mono tabular-nums">{c.invoice_count}</td>
-                        <td className="px-4 py-2.5 text-end font-mono font-semibold tabular-nums">
-                          {formatDZD(c.revenue_cents, lang, currency)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </div>
         </div>

@@ -5298,11 +5298,14 @@ export async function getReports(
     prodParams.push(filters.userId);
   }
 
-  const salesByProduct = await db.all(
+  const salesByProductRows = await db.all<Record<string, unknown>>(
     `SELECT COALESCE(MAX(si.product_id), -MIN(si.id)) as product_id,
             COALESCE(MAX(p.name_fr), MAX(si.product_name_snapshot)) as name_fr,
             COALESCE(MAX(p.name_ar), MAX(si.product_name_snapshot)) as name_ar,
             MAX(c.name_fr) as category_fr, MAX(c.name_ar) as category_ar,
+            COALESCE(NULLIF(MAX(p.unit_barcode), ''), NULLIF(MAX(si.barcode_scanned), '')) as barcode,
+            MAX(p.unit_selling_price_cents) as catalog_sale_price_cents,
+            MAX(p.purchase_price_cents) as catalog_purchase_price_cents,
             SUM(si.base_units_deducted) as units_sold,
             SUM(si.line_total_cents) as revenue_cents,
             SUM(${db.roundIntExpr('si.base_units_deducted * si.unit_cost_cents_snapshot')}) as cogs_cents,
@@ -5316,6 +5319,30 @@ export async function getReports(
      ORDER BY revenue_cents DESC`,
     ...prodParams
   );
+
+  const salesByProduct = salesByProductRows.map((row) => {
+    const unitsSold = Number(row.units_sold ?? 0);
+    const revenueCents = Number(row.revenue_cents ?? 0);
+    const cogsCents = Number(row.cogs_cents ?? 0);
+    const profitCents = Number(row.profit_cents ?? 0);
+    const catalogSalePriceCents = Number(row.catalog_sale_price_cents ?? 0);
+    const catalogPurchasePriceCents = Number(row.catalog_purchase_price_cents ?? 0);
+    return {
+      product_id: Number(row.product_id ?? 0),
+      name_fr: String(row.name_fr ?? ''),
+      name_ar: String(row.name_ar ?? ''),
+      category_fr: (row.category_fr as string | null) ?? null,
+      category_ar: (row.category_ar as string | null) ?? null,
+      barcode: (row.barcode as string | null) || null,
+      units_sold: unitsSold,
+      sale_price_cents: unitsSold > 0 ? Math.round(revenueCents / unitsSold) : catalogSalePriceCents,
+      purchase_price_cents:
+        unitsSold > 0 ? Math.round(cogsCents / unitsSold) : catalogPurchasePriceCents,
+      revenue_cents: revenueCents,
+      cogs_cents: cogsCents,
+      profit_cents: profitCents,
+    };
+  });
 
   const salesByCategory = await db.all(
     `SELECT COALESCE(c.id, 0) as category_id,

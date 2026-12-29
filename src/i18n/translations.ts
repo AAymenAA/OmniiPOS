@@ -878,6 +878,12 @@ export const translations = {
       margin: 'Marge brute',
       expenseCount: 'Opérations',
       supplierPayments: 'Paiements fournisseurs',
+      barcode: 'Code-barres',
+      productName: 'Produit',
+      qtySold: 'Qté vendue',
+      salePrice: 'Prix de vente',
+      purchasePrice: "Prix d'achat",
+      totalSalePrice: 'Total vente',
     },
 
     // Users & Audit
@@ -2196,6 +2202,12 @@ export const translations = {
       margin: 'الربح الإجمالي',
       expenseCount: 'عدد العمليات',
       supplierPayments: 'مدفوعات الموردين',
+      barcode: 'الباركود',
+      productName: 'اسم المنتج',
+      qtySold: 'الكمية المباعة',
+      salePrice: 'سعر البيع',
+      purchasePrice: 'سعر الشراء',
+      totalSalePrice: 'مجموع سعر البيع',
     },
 
     usr: {
