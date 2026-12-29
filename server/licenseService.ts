@@ -1236,9 +1236,13 @@ export async function activateLicenseKey(
       );
     }
     if (check.reason === 'DEVICE_IDENTITY_MISMATCH') {
+      const detail =
+        !identity.identityVerified && identity.verificationError
+          ? ` (${identity.verificationError})`
+          : '';
       throw new AppError(
         403,
-        'Device cryptographic identity (TPM/CNG) verification failed or does not match this license key',
+        `Device cryptographic identity (TPM/CNG) verification failed or does not match this license key${detail}`,
         'DEVICE_IDENTITY_MISMATCH'
       );
     }

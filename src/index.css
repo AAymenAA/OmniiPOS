@@ -523,7 +523,8 @@
   html.dark .text-amber-600,
   html.dark .text-amber-700,
   html.dark .text-amber-800,
-  html.dark .text-amber-900 {
+  html.dark .text-amber-900,
+  html.dark .text-amber-950 {
     color: #fcd34d;
   }
 

@@ -53,6 +53,8 @@ const LOCAL_SEAL_PEPPER = 'omni-dpapi-fallback-seal-9c71e402a5d83b1f';
 const REG_CODE_PREFIX = 'OMNI-ID';
 
 let cachedDefaultVerifiedIdentity: VerifiedDeviceIdentity | null = null;
+let cachedDefaultFallbackUntilMs = 0;
+const WIN32_FALLBACK_CACHE_TTL_MS = 60_000;
 
 function isTestRuntime(): boolean {
   return Boolean(process.env.NODE_TEST_CONTEXT);
@@ -181,17 +183,29 @@ function isTransientProcessError(err: unknown): boolean {
   return /timed out|ETIMEDOUT|spawn .* EAGAIN|busy|temporarily unavailable/i.test(msg);
 }
 
-function runWindowsPowershell(script: string, extraEnv: Record<string, string>, timeoutMs = 15000): string {
+function resolveWindowsPowershellExe(): string {
+  const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const fullPath = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  try {
+    if (fs.existsSync(fullPath)) return fullPath;
+  } catch {
+    // ignore
+  }
+  return 'powershell.exe';
+}
+
+function runWindowsPowershell(script: string, extraEnv: Record<string, string>, timeoutMs = 20000): string {
   const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  const psExe = resolveWindowsPowershellExe();
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       return execFileSync(
-        'powershell.exe',
+        psExe,
         ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
         {
           encoding: 'utf8',
-          timeout: attempt === 0 ? timeoutMs : Math.max(timeoutMs, 20000),
+          timeout: attempt === 0 ? timeoutMs : Math.max(timeoutMs, 25000),
           windowsHide: true,
           env: { ...process.env, ...extraEnv },
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -215,10 +229,17 @@ function createWindowsCngAdapter(): DeviceCryptoAdapter {
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Core
 $keyName = '${WIN_CNG_KEY_NAME}'
-$tpmProvider = [System.Security.Cryptography.CngProvider]::new('Microsoft Platform Crypto Provider')
-$swProvider  = [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider
+$tpmProvider = $null
+$tpmLoadErr = $null
+try {
+  $tpmProvider = New-Object System.Security.Cryptography.CngProvider('Microsoft Platform Crypto Provider')
+} catch {
+  $tpmLoadErr = $_.Exception.Message
+}
+$swProvider = [System.Security.Cryptography.CngProvider]::MicrosoftSoftwareKeyStorageProvider
 
-function Test-KeyExistsSafe([System.Security.Cryptography.CngProvider]$prov) {
+function Test-KeyExistsSafe($prov) {
+  if ($null -eq $prov) { return $false }
   try {
     return [System.Security.Cryptography.CngKey]::Exists($keyName, $prov)
   } catch {
@@ -226,8 +247,8 @@ function Test-KeyExistsSafe([System.Security.Cryptography.CngProvider]$prov) {
   }
 }
 
-function Create-DeviceKey([System.Security.Cryptography.CngProvider]$prov) {
-  $p = [System.Security.Cryptography.CngKeyCreationParameters]::new()
+function Create-DeviceKey($prov) {
+  $p = New-Object System.Security.Cryptography.CngKeyCreationParameters
   $p.Provider = $prov
   $p.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::None
   $p.KeyUsage = [System.Security.Cryptography.CngKeyUsages]::Signing
@@ -239,7 +260,7 @@ $tpm = '0'
 $cngKey = $null
 
 # 1) Always prefer an ALREADY-EXISTING key in TPM or software storage so transient provider glitches
-#    never silently create a competing identity key that invalidates the saved license.
+#    never silently create a competing identity key that invalidates a saved license.
 $tpmExists = Test-KeyExistsSafe $tpmProvider
 if ($tpmExists -eq $true) {
   $cngKey = [System.Security.Cryptography.CngKey]::Open($keyName, $tpmProvider)
@@ -251,16 +272,21 @@ if ($tpmExists -eq $true) {
     $cngKey = [System.Security.Cryptography.CngKey]::Open($keyName, $swProvider)
     $backend = 'windows-cng-software'
     $tpm = '0'
-  } elseif ($tpmExists -eq $null) {
-    # TPM probe failed transiently and no software key exists: throw so caller treats it as transient.
-    throw 'TPM_PROVIDER_TEMPORARILY_UNAVAILABLE'
   } else {
-    # 2) Key exists in neither provider: create once (prefer TPM, fall back to software KSP).
-    try {
-      $cngKey = Create-DeviceKey $tpmProvider
-      $backend = 'windows-cng-tpm'
-      $tpm = '1'
-    } catch {
+    # 2) Key exists in neither provider: create once (prefer TPM when available, else software KSP).
+    if ($tpmExists -eq $false -and $null -ne $tpmProvider) {
+      try {
+        $cngKey = Create-DeviceKey $tpmProvider
+        $backend = 'windows-cng-tpm'
+        $tpm = '1'
+      } catch {
+        $cngKey = Create-DeviceKey $swProvider
+        $backend = 'windows-cng-software'
+        $tpm = '0'
+      }
+    } else {
+      # Machines without TPM or with TPM disabled/uninitialized fail Exists() on Platform Crypto Provider.
+      # Create a persistent Windows Software KSP key so fresh non-TPM PCs are never stuck on DK-UNVERIFIED.
       $cngKey = Create-DeviceKey $swProvider
       $backend = 'windows-cng-software'
       $tpm = '0'
@@ -270,7 +296,7 @@ if ($tpmExists -eq $true) {
 
 $eccBlob = $cngKey.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
 $pubB64 = [Convert]::ToBase64String($eccBlob)
-$ecdsa = [System.Security.Cryptography.ECDsaCng]::new($cngKey)
+$ecdsa = New-Object System.Security.Cryptography.ECDsaCng($cngKey)
 $ecdsa.HashAlgorithm = [System.Security.Cryptography.CngAlgorithm]::Sha256
 $challenge = [Convert]::FromBase64String($env:OMNIPOS_CHALLENGE_B64)
 $sigBytes = $ecdsa.SignData($challenge)
@@ -299,19 +325,30 @@ Write-Output "$backend|$tpm|$pubB64|$sigB64"
   };
 }
 
-function getDefaultLocalKeyFilePath(hardwareFingerprint: string, osKeyDir?: string | null): string {
+function getLocalKeyFileCandidates(hardwareFingerprint: string, osKeyDir?: string | null): string[] {
   if (osKeyDir) {
-    return path.join(osKeyDir, 'omnipos-device-identity.sealed');
+    return [path.join(osKeyDir, 'omnipos-device-identity.sealed')];
   }
   if (isTestRuntime()) {
     const tag = crypto.createHash('sha256').update(hardwareFingerprint).digest('hex').slice(0, 16);
-    return path.join(os.tmpdir(), 'omnipos-test-device-keys', `identity-${tag}.sealed`);
+    return [path.join(os.tmpdir(), 'omnipos-test-device-keys', `identity-${tag}.sealed`)];
   }
-  const base =
-    process.platform === 'win32'
-      ? process.env.ProgramData || process.env.LOCALAPPDATA || os.homedir()
-      : path.join(os.homedir(), '.omnipos-system');
-  return path.join(base, 'omnipos-device-identity.sealed');
+  if (process.platform === 'win32') {
+    const candidates: string[] = [];
+    const pushUnique = (p: string) => {
+      if (!candidates.includes(p)) candidates.push(p);
+    };
+    if (process.env.ProgramData) {
+      pushUnique(path.join(process.env.ProgramData, 'OmniPOS-License', 'omnipos-device-identity.sealed'));
+      pushUnique(path.join(process.env.ProgramData, 'omnipos-device-identity.sealed'));
+    }
+    if (process.env.LOCALAPPDATA) {
+      pushUnique(path.join(process.env.LOCALAPPDATA, 'OmniPOS-License', 'omnipos-device-identity.sealed'));
+    }
+    pushUnique(path.join(os.homedir(), 'OmniPOS-License', 'omnipos-device-identity.sealed'));
+    return candidates;
+  }
+  return [path.join(os.homedir(), '.omnipos-system', 'omnipos-device-identity.sealed')];
 }
 
 function deriveAesLocalKey(saltMaterial: string): Buffer {
@@ -376,7 +413,7 @@ function createLocalSealedEcdsaAdapter(
   hardwareFingerprint: string,
   osKeyDir?: string | null
 ): DeviceCryptoAdapter {
-  const keyPath = getDefaultLocalKeyFilePath(hardwareFingerprint, osKeyDir);
+  const keyCandidates = getLocalKeyFileCandidates(hardwareFingerprint, osKeyDir);
   const sealSecret = `${hardwareFingerprint}:${os.hostname()}:${os.platform()}`;
 
   return {
@@ -384,8 +421,16 @@ function createLocalSealedEcdsaAdapter(
       let privPem: string | null = null;
       let spkiB64: string | null = null;
 
-      if (fs.existsSync(keyPath)) {
-        const raw = fs.readFileSync(keyPath, 'utf8');
+      const existingKeyPath = keyCandidates.find((p) => {
+        try {
+          return fs.existsSync(p);
+        } catch {
+          return false;
+        }
+      });
+
+      if (existingKeyPath) {
+        const raw = fs.readFileSync(existingKeyPath, 'utf8');
         const unwrapped = aesGcmUnprotect(raw, sealSecret);
         if (!unwrapped) {
           throw new Error('Device cryptographic identity file failed machine seal verification');
@@ -401,13 +446,31 @@ function createLocalSealedEcdsaAdapter(
         });
         spkiB64 = (publicKey as Buffer).toString('base64url');
         privPem = privateKey as string;
-        fs.mkdirSync(path.dirname(keyPath), { recursive: true });
-        const tmp = `${keyPath}.tmp.${process.pid}`;
-        fs.writeFileSync(tmp, aesGcmProtect(JSON.stringify({ privPem, spkiB64 }), sealSecret), {
-          encoding: 'utf8',
-          mode: 0o600,
-        });
-        fs.renameSync(tmp, keyPath);
+        const sealedContent = aesGcmProtect(JSON.stringify({ privPem, spkiB64 }), sealSecret);
+
+        let writeErr: unknown = null;
+        let wrote = false;
+        for (const candidate of keyCandidates) {
+          try {
+            fs.mkdirSync(path.dirname(candidate), { recursive: true });
+            const tmp = `${candidate}.tmp.${process.pid}`;
+            fs.writeFileSync(tmp, sealedContent, { encoding: 'utf8', mode: 0o600 });
+            fs.renameSync(tmp, candidate);
+            wrote = true;
+            break;
+          } catch (err) {
+            writeErr = err;
+            const code = (err as { code?: string } | null)?.code;
+            if (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS') {
+              break;
+            }
+          }
+        }
+        if (!wrote) {
+          throw writeErr instanceof Error
+            ? writeErr
+            : new Error('Unable to persist sealed device identity key');
+        }
       }
 
       const signature = crypto.sign('sha256', challengeBytes, {
@@ -518,20 +581,42 @@ export function getVerifiedDeviceIdentity(
 ): VerifiedDeviceIdentity {
   const usingCustomAdapter = Boolean(options?.deviceCryptoAdapter || options?.osKeyDir !== undefined);
   if (!usingCustomAdapter && !isTestRuntime() && cachedDefaultVerifiedIdentity) {
-    return cachedDefaultVerifiedIdentity;
+    if (
+      process.platform !== 'win32' ||
+      cachedDefaultVerifiedIdentity.backend !== 'local-sealed-ecdsa' ||
+      Date.now() < cachedDefaultFallbackUntilMs
+    ) {
+      return cachedDefaultVerifiedIdentity;
+    }
+    cachedDefaultVerifiedIdentity = null;
   }
 
   const dpapiInfo = getEffectiveDpapiAdapter(hardwareFingerprint, options);
 
   try {
-    const adapter: DeviceCryptoAdapter =
-      options?.deviceCryptoAdapter ??
-      (process.platform === 'win32' && !isTestRuntime()
-        ? createWindowsCngAdapter()
-        : createLocalSealedEcdsaAdapter(hardwareFingerprint, options?.osKeyDir));
-
+    const useWindowsCng = !options?.deviceCryptoAdapter && process.platform === 'win32' && !isTestRuntime();
     const challenge = crypto.randomBytes(32);
-    const proof = adapter.getIdentityWithProof(challenge);
+    let proof: ReturnType<DeviceCryptoAdapter['getIdentityWithProof']>;
+    let usedFallback = false;
+
+    if (options?.deviceCryptoAdapter) {
+      proof = options.deviceCryptoAdapter.getIdentityWithProof(challenge);
+    } else if (useWindowsCng) {
+      try {
+        proof = createWindowsCngAdapter().getIdentityWithProof(challenge);
+      } catch (cngErr) {
+        // If Windows PowerShell/CNG is blocked, restricted (ConstrainedLanguageMode), timed out,
+        // or the KSP container cannot be created, fall back to a machine-sealed ECDSA P-256 key
+        // instead of leaving the machine permanently stuck on DK-UNVERIFIED.
+        const msg = cngErr instanceof Error ? cngErr.message : String(cngErr);
+        console.warn(`[OmniPOS License] Windows CNG identity unavailable, using machine-sealed ECDSA fallback: ${msg}`);
+        proof = createLocalSealedEcdsaAdapter(hardwareFingerprint, options?.osKeyDir).getIdentityWithProof(challenge);
+        usedFallback = true;
+      }
+    } else {
+      proof = createLocalSealedEcdsaAdapter(hardwareFingerprint, options?.osKeyDir).getIdentityWithProof(challenge);
+    }
+
     const valid = verifyChallengeSignature(
       proof.devicePublicKeySpkiB64,
       challenge,
@@ -555,7 +640,7 @@ export function getVerifiedDeviceIdentity(
       deviceKeyId: computeDeviceKeyId(proof.devicePublicKeySpkiB64),
       devicePublicKeySpkiB64: proof.devicePublicKeySpkiB64,
       devicePublicKeyHash: computeDeviceKeyHash(proof.devicePublicKeySpkiB64),
-      backend: options?.deviceCryptoAdapter ? proof.backend : proof.backend,
+      backend: proof.backend,
       tpmHardwareBacked: proof.tpmHardwareBacked,
       dpapiProtected: dpapiInfo.dpapiProtected,
       identityVerified: true,
@@ -564,6 +649,7 @@ export function getVerifiedDeviceIdentity(
 
     if (!usingCustomAdapter && !isTestRuntime()) {
       cachedDefaultVerifiedIdentity = identity;
+      cachedDefaultFallbackUntilMs = usedFallback ? Date.now() + WIN32_FALLBACK_CACHE_TTL_MS : Number.POSITIVE_INFINITY;
     }
     return identity;
   } catch (err) {
@@ -582,4 +668,5 @@ export function getVerifiedDeviceIdentity(
 
 export function clearDeviceIdentityCache(): void {
   cachedDefaultVerifiedIdentity = null;
+  cachedDefaultFallbackUntilMs = 0;
 }
